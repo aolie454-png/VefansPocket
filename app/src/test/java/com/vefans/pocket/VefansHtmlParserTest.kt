@@ -656,13 +656,50 @@ class VefansHtmlParserTest {
         val detail = parser.parseThread(html, "256600", 1)
         assertEquals(1, detail.posts.size)
         val post = detail.posts[0]
-        assertEquals(1, post.attachments.size)
-        val attach = post.attachments[0]
+        // Inline [attach] file attachment should be emitted in-place in post blocks (not duplicated at bottom)
+        val inlineAttachments = post.blocks.filterIsInstance<PostContentBlock.Attachment>()
+        assertEquals(1, inlineAttachments.size)
+        assertEquals(0, post.attachments.size)
+        val attach = inlineAttachments[0].item
         assertEquals("888123", attach.aid)
         assertEquals("VefansPocket-v1.0.2-release.apk", attach.fileName)
         assertEquals("2.05 MB", attach.sizeText)
         assertEquals("下载 12 次", attach.downloadsText)
         assertEquals(false, attach.isImage)
         assertTrue(attach.downloadUrl.contains("attachment.php?aid=888123"))
+    }
+
+    @Test
+    fun parseAtMentions_extractsFloatingAtNoticeItemsFromLoggedInHtml() {
+        val html = """
+            <html><body>
+            <div class="at-float-tip" id="atNoticeBoxContainer">
+              <div class="at-float-tip-item" id="atNoticeBox_2437">
+                <span>
+                  <strong>ks161</strong>
+                  在回帖@了你，<a href="redirect.php?goto=findpost&amp;pid=10536071&amp;ptid=256551" target="_blank">点击直达回帖</a>
+                </span>
+                <a class="close-btn" href="javascript:;" onclick="readAtNotice('2437', 0)">[关闭]</a>
+              </div>
+              <div class="at-float-tip-item" id="atNoticeBox_2368">
+                <span>
+                  <strong>991路75621</strong>
+                  在回帖@了你，<a href="redirect.php?goto=findpost&amp;pid=10531364&amp;ptid=255669" target="_blank">点击直达回帖</a>
+                </span>
+                <a class="close-btn" href="javascript:;" onclick="readAtNotice('2368', 0)">[关闭]</a>
+              </div>
+            </div>
+            </body></html>
+        """.trimIndent()
+
+        val mentions = parser.parseAtMentions(html)
+        assertEquals(2, mentions.size)
+        assertEquals("2437", mentions[0].noticeId)
+        assertEquals("ks161", mentions[0].sender)
+        assertEquals("256551", mentions[0].tid)
+        assertEquals("10536071", mentions[0].pid)
+        assertEquals("2368", mentions[1].noticeId)
+        assertEquals("991路75621", mentions[1].sender)
+        assertEquals("255669", mentions[1].tid)
     }
 }

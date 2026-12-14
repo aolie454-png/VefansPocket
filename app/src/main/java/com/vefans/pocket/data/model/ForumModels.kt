@@ -186,7 +186,8 @@ data class PostItem(
     val ratings: List<PostRatingItem> = emptyList(),
     val attachments: List<AttachmentItem> = emptyList(),
     val quoteUrl: String? = null,
-    val pmUrl: String? = null
+    val pmUrl: String? = null,
+    val editUrl: String? = null
 )
 
 enum class TextAlignMode {
@@ -249,6 +250,7 @@ sealed interface PostContentBlock {
         val tid: String? = null,
         val aid: String? = null
     ) : PostContentBlock
+    data class Attachment(val item: AttachmentItem) : PostContentBlock
     data class Divider(val label: String? = null) : PostContentBlock
 }
 
@@ -422,4 +424,27 @@ data class RateFormState(
     val quickReasons: List<String> = emptyList(),
     val notifyDefault: Boolean = false,
     val errorMessage: String? = null
+)
+
+data class EditPostFormState(
+    val tid: String,
+    val pid: String,
+    val actionUrl: String,
+    val formHash: String,
+    val isFirstPost: Boolean = false,
+    val subject: String = "",
+    val message: String = "",
+    val typeId: String? = null,
+    val hiddenFields: Map<String, String> = emptyMap(),
+    val errorMessage: String? = null
+)
+
+data class AtMentionItem(
+    val noticeId: String,
+    val sender: String,
+    val message: String,
+    val tid: String,
+    val pid: String? = null,
+    val targetUrl: String,
+    val dismissUrl: String? = null
 )

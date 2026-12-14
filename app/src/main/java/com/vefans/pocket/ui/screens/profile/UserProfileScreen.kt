@@ -51,6 +51,7 @@ import com.vefans.pocket.ui.components.ImageLightboxDialog
 import com.vefans.pocket.ui.components.LoadingStateView
 import com.vefans.pocket.ui.components.ThreadPreviewImagesGrid
 import com.vefans.pocket.ui.components.ThreadTitleWithModTag
+import com.vefans.pocket.ui.components.UserGroupBadge
 import com.vefans.pocket.ui.components.VefansAvatar
 import com.vefans.pocket.ui.components.VefansBadge
 import com.vefans.pocket.ui.components.VefansCard
@@ -164,11 +165,7 @@ fun UserProfileScreen(
                                             modifier = Modifier.weight(1f, fill = false)
                                         )
                                         if (user.userGroup.isNotBlank()) {
-                                            VefansBadge(
-                                                text = user.userGroup,
-                                                backgroundColor = colors.surfaceRaised,
-                                                contentColor = colors.inkSecondary
-                                            )
+                                            UserGroupBadge(userGroup = user.userGroup)
                                         }
                                     }
                                     if (user.customTitle.isNotBlank()) {

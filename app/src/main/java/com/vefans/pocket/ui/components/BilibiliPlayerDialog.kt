@@ -26,10 +26,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.OpenInNew
+import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -47,6 +49,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -56,11 +59,14 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import coil.compose.AsyncImage
 import com.vefans.pocket.ui.theme.VefansTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 private val BILI_BV_REGEX = Regex("""BV[0-9A-Za-z]{10}""")
@@ -343,6 +349,271 @@ fun BilibiliPlayerDialog(
                             )
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+private data class BiliMetaInfo(
+    val title: String,
+    val coverUrl: String
+)
+
+private val biliMetaCache = ConcurrentHashMap<String, BiliMetaInfo>()
+
+private suspend fun fetchBiliMeta(bvid: String?, aid: String?): BiliMetaInfo? = withContext(Dispatchers.IO) {
+    val key = bvid?.takeIf { it.isNotBlank() } ?: aid?.takeIf { it.isNotBlank() }?.let { "av$it" } ?: return@withContext null
+    biliMetaCache[key]?.let { return@withContext it }
+    val apiUrl = when {
+        !bvid.isNullOrBlank() -> "https://api.bilibili.com/x/web-interface/view?bvid=$bvid"
+        !aid.isNullOrBlank() -> "https://api.bilibili.com/x/web-interface/view?aid=$aid"
+        else -> return@withContext null
+    }
+    runCatching {
+        val client = OkHttpClient.Builder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .build()
+        val req = Request.Builder()
+            .url(apiUrl)
+            .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36")
+            .header("Referer", "https://www.bilibili.com/")
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return@runCatching null
+            val obj = JSONObject(resp.body?.string().orEmpty())
+            if (obj.optInt("code", -1) != 0) return@runCatching null
+            val data = obj.optJSONObject("data") ?: return@runCatching null
+            val title = data.optString("title").trim()
+            val pic = data.optString("pic").trim().let {
+                if (it.startsWith("http://")) it.replaceFirst("http://", "https://") else it
+            }
+            if (title.isBlank() && pic.isBlank()) null
+            else BiliMetaInfo(title = title, coverUrl = pic).also { biliMetaCache[key] = it }
+        }
+    }.getOrNull()
+}
+
+/**
+ * Inline 16:9 Bilibili video widget embedded directly at the link's position inside a post.
+ * Never auto-plays: shows real cover + play button until tapped, then plays in-place.
+ */
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun InlineBilibiliPlayerCard(
+    rawUrl: String,
+    linkLabel: String? = null,
+    modifier: Modifier = Modifier
+) {
+    val colors = VefansTheme.colors
+    val context = LocalContext.current
+
+    var resolvedUrl by remember(rawUrl) { mutableStateOf<String?>(if (rawUrl.contains("b23.tv", true)) null else rawUrl) }
+    var isPlaying by remember(rawUrl) { mutableStateOf(false) }
+    var meta by remember(rawUrl) { mutableStateOf<BiliMetaInfo?>(null) }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    LaunchedEffect(rawUrl) {
+        val url = resolvedUrl ?: resolveBilibiliUrl(rawUrl).also { resolvedUrl = it }
+        val (bv, av) = extractBiliIds(url)
+        meta = fetchBiliMeta(bv, av)
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            runCatching {
+                webViewRef?.apply {
+                    loadUrl("about:blank")
+                    onPause()
+                    destroy()
+                }
+            }
+        }
+    }
+
+    val finalUrl = resolvedUrl ?: rawUrl
+    val (bvid, aid) = remember(finalUrl) { extractBiliIds(finalUrl) }
+    val videoLabel = remember(bvid, aid) {
+        when {
+            !bvid.isNullOrBlank() -> bvid
+            !aid.isNullOrBlank() -> "av$aid"
+            else -> "Bilibili"
+        }
+    }
+    val embedUrl = remember(bvid, aid, finalUrl) {
+        when {
+            !bvid.isNullOrBlank() -> "https://player.bilibili.com/player.html?bvid=$bvid&high_quality=1&danmaku=0&autoplay=1"
+            !aid.isNullOrBlank() -> "https://player.bilibili.com/player.html?aid=$aid&high_quality=1&danmaku=0&autoplay=1"
+            else -> finalUrl
+        }
+    }
+    val displayTitle = meta?.title?.takeIf { it.isNotBlank() }
+        ?: linkLabel?.takeIf { it.isNotBlank() && !it.startsWith("http", true) }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = colors.surface,
+        border = BorderStroke(1.dp, colors.hairline),
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp)
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            // Header bar matching the player widget style
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "B站视频",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = colors.inkPrimary
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = videoLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = colors.inkMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = colors.surfaceRaised,
+                    modifier = Modifier.clickable {
+                        openInBilibiliApp(context, bvid, aid, finalUrl)
+                    }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.OpenInNew,
+                            contentDescription = "在B站打开",
+                            tint = colors.primary,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = "在B站打开",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.primary
+                        )
+                    }
+                }
+            }
+
+            // 16:9 Video Area: cover preview by default (no autoplay), switches to live WebView player on tap
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 9f)
+                    .background(Color(0xFF11141B)),
+                contentAlignment = Alignment.Center
+            ) {
+                if (!isPlaying) {
+                    if (!meta?.coverUrl.isNullOrBlank()) {
+                        AsyncImage(
+                            model = meta?.coverUrl,
+                            contentDescription = displayTitle ?: videoLabel,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clickable { isPlaying = true }
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color.Black.copy(alpha = 0.28f))
+                                .clickable { isPlaying = true }
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clickable { isPlaying = true }
+                        )
+                    }
+
+                    // Center play button
+                    Surface(
+                        shape = CircleShape,
+                        color = Color.Black.copy(alpha = 0.64f),
+                        border = BorderStroke(1.5.dp, Color.White.copy(alpha = 0.85f)),
+                        modifier = Modifier
+                            .size(54.dp)
+                            .clickable { isPlaying = true }
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Outlined.PlayArrow,
+                                contentDescription = "点击播放",
+                                tint = Color.White,
+                                modifier = Modifier.size(30.dp)
+                            )
+                        }
+                    }
+
+                    if (!displayTitle.isNullOrBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .fillMaxWidth()
+                                .background(Color.Black.copy(alpha = 0.56f))
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = displayTitle,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                } else {
+                    AndroidView(
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                layoutParams = ViewGroup.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT
+                                )
+                                setBackgroundColor(android.graphics.Color.BLACK)
+                                settings.apply {
+                                    javaScriptEnabled = true
+                                    domStorageEnabled = true
+                                    mediaPlaybackRequiresUserGesture = false
+                                    loadWithOverviewMode = true
+                                    useWideViewPort = true
+                                    mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                                    userAgentString =
+                                        "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+                                }
+                                webViewClient = object : WebViewClient() {
+                                    override fun shouldOverrideUrlLoading(
+                                        view: WebView?,
+                                        request: WebResourceRequest?
+                                    ): Boolean {
+                                        val u = request?.url?.toString().orEmpty()
+                                        return u.startsWith("bilibili://") || u.startsWith("intent://")
+                                    }
+                                }
+                                loadUrl(embedUrl, mapOf("Referer" to "https://www.bilibili.com/"))
+                                webViewRef = this
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
                 }
             }
         }

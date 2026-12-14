@@ -12,11 +12,13 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -1065,6 +1067,118 @@ fun VefansJumpPageDialog(
                     )
                 }
             }
+        }
+    }
+}
+
+/**
+ * Web-faithful user group badge (e.g. champagne gold for 超级贵宾 (SVIP), crimson for admins,
+ * indigo for moderators, metallic tiers for 金/银/铜牌驾驶员).
+ */
+@Composable
+fun UserGroupBadge(
+    userGroup: String,
+    modifier: Modifier = Modifier
+) {
+    val colors = VefansTheme.colors
+    val label = userGroup.trim()
+    if (label.isBlank()) return
+
+    val (bg, fg, bold) = when {
+        label.contains("超级贵宾", true) || label.contains("SVIP", true) ->
+            Triple(Color(0xFFCFA972), Color.White, true)
+        label.contains("贵宾", true) || label.contains("VIP", true) ->
+            Triple(Color(0xFFD99B43), Color.White, true)
+        label.contains("管理员") || label.contains("站长") || label.contains("站务") ->
+            Triple(Color(0xFFB91C1C), Color.White, true)
+        label.contains("超级版主") || label.contains("版主") ->
+            Triple(Color(0xFF4F46E5), Color.White, true)
+        label.contains("作者") || label.contains("认证") || label.contains("制作") ->
+            Triple(Color(0xFF0F766E), Color.White, true)
+        label.contains("钻石") || label.contains("白金") || label.contains("王牌") ->
+            Triple(Color(0xFF2563EB), Color.White, true)
+        label.contains("金牌") ->
+            Triple(Color(0xFFC28E2C), Color.White, true)
+        label.contains("银牌") ->
+            Triple(Color(0xFF64748B), Color.White, true)
+        label.contains("铜牌") ->
+            Triple(Color(0xFFA1623B), Color.White, true)
+        else ->
+            Triple(colors.surfaceRaised, colors.inkSecondary, false)
+    }
+
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(5.dp))
+            .background(bg)
+            .padding(horizontal = 7.dp, vertical = 2.5.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            fontSize = 11.sp,
+            lineHeight = 14.sp,
+            fontWeight = if (bold) FontWeight.Bold else FontWeight.Medium,
+            color = fg,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+/**
+ * Web-faithful "正版认证" Mod ownership card:
+ * dark midnight-navy surface, subtle teal border, two-line teal "正版\n认证" stamp on the left,
+ * vertical divider, and crisp white Mod title (underlined when linked) on the right.
+ */
+@Composable
+fun VerifiedModBadgeCard(
+    title: String,
+    hasLink: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val cardBg = Color(0xFF1A2040)
+    val tealAccent = Color(0xFF34D399)
+    val borderCol = Color(0xFF2DD4BF).copy(alpha = 0.42f)
+
+    Surface(
+        shape = RoundedCornerShape(7.dp),
+        color = cardBg,
+        border = BorderStroke(0.85.dp, borderCol),
+        modifier = modifier.clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier
+                .height(IntrinsicSize.Min)
+                .padding(horizontal = 9.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "正版\n认证",
+                fontSize = 10.sp,
+                lineHeight = 12.sp,
+                fontWeight = FontWeight.Bold,
+                color = tealAccent,
+                textAlign = TextAlign.Center
+            )
+            Box(
+                modifier = Modifier
+                    .padding(horizontal = 8.dp)
+                    .width(0.8.dp)
+                    .fillMaxHeight()
+                    .background(Color.White.copy(alpha = 0.24f))
+            )
+            Text(
+                text = title,
+                fontSize = 11.5.sp,
+                lineHeight = 15.sp,
+                fontWeight = FontWeight.Medium,
+                color = Color.White,
+                textDecoration = if (hasLink) TextDecoration.Underline else TextDecoration.None,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

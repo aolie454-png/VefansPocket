@@ -63,6 +63,7 @@ import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.ShoppingCart
 import androidx.compose.material.icons.outlined.SwapVert
 import androidx.compose.material.icons.outlined.ThumbUp
@@ -129,6 +130,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.vefans.pocket.data.model.AttachmentItem
+import com.vefans.pocket.data.model.EditPostFormState
 import com.vefans.pocket.data.model.PostContentBlock
 import com.vefans.pocket.data.model.PostItem
 import com.vefans.pocket.data.model.RateFormState
@@ -139,11 +141,15 @@ import com.vefans.pocket.ui.components.BilibiliPlayerDialog
 import com.vefans.pocket.ui.components.ErrorStateView
 import com.vefans.pocket.ui.components.ForumSmileyPicker
 import com.vefans.pocket.ui.components.ImageLightboxDialog
+import com.vefans.pocket.ui.components.InlineBilibiliPlayerCard
 import com.vefans.pocket.ui.components.extractBilibiliDisplayId
 import com.vefans.pocket.ui.components.isBilibiliVideoUrl
 import com.vefans.pocket.ui.components.MonoStatText
 import com.vefans.pocket.ui.components.PostDetailSkeleton
 import com.vefans.pocket.ui.components.ScrollToTopButton
+import com.vefans.pocket.ui.components.ThreadSharePosterData
+import com.vefans.pocket.ui.components.ThreadSharePosterDialog
+import com.vefans.pocket.ui.components.UserGroupBadge
 import com.vefans.pocket.ui.components.VefansAvatar
 import com.vefans.pocket.ui.components.VefansBadge
 import com.vefans.pocket.ui.components.VefansCard
@@ -153,6 +159,7 @@ import com.vefans.pocket.ui.components.VefansPaginationBar
 import com.vefans.pocket.ui.components.VefansPrimaryButton
 import com.vefans.pocket.ui.components.VefansSecondaryButton
 import com.vefans.pocket.ui.components.VefansTopBar
+import com.vefans.pocket.ui.components.VerifiedModBadgeCard
 import com.vefans.pocket.ui.theme.VefansTheme
 import com.vefans.pocket.ui.theme.boardTagColors
 import kotlinx.coroutines.launch
@@ -200,7 +207,9 @@ fun ThreadScreen(
     var pendingPurchase by remember { mutableStateOf<Pair<String, String>?>(null) } // buyUrl to priceText
     var isPurchasing by remember { mutableStateOf(false) }
     var ratingPost by remember(tid) { mutableStateOf<PostItem?>(null) }
+    var editingPost by remember(tid) { mutableStateOf<PostItem?>(null) }
     var activeBilibiliUrl by remember(tid) { mutableStateOf<String?>(null) }
+    var showSharePoster by remember(tid) { mutableStateOf(false) }
 
     fun load(targetPage: Int, onlyAuthor: Boolean, scrollTop: Boolean = true, forceRefresh: Boolean = false) {
         scope.launch {
@@ -346,6 +355,13 @@ fun ThreadScreen(
                                 color = if (authorOnly) colors.onPrimary else colors.inkSecondary
                             )
                         }
+                    }
+                    IconButton(
+                        onClick = { showSharePoster = true },
+                        enabled = data != null,
+                        modifier = Modifier.size(38.dp)
+                    ) {
+                        Icon(Icons.Outlined.Share, "分享为图片", tint = colors.inkPrimary, modifier = Modifier.size(19.dp))
                     }
                     IconButton(
                         onClick = {
@@ -620,8 +636,10 @@ fun ThreadScreen(
                         state = listState,
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(
-                            horizontal = dimens.screenHorizontalPadding,
-                            vertical = 10.dp
+                            start = dimens.screenHorizontalPadding,
+                            end = dimens.screenHorizontalPadding,
+                            top = 10.dp,
+                            bottom = 72.dp
                         ),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
@@ -730,6 +748,7 @@ fun ThreadScreen(
                                     }
                                 },
                                 onOpenUserProfile = onOpenUserProfile,
+                                onEdit = post.editUrl?.let { { editingPost = post } },
                                 onCopyLink = {
                                     val linkUrl = if (post.floorNumber == 1) {
                                         repository.mirrorManager.buildUrl("viewthread.php?tid=$tid")
@@ -832,6 +851,45 @@ fun ThreadScreen(
                 }
             }
         )
+    }
+
+    // Share thread as PNG poster with embedded QR code
+    if (showSharePoster) {
+        val currentData = data
+        val firstPost = currentData?.posts?.firstOrNull()
+        val firstImgUrl = firstPost?.blocks?.filterIsInstance<PostContentBlock.Image>()
+            ?.firstOrNull()?.let { it.originalUrl ?: it.url }
+        val shareUrl = repository.mirrorManager.buildUrl("viewthread.php?tid=$tid")
+        ThreadSharePosterDialog(
+            data = ThreadSharePosterData(
+                tid = tid,
+                title = currentData?.title?.ifBlank { initialTitle } ?: initialTitle,
+                forumName = currentData?.forumName.orEmpty(),
+                author = firstPost?.author.orEmpty(),
+                postTime = firstPost?.postTime.orEmpty(),
+                coverImageUrl = firstImgUrl,
+                shareUrl = shareUrl
+            ),
+            onDismiss = { showSharePoster = false }
+        )
+    }
+
+    // Edit post / reply dialog (mirrors web Discuz! post.php?action=edit)
+    editingPost?.let { targetPost ->
+        val editUrl = targetPost.editUrl
+        if (!editUrl.isNullOrBlank()) {
+            EditPostDialog(
+                tid = tid,
+                post = targetPost,
+                editUrl = editUrl,
+                repository = repository,
+                onDismiss = { editingPost = null },
+                onSaved = {
+                    editingPost = null
+                    load(currentPage, authorOnly, scrollTop = false, forceRefresh = true)
+                }
+            )
+        }
     }
 
     // In-app Bilibili mini player dialog
@@ -1204,6 +1262,7 @@ private fun PostFloorCard(
     onDownloadAttachment: (AttachmentItem) -> Unit,
     onRate: () -> Unit,
     onOpenUserProfile: (uid: String?, username: String) -> Unit,
+    onEdit: (() -> Unit)? = null,
     onCopyLink: () -> Unit
 ) {
     val colors = VefansTheme.colors
@@ -1250,11 +1309,7 @@ private fun PostFloorCard(
                             )
                         }
                         if (post.userGroup.isNotBlank()) {
-                            VefansBadge(
-                                text = post.userGroup,
-                                backgroundColor = colors.surfaceRaised,
-                                contentColor = colors.inkSecondary
-                            )
+                            UserGroupBadge(userGroup = post.userGroup)
                         }
                     }
                     Spacer(Modifier.height(2.dp))
@@ -1370,34 +1425,18 @@ private fun PostFloorCard(
 
                 if (post.verifiedBadges.isNotEmpty()) {
                     FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         post.verifiedBadges.forEach { vb ->
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(3.dp),
-                                modifier = Modifier.clickable {
+                            VerifiedModBadgeCard(
+                                title = vb.title,
+                                hasLink = !vb.url.isNullOrBlank(),
+                                onClick = {
                                     vb.url?.let(onLinkClick)
                                         ?: Toast.makeText(ctx, vb.title, Toast.LENGTH_SHORT).show()
                                 }
-                            ) {
-                                val verifiedGreen = if (colors.isDark) Color(0xFF4ADE80) else Color(0xFF16794B)
-                                Icon(
-                                    imageVector = Icons.Outlined.Verified,
-                                    contentDescription = null,
-                                    tint = verifiedGreen,
-                                    modifier = Modifier.size(13.dp)
-                                )
-                                Text(
-                                    text = vb.title,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = verifiedGreen,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
+                            )
                         }
                     }
                 }
@@ -1451,90 +1490,64 @@ private fun PostFloorCard(
                                 }
                             }
                         } else {
-                            RichSpansText(
-                                spans = block.spans,
-                                alignment = block.alignment,
-                                defaultColor = colors.inkPrimary,
-                                preserveLightColorsOnDarkBg = false,
-                                onLinkClick = onLinkClick
-                            )
-                        }
-                        // Render inline Bilibili video preview card(s) right below any paragraph containing Bilibili video links
-                        val biliLinks = remember(block.spans) {
-                            block.spans
-                                .filter { !it.linkUrl.isNullOrBlank() && isBilibiliVideoUrl(it.linkUrl) }
-                                .groupBy { it.linkUrl!! }
-                                .map { (url, spans) ->
-                                    url to spans.joinToString("") { it.text }.trim().ifBlank { extractBilibiliDisplayId(url) }
+                            // Split paragraph at any Bilibili video link so the 16:9 inline player appears at the exact original link position
+                            val segments = remember(block.spans) {
+                                val result = mutableListOf<Any>() // List<RichSpan> or Pair<String, String> (url to label)
+                                val buf = mutableListOf<RichSpan>()
+                                val seenUrls = mutableSetOf<String>()
+                                var i = 0
+                                while (i < block.spans.size) {
+                                    val sp = block.spans[i]
+                                    val biliUrl = sp.linkUrl?.takeIf { isBilibiliVideoUrl(it) }
+                                    if (biliUrl != null) {
+                                        // Consume consecutive spans belonging to the same Bilibili link
+                                        val labelSb = StringBuilder(sp.text)
+                                        var j = i + 1
+                                        while (j < block.spans.size && block.spans[j].linkUrl == biliUrl) {
+                                            labelSb.append(block.spans[j].text)
+                                            j++
+                                        }
+                                        if (buf.isNotEmpty()) {
+                                            result.add(buf.toList())
+                                            buf.clear()
+                                        }
+                                        if (seenUrls.add(biliUrl)) {
+                                            result.add(biliUrl to labelSb.toString().trim())
+                                        }
+                                        i = j
+                                    } else {
+                                        buf.add(sp)
+                                        i++
+                                    }
                                 }
-                        }
-                        if (biliLinks.isNotEmpty()) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 6.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                biliLinks.forEach { (biliUrl, biliTitle) ->
-                                    val biliPink = if (colors.isDark) Color(0xFFFB7299) else Color(0xFFE84A7F)
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(colors.surfaceRaised)
-                                            .clickable { onLinkClick(biliUrl) }
-                                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(38.dp)
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .background(biliPink.copy(alpha = if (colors.isDark) 0.22f else 0.14f)),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Outlined.PlayArrow,
-                                                contentDescription = "播放 B站视频",
-                                                tint = biliPink,
-                                                modifier = Modifier.size(22.dp)
+                                if (buf.isNotEmpty()) {
+                                    result.add(buf.toList())
+                                }
+                                result
+                            }
+
+                            segments.forEach { seg ->
+                                when (seg) {
+                                    is List<*> -> {
+                                        @Suppress("UNCHECKED_CAST")
+                                        val spanList = seg as List<RichSpan>
+                                        if (spanList.any { it.text.isNotBlank() || it.smileyUrl != null }) {
+                                            RichSpansText(
+                                                spans = spanList,
+                                                alignment = block.alignment,
+                                                defaultColor = colors.inkPrimary,
+                                                preserveLightColorsOnDarkBg = false,
+                                                onLinkClick = onLinkClick
                                             )
                                         }
-                                        Spacer(Modifier.width(10.dp))
-                                        Column(
-                                            modifier = Modifier.weight(1f),
-                                            verticalArrangement = Arrangement.spacedBy(2.dp)
-                                        ) {
-                                            Text(
-                                                text = biliTitle,
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                fontWeight = FontWeight.Medium,
-                                                color = colors.inkPrimary,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                            Text(
-                                                text = "Bilibili · ${extractBilibiliDisplayId(biliUrl)} · 点击小窗播放",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontFamily = FontFamily.Monospace,
-                                                color = colors.inkMuted,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                        Spacer(Modifier.width(8.dp))
-                                        Surface(
-                                            shape = RoundedCornerShape(8.dp),
-                                            color = biliPink
-                                        ) {
-                                            Text(
-                                                text = "播放",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = Color.White,
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                                            )
-                                        }
+                                    }
+                                    is Pair<*, *> -> {
+                                        val biliUrl = seg.first as String
+                                        val biliLabel = seg.second as String
+                                        InlineBilibiliPlayerCard(
+                                            rawUrl = biliUrl,
+                                            linkLabel = biliLabel
+                                        )
                                     }
                                 }
                             }
@@ -1896,6 +1909,15 @@ private fun PostFloorCard(
                         }
                     }
 
+                    is PostContentBlock.Attachment -> {
+                        AttachmentDownloadCard(
+                            attach = block.item,
+                            onBuyPaid = onBuyPaid,
+                            onImageClick = onImageClick,
+                            onDownloadAttachment = onDownloadAttachment
+                        )
+                    }
+
                     is PostContentBlock.Divider -> {
                         if (block.label != null) {
                             Row(
@@ -2066,131 +2088,38 @@ private fun PostFloorCard(
                 }
             }
 
-            // Flat Attachments Section (no nested boxes)
+            // Distinct File Attachments Section (white bordered cards to contrast clearly against gray Ratings box)
             if (post.attachments.isNotEmpty()) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 4.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(colors.surfaceRaised)
+                        .padding(top = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Outlined.AttachFile,
                             contentDescription = null,
-                            tint = colors.inkSecondary,
+                            tint = colors.inkMuted,
                             modifier = Modifier.size(14.dp)
                         )
-                        Spacer(Modifier.width(6.dp))
                         Text(
                             text = "附件 (${post.attachments.size})",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Medium,
-                            color = colors.inkSecondary
+                            color = colors.inkMuted
                         )
                     }
-                    VefansHairline()
-                    post.attachments.forEachIndexed { idx, attach ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    if (attach.needsPurchase && !attach.buyUrl.isNullOrBlank()) {
-                                        onBuyPaid(attach.buyUrl, attach.priceText ?: "付费附件")
-                                    } else if (attach.isImage) {
-                                        onImageClick(attach.downloadUrl)
-                                    } else {
-                                        onDownloadAttachment(attach)
-                                    }
-                                }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(colors.surface),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.AttachFile,
-                                    contentDescription = null,
-                                    tint = if (attach.needsPurchase) colors.warning else colors.inkSecondary,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                            Spacer(Modifier.width(10.dp))
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(3.dp)
-                            ) {
-                                Text(
-                                    text = attach.fileName,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Medium,
-                                    color = colors.inkPrimary,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                val metaLine = listOfNotNull(
-                                    attach.sizeText.takeIf { it.isNotBlank() },
-                                    attach.downloadsText.takeIf { it.isNotBlank() }
-                                ).joinToString(" · ")
-                                if (metaLine.isNotBlank()) {
-                                    MonoStatText(text = metaLine, color = colors.inkMuted)
-                                }
-                                attach.priceText?.takeIf { it.isNotBlank() }?.let { price ->
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(5.dp))
-                                            .background(colors.warning.copy(alpha = if (colors.isDark) 0.2f else 0.12f))
-                                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                                    ) {
-                                        Text(
-                                            text = "售价 $price",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.Medium,
-                                            color = colors.warning
-                                        )
-                                    }
-                                }
-                            }
-                            Spacer(Modifier.width(10.dp))
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = if (attach.needsPurchase) colors.warning.copy(alpha = if (colors.isDark) 0.22f else 0.14f) else colors.surface,
-                                border = if (attach.needsPurchase) null else BorderStroke(0.75.dp, colors.hairline)
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = if (attach.needsPurchase) Icons.Outlined.ShoppingCart else Icons.Outlined.Download,
-                                        contentDescription = if (attach.needsPurchase) "购买" else "下载",
-                                        tint = if (attach.needsPurchase) colors.warning else colors.inkPrimary,
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                    Text(
-                                        text = if (attach.needsPurchase) "购买" else "下载",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.Medium,
-                                        color = if (attach.needsPurchase) colors.warning else colors.inkPrimary
-                                    )
-                                }
-                            }
-                        }
-                        if (idx < post.attachments.lastIndex) {
-                            VefansHairline(modifier = Modifier.padding(horizontal = 12.dp))
-                        }
+                    post.attachments.forEach { attach ->
+                        AttachmentDownloadCard(
+                            attach = attach,
+                            onBuyPaid = onBuyPaid,
+                            onImageClick = onImageClick,
+                            onDownloadAttachment = onDownloadAttachment
+                        )
                     }
                 }
             }
@@ -2203,7 +2132,7 @@ private fun PostFloorCard(
                 )
             }
 
-            // Clear per-floor action bar: 评分 / @TA / 引用 / 回复
+            // Clear per-floor action bar: 编辑(if permitted) / 评分 / @TA / 引用 / 回复
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2211,6 +2140,14 @@ private fun PostFloorCard(
                 horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                if (onEdit != null) {
+                    FloorActionButton(
+                        icon = Icons.Outlined.Edit,
+                        label = "编辑",
+                        onClick = onEdit
+                    )
+                    Spacer(Modifier.width(12.dp))
+                }
                 FloorActionButton(
                     icon = Icons.Outlined.ThumbUp,
                     label = "评分",
@@ -2515,4 +2452,307 @@ private fun FastThreadImage(
             )
         }
     }
+}
+
+@Composable
+private fun AttachmentDownloadCard(
+    attach: AttachmentItem,
+    onBuyPaid: (buyUrl: String, priceText: String) -> Unit,
+    onImageClick: (String) -> Unit,
+    onDownloadAttachment: (AttachmentItem) -> Unit
+) {
+    val colors = VefansTheme.colors
+    val accentColor = if (attach.needsPurchase) colors.warning else colors.primary
+    val ext = remember(attach.fileName) {
+        attach.fileName.substringAfterLast('.', "")
+            .trim()
+            .uppercase()
+            .takeIf { it.length in 2..4 && it.all { ch -> ch.isLetterOrDigit() } }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = colors.surface,
+        border = BorderStroke(1.dp, colors.hairline),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable {
+                if (attach.needsPurchase && !attach.buyUrl.isNullOrBlank()) {
+                    onBuyPaid(attach.buyUrl, attach.priceText ?: "付费附件")
+                } else if (attach.isImage) {
+                    onImageClick(attach.downloadUrl)
+                } else {
+                    onDownloadAttachment(attach)
+                }
+            }
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(IntrinsicSize.Min),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(3.dp)
+                    .fillMaxHeight()
+                    .background(accentColor)
+            )
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 11.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(accentColor.copy(alpha = if (colors.isDark) 0.22f else 0.10f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (ext != null) {
+                        Text(
+                            text = ext,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = accentColor,
+                            maxLines = 1
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Outlined.AttachFile,
+                            contentDescription = null,
+                            tint = accentColor,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+                Spacer(Modifier.width(10.dp))
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Text(
+                        text = attach.fileName,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.inkPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    val metaLine = listOfNotNull(
+                        attach.sizeText.takeIf { it.isNotBlank() },
+                        attach.downloadsText.takeIf { it.isNotBlank() }
+                    ).joinToString(" · ")
+                    if (metaLine.isNotBlank()) {
+                        MonoStatText(text = metaLine, color = colors.inkMuted)
+                    }
+                    attach.priceText?.takeIf { it.isNotBlank() }?.let { price ->
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(colors.warning.copy(alpha = if (colors.isDark) 0.2f else 0.12f))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = "售价 $price",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Medium,
+                                color = colors.warning
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.width(10.dp))
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = accentColor
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (attach.needsPurchase) Icons.Outlined.ShoppingCart else Icons.Outlined.Download,
+                            contentDescription = if (attach.needsPurchase) "购买" else "下载",
+                            tint = colors.onPrimary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = if (attach.needsPurchase) "购买" else "下载",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.onPrimary
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EditPostDialog(
+    tid: String,
+    post: PostItem,
+    editUrl: String,
+    repository: VefansRepository,
+    onDismiss: () -> Unit,
+    onSaved: () -> Unit
+) {
+    val colors = VefansTheme.colors
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var loadingForm by remember(post.pid) { mutableStateOf(true) }
+    var loadError by remember(post.pid) { mutableStateOf<String?>(null) }
+    var formState by remember(post.pid) { mutableStateOf<EditPostFormState?>(null) }
+    var subjectText by remember(post.pid) { mutableStateOf("") }
+    var messageText by remember(post.pid) { mutableStateOf("") }
+    var submitting by remember(post.pid) { mutableStateOf(false) }
+
+    LaunchedEffect(post.pid, editUrl) {
+        loadingForm = true
+        loadError = null
+        when (val res = repository.loadEditPostForm(editUrl, tid, post.pid, post.floorNumber == 1)) {
+            is ActionResult.Success -> {
+                formState = res.data
+                subjectText = res.data.subject
+                messageText = res.data.message
+            }
+            is ActionResult.Error -> {
+                loadError = res.message
+            }
+        }
+        loadingForm = false
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!submitting) onDismiss() },
+        containerColor = colors.surface,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = if (post.floorNumber == 1) "编辑主帖" else "编辑 #${post.floorNumber} 回复",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = colors.inkPrimary
+                )
+                Text(
+                    text = "保留原帖 BBCode 格式与附件标记",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.inkMuted
+                )
+            }
+        },
+        text = {
+            val form = formState
+            when {
+                loadingForm -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 20.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = colors.primary
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text("正在加载原文...", style = MaterialTheme.typography.bodyMedium, color = colors.inkSecondary)
+                    }
+                }
+                loadError != null -> {
+                    Text(
+                        text = loadError ?: "加载编辑内容失败",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.danger
+                    )
+                }
+                form?.errorMessage != null -> {
+                    Text(
+                        text = form.errorMessage,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.inkSecondary
+                    )
+                }
+                form != null -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 360.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (form.isFirstPost) {
+                            OutlinedTextField(
+                                value = subjectText,
+                                onValueChange = { subjectText = it },
+                                label = { Text("标题") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = colors.primary,
+                                    unfocusedBorderColor = colors.hairline,
+                                    focusedTextColor = colors.inkPrimary,
+                                    unfocusedTextColor = colors.inkPrimary
+                                )
+                            )
+                        }
+                        OutlinedTextField(
+                            value = messageText,
+                            onValueChange = { messageText = it },
+                            label = { Text("正文内容") },
+                            minLines = 6,
+                            maxLines = 12,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = colors.primary,
+                                unfocusedBorderColor = colors.hairline,
+                                focusedTextColor = colors.inkPrimary,
+                                unfocusedTextColor = colors.inkPrimary
+                            )
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            val form = formState
+            if (!loadingForm && loadError == null && form != null && form.errorMessage == null) {
+                VefansPrimaryButton(
+                    text = "保存修改",
+                    loading = submitting,
+                    enabled = messageText.isNotBlank() && (!form.isFirstPost || subjectText.isNotBlank()),
+                    onClick = {
+                        scope.launch {
+                            submitting = true
+                            when (val res = repository.submitEditPost(form, subjectText, messageText)) {
+                                is ActionResult.Success -> {
+                                    Toast.makeText(context, res.data, Toast.LENGTH_SHORT).show()
+                                    onSaved()
+                                }
+                                is ActionResult.Error -> {
+                                    Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
+                                }
+                            }
+                            submitting = false
+                        }
+                    }
+                )
+            }
+        },
+        dismissButton = {
+            if (!submitting) {
+                TextButton(onClick = onDismiss) {
+                    Text("取消", color = colors.inkSecondary)
+                }
+            }
+        }
+    )
 }

@@ -379,7 +379,8 @@ fun VefansAppShell(
                     MessagesScreen(
                         repository = repository,
                         isLoggedIn = session != null,
-                        onOpenLogin = { navController.navigate("login") }
+                        onOpenLogin = { navController.navigate("login") },
+                        onOpenThread = ::navigateThread
                     )
                 }
 

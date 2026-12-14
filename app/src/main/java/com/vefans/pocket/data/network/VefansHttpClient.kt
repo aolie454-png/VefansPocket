@@ -1,6 +1,7 @@
 package com.vefans.pocket.data.network
 
 import android.content.Context
+import android.os.Build
 import coil.ImageLoader
 import coil.decode.GifDecoder
 import coil.decode.ImageDecoderDecoder
@@ -49,9 +50,16 @@ class MirrorFailoverInterceptor(
                 .port(targetBase.port)
                 .build()
 
+            val isPostSubmit = original.method.equals("POST", ignoreCase = true) &&
+                origUrl.encodedPath.endsWith("post.php", ignoreCase = true)
+            val ua = if (isPostSubmit) {
+                VefansHttpClient.POST_USER_AGENT
+            } else {
+                VefansHttpClient.DESKTOP_USER_AGENT
+            }
             val requestWithHeaders = original.newBuilder()
                 .url(targetUrl)
-                .header("User-Agent", VefansHttpClient.DESKTOP_USER_AGENT)
+                .header("User-Agent", ua)
                 .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
                 .header("Referer", "$mirrorBase/portal.php")
                 .build()
@@ -144,5 +152,8 @@ class VefansHttpClient(
     companion object {
         const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
+        val POST_USER_AGENT: String
+            get() = "Mozilla/5.0 (Linux; Android ${Build.VERSION.RELEASE}; VefansPocket Build/VefansPocket) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
     }
 }

@@ -28,9 +28,11 @@ import androidx.compose.material.icons.automirrored.outlined.NavigateNext
 import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.CalendarToday
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Create
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Refresh
@@ -56,11 +58,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
 import com.vefans.pocket.data.model.BoardItem
 import com.vefans.pocket.data.model.ThreadSummary
 import com.vefans.pocket.data.model.ThreadTypeFilter
@@ -291,10 +295,11 @@ fun ForumScreen(
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(bottom = 24.dp)
                         ) {
-                            // Sub-forums row (keeps sibling tabs visible when auto-opened from a container board)
-                            val displayedSubForums = if (parentSubForums.isNotEmpty()) parentSubForums else forum.subForums
-                            if (displayedSubForums.isNotEmpty()) {
-                                item(key = "subforums_row") {
+                            // 1. Sub-forums section:
+                            // - Empty container boards (parentSubForums) keep quick horizontal sibling switcher tabs
+                            // - Normal boards with child sub-forums (e.g. OMSI庭院区) render full web-style sub-forum cards at the top (Sub-forums -> Sticky -> Threads)
+                            if (parentSubForums.isNotEmpty()) {
+                                item(key = "subforums_switcher") {
                                     LazyRow(
                                         contentPadding = PaddingValues(
                                             horizontal = dimens.screenHorizontalPadding,
@@ -303,7 +308,7 @@ fun ForumScreen(
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        items(displayedSubForums, key = { it.fid }) { sub ->
+                                        items(parentSubForums, key = { it.fid }) { sub ->
                                             val isActiveSub = activeSubFid != null && sub.fid == activeSubFid
                                             Surface(
                                                 shape = RoundedCornerShape(8.dp),
@@ -312,17 +317,13 @@ fun ForumScreen(
                                                 modifier = Modifier
                                                     .height(32.dp)
                                                     .clickable {
-                                                        if (parentSubForums.isNotEmpty()) {
-                                                            if (sub.fid != activeSubFid) {
-                                                                activeSubFid = sub.fid
-                                                                selectedTypeId = null
-                                                                digestOnly = false
-                                                                userSortOverrideName = null
-                                                                stickyExpanded = false
-                                                                load(1, null, false, null, refresh = false, targetFid = sub.fid)
-                                                            }
-                                                        } else {
-                                                            onOpenBoard(sub.fid, sub.name)
+                                                        if (sub.fid != activeSubFid) {
+                                                            activeSubFid = sub.fid
+                                                            selectedTypeId = null
+                                                            digestOnly = false
+                                                            userSortOverrideName = null
+                                                            stickyExpanded = false
+                                                            load(1, null, false, null, refresh = false, targetFid = sub.fid)
                                                         }
                                                     }
                                             ) {
@@ -349,6 +350,119 @@ fun ForumScreen(
                                         }
                                     }
                                     VefansHairline()
+                                }
+                            } else if (forum.subForums.isNotEmpty()) {
+                                item(key = "subforums_list") {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(
+                                                start = dimens.screenHorizontalPadding,
+                                                end = dimens.screenHorizontalPadding,
+                                                top = 10.dp,
+                                                bottom = 6.dp
+                                            ),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = "子板块 (${forum.subForums.size})",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = colors.inkMuted,
+                                            modifier = Modifier.padding(start = 2.dp)
+                                        )
+                                        VefansCard(modifier = Modifier.fillMaxWidth()) {
+                                            Column(modifier = Modifier.fillMaxWidth()) {
+                                                forum.subForums.forEachIndexed { idx, sub ->
+                                                    Row(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .clickable { onOpenBoard(sub.fid, sub.name) }
+                                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .width(74.dp)
+                                                                .height(44.dp)
+                                                                .clip(RoundedCornerShape(8.dp))
+                                                                .background(colors.surfaceRaised),
+                                                            contentAlignment = Alignment.Center
+                                                        ) {
+                                                            if (!sub.iconUrl.isNullOrBlank()) {
+                                                                AsyncImage(
+                                                                    model = sub.iconUrl,
+                                                                    contentDescription = sub.name,
+                                                                    contentScale = ContentScale.Crop,
+                                                                    modifier = Modifier.fillMaxSize()
+                                                                )
+                                                            } else {
+                                                                Icon(
+                                                                    imageVector = Icons.Outlined.Folder,
+                                                                    contentDescription = null,
+                                                                    tint = colors.inkMuted,
+                                                                    modifier = Modifier.size(20.dp)
+                                                                )
+                                                            }
+                                                        }
+                                                        Spacer(Modifier.width(12.dp))
+                                                        Column(
+                                                            modifier = Modifier.weight(1f),
+                                                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                                                        ) {
+                                                            Row(
+                                                                verticalAlignment = Alignment.CenterVertically,
+                                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                            ) {
+                                                                Text(
+                                                                    text = sub.name.removeSurrounding("「", "」"),
+                                                                    style = MaterialTheme.typography.titleSmall,
+                                                                    fontWeight = FontWeight.SemiBold,
+                                                                    color = colors.inkPrimary,
+                                                                    maxLines = 1,
+                                                                    overflow = TextOverflow.Ellipsis,
+                                                                    modifier = Modifier.weight(1f, fill = false)
+                                                                )
+                                                                if (sub.todayPosts.isNotBlank() && sub.todayPosts != "0") {
+                                                                    Box(
+                                                                        modifier = Modifier
+                                                                            .clip(RoundedCornerShape(4.dp))
+                                                                            .background(colors.primary.copy(alpha = if (colors.isDark) 0.22f else 0.10f))
+                                                                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                                                                    ) {
+                                                                        MonoStatText(
+                                                                            text = "今日 +${sub.todayPosts}",
+                                                                            color = colors.primary
+                                                                        )
+                                                                    }
+                                                                }
+                                                            }
+                                                            val subLine = sub.description.ifBlank { sub.lastPostTitle }
+                                                            if (subLine.isNotBlank()) {
+                                                                Text(
+                                                                    text = subLine,
+                                                                    style = MaterialTheme.typography.bodySmall,
+                                                                    color = colors.inkMuted,
+                                                                    maxLines = 1,
+                                                                    overflow = TextOverflow.Ellipsis
+                                                                )
+                                                            }
+                                                        }
+                                                        Spacer(Modifier.width(6.dp))
+                                                        Icon(
+                                                            imageVector = Icons.Outlined.ChevronRight,
+                                                            contentDescription = null,
+                                                            tint = colors.inkMuted,
+                                                            modifier = Modifier.size(18.dp)
+                                                        )
+                                                    }
+                                                    if (idx < forum.subForums.lastIndex) {
+                                                        VefansHairline(modifier = Modifier.padding(horizontal = 12.dp))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
 

@@ -2,6 +2,10 @@ package com.vefans.pocket.ui.screens.home
 
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -32,7 +36,9 @@ import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.LocalShipping
+import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -73,6 +79,7 @@ import com.vefans.pocket.data.repository.VefansRepository
 import com.vefans.pocket.ui.components.ErrorStateView
 import com.vefans.pocket.ui.components.MonoStatText
 import com.vefans.pocket.ui.components.ScrollToTopButton
+import com.vefans.pocket.ui.components.recognizeThreadTidFromImageUri
 import com.vefans.pocket.ui.components.ThreadListSkeleton
 import com.vefans.pocket.ui.components.ThreadStatPill
 import com.vefans.pocket.ui.components.ThreadTitleWithModTag
@@ -100,6 +107,7 @@ fun HomeScreen(
 ) {
     val colors = VefansTheme.colors
     val dimens = VefansTheme.dimens
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val avatarCache by repository.avatarCache.collectAsState()
 
@@ -127,6 +135,24 @@ fun HomeScreen(
         if (portalData == null) load(false)
     }
 
+    var isRecognizingImage by remember { mutableStateOf(false) }
+    val scanImagePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            isRecognizingImage = true
+            val result = recognizeThreadTidFromImageUri(context, uri)
+            isRecognizingImage = false
+            if (result != null) {
+                Toast.makeText(context, "已通过${result.source}识别到帖子 #${result.tid}", Toast.LENGTH_SHORT).show()
+                onOpenThread(result.tid, "帖子 #${result.tid}")
+            } else {
+                Toast.makeText(context, "未在图片中识别到模载帖子二维码或链接", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -136,6 +162,31 @@ fun HomeScreen(
             title = "掌上Vefans",
             subtitle = activeMirror.removePrefix("https://").removePrefix("http://"),
             actions = {
+                IconButton(
+                    onClick = {
+                        if (!isRecognizingImage) {
+                            scanImagePicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        }
+                    },
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    if (isRecognizingImage) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = colors.primary
+                        )
+                    } else {
+                        Icon(
+                            Icons.Outlined.QrCodeScanner,
+                            "识图找帖",
+                            tint = colors.inkPrimary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
                 IconButton(onClick = onOpenMirrors, modifier = Modifier.size(38.dp)) {
                     Icon(Icons.Outlined.Dns, "切换线路", tint = colors.inkPrimary, modifier = Modifier.size(20.dp))
                 }
@@ -430,23 +481,6 @@ private fun ModeratorPushCarousel(
                         }
                     }
                 }
-            }
-
-            // Compact top-left label identifying the desktop 版主即时推送 block
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(10.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(Color.Black.copy(alpha = 0.56f))
-                    .padding(horizontal = 8.dp, vertical = 3.dp)
-            ) {
-                Text(
-                    text = "版主即时推送",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Medium,
-                    color = Color.White
-                )
             }
         }
     }

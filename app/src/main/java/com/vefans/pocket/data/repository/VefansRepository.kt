@@ -6,10 +6,12 @@ import android.net.Uri
 import android.os.Environment
 import android.util.LruCache
 import com.vefans.pocket.data.local.AppPreferences
+import com.vefans.pocket.data.model.AtMentionItem
 import com.vefans.pocket.data.model.AttachmentItem
 import com.vefans.pocket.data.model.AuthSession
 import com.vefans.pocket.data.model.ChatMessage
 import com.vefans.pocket.data.model.ChatRoomState
+import com.vefans.pocket.data.model.EditPostFormState
 import com.vefans.pocket.data.model.ForumPageData
 import com.vefans.pocket.data.model.ForumSmileyPack
 import com.vefans.pocket.data.model.LoginFormState
@@ -549,12 +551,14 @@ class VefansRepository(
 
     suspend fun searchThreads(keyword: String, page: Int = 1, nextPageUrl: String? = null): ActionResult<SearchPageData> =
         runCatching {
-            val html = if (!nextPageUrl.isNullOrBlank() && page > 1) {
+            var html = if (!nextPageUrl.isNullOrBlank() && page > 1) {
                 getHtml(nextPageUrl)
             } else {
-                val formHash = _cachedFormHash.value ?: run {
+                val formHash = _cachedFormHash.value?.takeIf { it.isNotBlank() } ?: run {
                     val searchHtml = getHtml("search.php")
-                    parser.extractFormHash(Jsoup.parse(searchHtml)).orEmpty()
+                    parser.extractFormHash(Jsoup.parse(searchHtml)).orEmpty().also {
+                        if (it.isNotBlank()) _cachedFormHash.value = it
+                    }
                 }
                 postForm(
                     "search.php?searchsubmit=yes",
@@ -562,11 +566,35 @@ class VefansRepository(
                         "formhash" to formHash,
                         "srchtxt" to keyword,
                         "srchtype" to "title",
+                        "srchfilter" to "all",
+                        "srchfrom" to "0",
+                        "before" to "",
+                        "orderby" to "lastpost",
+                        "ascdesc" to "desc",
+                        "srchfid[]" to "all",
                         "searchsubmit" to "true"
                     )
                 )
             }
+
+            // Follow Discuz! intermediate <meta http-equiv="refresh" content="0;url=search.php?searchid=...">
+            val metaRefreshUrl = Regex(
+                """<meta[^>]*http-equiv=["']?refresh["']?[^>]*content=["'][^"']*url=([^"'\s>]+)["']""",
+                RegexOption.IGNORE_CASE
+            ).find(html)?.groupValues?.getOrNull(1)?.replace("&amp;", "&")?.trim()
+            if (!metaRefreshUrl.isNullOrBlank() && metaRefreshUrl.contains("searchid=", ignoreCase = true)) {
+                html = getHtml(metaRefreshUrl)
+            }
+
             val parsed = parser.parseSearchResults(html, keyword, page)
+            if (parsed.results.isEmpty()) {
+                val doc = Jsoup.parse(html)
+                val boxMsg = doc.selectFirst("div.box.message p, div.alert_error, div.alert_info")?.text()?.trim()
+                if (!boxMsg.isNullOrBlank() && !boxMsg.contains("没有找到") && !boxMsg.contains("沒有找到")) {
+                    val cleanMsg = boxMsg.take(120)
+                    return@runCatching ActionResult.Error(cleanMsg)
+                }
+            }
             preferences.addSearchHistory(keyword)
             ActionResult.Success(parsed)
         }.getOrElse { ActionResult.Error(it.message ?: "搜索失败", it) }
@@ -742,6 +770,24 @@ class VefansRepository(
             if (!viewproHtml.isNullOrBlank()) {
                 parser.parseUserProfile(viewproHtml, merged, isViewingOtherUser = true)?.let { merged = it }
             }
+            // If spaceHtml exposes an explicit 個人信息/个人信息 tab link and we still lack full details, follow it directly
+            val afterViewpro = merged
+            if (!spaceHtml.isNullOrBlank() && afterViewpro != null && afterViewpro.profileDetails.size <= 1 && afterViewpro.creditsSummary.isEmpty()) {
+                val profileTabHref = Jsoup.parse(spaceHtml)
+                    .select("a")
+                    .firstOrNull { a ->
+                        val t = a.text().trim()
+                        t == "個人信息" || t == "个人信息" || t == "詳細信息" || t == "详细信息"
+                    }
+                    ?.attr("href")
+                    ?.takeIf { it.isNotBlank() && !it.startsWith("#") }
+                if (profileTabHref != null) {
+                    val tabHtml = runCatching { getHtml(profileTabHref) }.getOrNull()
+                    if (!tabHtml.isNullOrBlank()) {
+                        parser.parseUserProfile(tabHtml, afterViewpro, isViewingOtherUser = true)?.let { merged = it }
+                    }
+                }
+            }
             val currentMerged = merged
             if (currentMerged != null && currentMerged.recentPosts.isEmpty() && !threadsHtml.isNullOrBlank()) {
                 val fallbackPosts = parser.parseUserThreadRecords(threadsHtml)
@@ -761,6 +807,24 @@ class VefansRepository(
             }
             if (!viewproHtml.isNullOrBlank()) {
                 parser.parseUserProfile(viewproHtml, merged, isViewingOtherUser = true)?.let { merged = it }
+            }
+            // If spaceHtml exposes an explicit 個人信息/个人信息 tab link and we still lack full details, follow it directly
+            val afterViewpro = merged
+            if (!spaceHtml.isNullOrBlank() && afterViewpro != null && afterViewpro.profileDetails.size <= 1 && afterViewpro.creditsSummary.isEmpty()) {
+                val profileTabHref = Jsoup.parse(spaceHtml)
+                    .select("a")
+                    .firstOrNull { a ->
+                        val t = a.text().trim()
+                        t == "個人信息" || t == "个人信息" || t == "詳細信息" || t == "详细信息"
+                    }
+                    ?.attr("href")
+                    ?.takeIf { it.isNotBlank() && !it.startsWith("#") }
+                if (profileTabHref != null) {
+                    val tabHtml = runCatching { getHtml(profileTabHref) }.getOrNull()
+                    if (!tabHtml.isNullOrBlank()) {
+                        parser.parseUserProfile(tabHtml, afterViewpro, isViewingOtherUser = true)?.let { merged = it }
+                    }
+                }
             }
         }
         val finalProfile = merged ?: throw IOException("未找到该用户的资料")
@@ -834,6 +898,70 @@ class VefansRepository(
         }
     }.getOrElse { ActionResult.Error(it.message ?: "提交评分失败", it) }
 
+    suspend fun loadEditPostForm(
+        editUrl: String,
+        tid: String,
+        pid: String,
+        isFirstPost: Boolean
+    ): ActionResult<EditPostFormState> = runCatching {
+        val html = getHtml(editUrl)
+        val parsed = parser.parseEditPostForm(html, tid, pid, isFirstPost)
+        if (parsed.formHash.isNotBlank()) _cachedFormHash.value = parsed.formHash
+        ActionResult.Success(parsed)
+    }.getOrElse { ActionResult.Error(it.message ?: "获取编辑内容失败", it) }
+
+    suspend fun submitEditPost(
+        form: EditPostFormState,
+        newSubject: String,
+        newMessage: String
+    ): ActionResult<String> = runCatching {
+        val trimmedMessage = newMessage.trim()
+        if (trimmedMessage.isBlank()) return ActionResult.Error("正文内容不能为空")
+        if (form.isFirstPost && newSubject.trim().isBlank()) {
+            return ActionResult.Error("主帖标题不能为空")
+        }
+
+        val fields = linkedMapOf<String, String>()
+        fields.putAll(form.hiddenFields)
+        fields["formhash"] = form.formHash.ifBlank { _cachedFormHash.value.orEmpty() }
+        fields["tid"] = form.tid
+        fields["pid"] = form.pid
+        fields["subject"] = newSubject.trim()
+        fields["message"] = trimmedMessage
+        fields["editsubmit"] = "true"
+        if (!form.typeId.isNullOrBlank()) {
+            fields["typeid"] = form.typeId
+        }
+        fields["wysiwyg"] = "0"
+
+        val submitUrl = if (form.actionUrl.contains("editsubmit=", ignoreCase = true)) {
+            form.actionUrl
+        } else {
+            val sep = if (form.actionUrl.contains("?")) "&" else "?"
+            "${form.actionUrl}${sep}editsubmit=yes"
+        }
+
+        val resp = postForm(submitUrl, fields)
+        val doc = Jsoup.parse(resp)
+        val alertErr = doc.selectFirst("div.alert_error")?.text()?.trim()
+        val msgBox = doc.selectFirst("div.box.message p, div.alert_info")?.text()?.trim()
+        val isExplicitFail = !alertErr.isNullOrBlank() ||
+            (!msgBox.isNullOrBlank() && (
+                msgBox.contains("对不起") || msgBox.contains("對不起") ||
+                    msgBox.contains("没有权限") || msgBox.contains("沒有權限") ||
+                    msgBox.contains("不能为空") || msgBox.contains("不能為空") ||
+                    msgBox.contains("超过") || msgBox.contains("超過") ||
+                    msgBox.contains("错误") || msgBox.contains("錯誤")
+                ))
+
+        if (isExplicitFail) {
+            ActionResult.Error(alertErr ?: msgBox ?: "保存修改失败")
+        } else {
+            invalidateThreadCache(form.tid)
+            ActionResult.Success("已保存修改")
+        }
+    }.getOrElse { ActionResult.Error(it.message ?: "保存修改失败", it) }
+
     suspend fun postReply(
         fid: String,
         tid: String,
@@ -858,7 +986,10 @@ class VefansRepository(
                 val timePart = quoteTime?.takeIf { it.isNotBlank() }?.let { " 於 $it" }.orEmpty()
                 append("[quote]原帖由 [i]$quoteAuthor[/i]$timePart 发表\n$excerpt[/quote]\n")
             } else if (replyTargetFloor != null && !replyTargetAuthor.isNullOrBlank()) {
-                append("[b]回复 #${replyTargetFloor} $replyTargetAuthor：[/b]\n")
+                val atTag = "@$replyTargetAuthor"
+                if (!message.contains(atTag)) {
+                    append("$atTag ")
+                }
             }
             append(message.trim())
             attachmentIds.forEach { aid ->
@@ -866,9 +997,15 @@ class VefansRepository(
             }
         }
 
+        val replySubject = if (replyTargetFloor != null && !replyTargetAuthor.isNullOrBlank()) {
+            "回复 #${replyTargetFloor} 的帖子"
+        } else {
+            ""
+        }
+
         val fields = mutableMapOf(
             "formhash" to formHash,
-            "subject" to "",
+            "subject" to replySubject,
             "message" to finalMessage,
             "usesig" to "1",
             "replysubmit" to "true"
@@ -1043,6 +1180,23 @@ class VefansRepository(
         val enriched = enrichPmAvatars(parsed)
         ActionResult.Success(enriched)
     }.getOrElse { ActionResult.Error(it.message ?: "加载短消息失败", it) }
+
+    suspend fun loadAtMentions(): ActionResult<List<AtMentionItem>> = runCatching {
+        val html = getHtml("pm.php?folder=inbox")
+        val parsed = parser.parseAtMentions(html)
+        if (parsed.isNotEmpty()) {
+            triggerBackgroundAvatarResolution(parsed.map { it.sender })
+        }
+        ActionResult.Success(parsed)
+    }.getOrElse { ActionResult.Error(it.message ?: "加载 @我的 提醒失败", it) }
+
+    suspend fun dismissAtMention(item: AtMentionItem): ActionResult<Unit> = runCatching {
+        val url = item.dismissUrl
+        if (!url.isNullOrBlank()) {
+            runCatching { getHtml(url) }
+        }
+        ActionResult.Success(Unit)
+    }.getOrElse { ActionResult.Error(it.message ?: "标记已读失败", it) }
 
     private fun triggerBackgroundAvatarResolution(usernames: List<String>) {
         val missingNames = usernames

@@ -43,6 +43,7 @@ import coil.compose.AsyncImage
 import com.vefans.pocket.data.model.AuthSession
 import com.vefans.pocket.data.repository.VefansRepository
 import com.vefans.pocket.ui.components.MonoStatText
+import com.vefans.pocket.ui.components.UserGroupBadge
 import com.vefans.pocket.ui.components.VefansAvatar
 import com.vefans.pocket.ui.components.VefansBadge
 import com.vefans.pocket.ui.components.VefansCard
@@ -165,11 +166,7 @@ fun ProfileScreen(
                                             modifier = Modifier.weight(1f, fill = false)
                                         )
                                         if (session.userGroup.isNotBlank()) {
-                                            VefansBadge(
-                                                text = session.userGroup,
-                                                backgroundColor = colors.stickyBg,
-                                                contentColor = colors.stickyInk
-                                            )
+                                            UserGroupBadge(userGroup = session.userGroup)
                                         }
                                     }
                                     val subParts = buildList {

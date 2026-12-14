@@ -38,11 +38,17 @@ object AppUpdateManager {
     const val REPO_URL = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO"
     const val RELEASES_PAGE_URL = "$REPO_URL/releases"
     private const val LATEST_RELEASE_API = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases/latest"
+    private const val JSDELIVR_VERSION_JSON = "https://cdn.jsdelivr.net/gh/$GITHUB_OWNER/$GITHUB_REPO@main/version.json"
+
+    private val GH_PROXY_PREFIXES = listOf(
+        "https://hk.gh-proxy.com/",
+        "https://gh-proxy.com/"
+    )
 
     private val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
+            .connectTimeout(7, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
@@ -50,8 +56,8 @@ object AppUpdateManager {
 
     private val downloadClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
@@ -125,41 +131,74 @@ object AppUpdateManager {
     suspend fun checkForUpdate(
         currentVersion: String = BuildConfig.VERSION_NAME
     ): UpdateCheckResult = withContext(Dispatchers.IO) {
-        runCatching {
-            val req = Request.Builder()
-                .url(LATEST_RELEASE_API)
-                .header("Accept", "application/vnd.github+json")
-                .header("User-Agent", "VefansPocket/$currentVersion")
-                .get()
-                .build()
-            client.newCall(req).execute().use { resp ->
-                if (resp.code == 404) {
-                    // Repository has no published GitHub Release yet
-                    return@runCatching UpdateCheckResult.UpToDate(currentVersion)
+        val candidateUrls = listOf(
+            LATEST_RELEASE_API,
+            "${GH_PROXY_PREFIXES[0]}$LATEST_RELEASE_API",
+            "${GH_PROXY_PREFIXES[1]}$LATEST_RELEASE_API",
+            JSDELIVR_VERSION_JSON
+        )
+
+        var lastError: String? = null
+        var saw404 = false
+
+        for (url in candidateUrls) {
+            val outcome = runCatching {
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Accept", "application/vnd.github+json, application/json")
+                    .header("User-Agent", "VefansPocket/$currentVersion")
+                    .get()
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (resp.code == 404) {
+                        saw404 = true
+                        return@runCatching null
+                    }
+                    if (!resp.isSuccessful) {
+                        lastError = "HTTP ${resp.code}"
+                        return@runCatching null
+                    }
+                    val body = resp.body?.string().orEmpty()
+                    val info = parseReleaseJson(body)
+                    if (info == null) {
+                        lastError = "解析版本信息失败"
+                    }
+                    info
                 }
-                if (!resp.isSuccessful) {
-                    return@runCatching UpdateCheckResult.Error("检查更新失败 (HTTP ${resp.code})")
-                }
-                val body = resp.body?.string().orEmpty()
-                val info = parseReleaseJson(body)
-                    ?: return@runCatching UpdateCheckResult.Error("解析版本信息失败")
-                if (isRemoteVersionNewer(currentVersion, info.versionName)) {
-                    UpdateCheckResult.UpdateAvailable(info)
+            }.onFailure { e ->
+                lastError = e.message
+            }.getOrNull()
+
+            if (outcome != null) {
+                return@withContext if (isRemoteVersionNewer(currentVersion, outcome.versionName)) {
+                    UpdateCheckResult.UpdateAvailable(outcome)
                 } else {
                     UpdateCheckResult.UpToDate(currentVersion)
                 }
             }
-        }.getOrElse { e ->
-            UpdateCheckResult.Error(
-                if (e.message?.contains("Unable to resolve host", true) == true ||
-                    e.message?.contains("timeout", true) == true
-                ) {
-                    "无法连接 GitHub，请检查网络或稍后再试"
-                } else {
-                    e.message ?: "检查更新失败"
-                }
-            )
         }
+
+        if (saw404 && lastError == null) {
+            return@withContext UpdateCheckResult.UpToDate(currentVersion)
+        }
+        UpdateCheckResult.Error(
+            if (lastError?.contains("Unable to resolve host", true) == true ||
+                lastError?.contains("timeout", true) == true
+            ) {
+                "无法连接更新服务器，请检查网络或稍后再试"
+            } else {
+                "检查更新失败（${lastError ?: "网络异常"}）"
+            }
+        )
+    }
+
+    internal fun buildDownloadCandidateUrls(rawUrl: String): List<String> {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isBlank()) return emptyList()
+        if (!trimmed.startsWith("https://github.com/", ignoreCase = true)) {
+            return listOf(trimmed)
+        }
+        return GH_PROXY_PREFIXES.map { "$it$trimmed" } + trimmed
     }
 
     suspend fun downloadApk(
@@ -168,10 +207,9 @@ object AppUpdateManager {
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
-            val url = info.apkDownloadUrl?.takeIf { it.isNotBlank() }
+            val rawUrl = info.apkDownloadUrl?.takeIf { it.isNotBlank() }
                 ?: throw IOException("该版本未附带可直接下载的 APK 文件")
             val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-            // Clean previous cached update APKs
             updatesDir.listFiles()?.forEach { it.delete() }
 
             val safeFileName = (info.apkFileName?.takeIf { it.endsWith(".apk", true) }
@@ -179,34 +217,65 @@ object AppUpdateManager {
                 .replace(Regex("""[^a-zA-Z0-9._-]"""), "_")
             val targetFile = File(updatesDir, safeFileName)
 
-            val req = Request.Builder()
-                .url(url)
-                .header("User-Agent", "VefansPocket/${BuildConfig.VERSION_NAME}")
-                .get()
-                .build()
+            val candidates = buildDownloadCandidateUrls(rawUrl)
+            var lastError: Throwable? = null
 
-            downloadClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    throw IOException("下载安装包失败 (HTTP ${resp.code})")
-                }
-                val body = resp.body ?: throw IOException("下载响应为空")
-                val total = body.contentLength().takeIf { it > 0 } ?: info.apkSizeBytes
-                var downloaded = 0L
-                val buffer = ByteArray(16 * 1024)
-                body.byteStream().use { input ->
-                    FileOutputStream(targetFile).use { output ->
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read == -1) break
-                            output.write(buffer, 0, read)
-                            downloaded += read
-                            onProgress(downloaded, total)
+            for (url in candidates) {
+                targetFile.delete()
+                val attempt = runCatching {
+                    val req = Request.Builder()
+                        .url(url)
+                        .header("User-Agent", "VefansPocket/${BuildConfig.VERSION_NAME}")
+                        .get()
+                        .build()
+
+                    downloadClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            throw IOException("HTTP ${resp.code}")
                         }
-                        output.flush()
+                        val contentType = resp.header("Content-Type").orEmpty()
+                        if (contentType.contains("text/html", ignoreCase = true)) {
+                            throw IOException("镜像返回异常页面")
+                        }
+                        val body = resp.body ?: throw IOException("下载响应为空")
+                        val total = body.contentLength().takeIf { it > 0 } ?: info.apkSizeBytes
+                        var downloaded = 0L
+                        val buffer = ByteArray(16 * 1024)
+                        var checkedMagic = false
+                        body.byteStream().use { input ->
+                            FileOutputStream(targetFile).use { output ->
+                                while (true) {
+                                    val read = input.read(buffer)
+                                    if (read == -1) break
+                                    if (!checkedMagic && read >= 2) {
+                                        checkedMagic = true
+                                        // APK is a ZIP archive starting with 'P','K' (0x50, 0x4B)
+                                        if (buffer[0] != 0x50.toByte() || buffer[1] != 0x4B.toByte()) {
+                                            throw IOException("下载文件校验失败")
+                                        }
+                                    }
+                                    output.write(buffer, 0, read)
+                                    downloaded += read
+                                    onProgress(downloaded, total)
+                                }
+                                output.flush()
+                            }
+                        }
+                        if (downloaded < 100 * 1024L) {
+                            throw IOException("安装包不完整")
+                        }
                     }
                 }
+                if (attempt.isSuccess) {
+                    return@runCatching targetFile
+                } else {
+                    lastError = attempt.exceptionOrNull()
+                    targetFile.delete()
+                    onProgress(0L, info.apkSizeBytes)
+                }
             }
-            targetFile
+
+            throw IOException("所有下载线路均失败（${lastError?.message ?: "网络超时"}），可点击「浏览器打开」下载")
         }
     }
 

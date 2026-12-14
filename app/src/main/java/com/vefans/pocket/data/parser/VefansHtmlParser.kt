@@ -1,11 +1,13 @@
 package com.vefans.pocket.data.parser
 
+import com.vefans.pocket.data.model.AtMentionItem
 import com.vefans.pocket.data.model.AttachmentItem
 import com.vefans.pocket.data.model.AuthSession
 import com.vefans.pocket.data.model.BoardCategory
 import com.vefans.pocket.data.model.BoardItem
 import com.vefans.pocket.data.model.ChatMessage
 import com.vefans.pocket.data.model.ChatRoomState
+import com.vefans.pocket.data.model.EditPostFormState
 import com.vefans.pocket.data.model.ForumPageData
 import com.vefans.pocket.data.model.ForumSmileyItem
 import com.vefans.pocket.data.model.InlineLink
@@ -412,13 +414,18 @@ class VefansHtmlParser(
             val iconImg = row.selectFirst("img[data-src], img[src*=pic/]")
             val rawIcon = iconImg?.attr("data-src")?.takeIf { it.isNotBlank() } ?: iconImg?.attr("src")
             val today = Regex("""\d+""").find(row.selectFirst("h2 em")?.text().orEmpty())?.value.orEmpty()
+            val desc = row.select("th p, td p")
+                .map { it.text().trim() }
+                .firstOrNull { it.isNotBlank() && !it.startsWith("版主") && !it.startsWith("子版") }
+                .orEmpty()
             val lastLink = row.select("td.lastpost a[href*=redirect], td.lastpost a[href*=viewthread]")
                 .firstOrNull { it.text().isNotBlank() }
             val lastAuthor = row.selectFirst("td.lastpost a[href*=space]")?.text()?.trim().orEmpty()
             subForums.add(
                 BoardItem(
                     fid = subFid,
-                    name = link.text().trim(),
+                    name = toSimplifiedUiText(link.text().trim()),
+                    description = toSimplifiedUiText(desc),
                     todayPosts = today,
                     iconUrl = rawIcon?.let(resolveUrl),
                     lastPostTitle = lastLink?.text()?.trim().orEmpty(),
@@ -651,6 +658,7 @@ class VefansHtmlParser(
             val postTime = Regex("""\d{4}-\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2}""").find(postInfoText)?.value.orEmpty()
             val quoteUrl = postInfo?.selectFirst("a[href*=repquote=]")?.attr("href")?.let(resolveUrl)
             val pmUrl = postInfo?.selectFirst("a[href*=box.php], a[href*=pm.php]")?.attr("href")?.let(resolveUrl)
+            val editUrl = table.selectFirst("a[href*=post.php][href*=action=edit]")?.attr("href")?.let(resolveUrl)
 
             val deviceTag = contentCell.selectFirst("p.systemshow")?.text()?.trim()
 
@@ -662,8 +670,13 @@ class VefansHtmlParser(
             // Parse message blocks
             val messageDiv = contentCell.selectFirst("div[id=postmessage_$pid], div.t_msgfont")
             val blocks = mutableListOf<PostContentBlock>()
+            // Parse attachments upfront so inline [attach] file attachments can be placed at their exact original position
+            val allAttachments = parseAttachments(contentCell, tid)
+            val attachmentsByAid = allAttachments.associateBy { it.aid }
+            val inlineEmittedAids = mutableSetOf<String>()
+
             if (messageDiv != null) {
-                parseMessageElement(messageDiv, tid, blocks)
+                parseMessageElement(messageDiv, tid, blocks, attachmentsByAid, inlineEmittedAids)
             }
 
             // Strip duplicated inline `[ 本帖最後由 ... 編輯 ]` trailer from parsed text blocks if already extracted
@@ -680,9 +693,6 @@ class VefansHtmlParser(
 
             // Parse post ratings / score awards (`<fieldset><div class="newrank">...`)
             val ratings = parsePostRatings(contentCell)
-
-            // Parse attachments
-            val allAttachments = parseAttachments(contentCell, tid)
 
             // Auto-expand all free image attachments directly into post blocks so attached photos show inline
             val existingImgUrls = blocks.filterIsInstance<PostContentBlock.Image>().map { it.url }.toMutableSet()
@@ -723,6 +733,7 @@ class VefansHtmlParser(
             // 2. Link-only image attachments (e.g., <a href="attachment.php?aid=...">shot.png</a>)
             val remainingAttachments = mutableListOf<AttachmentItem>()
             for (attach in allAttachments) {
+                if (attach.aid in inlineEmittedAids) continue
                 if (attach.isImage && !attach.needsPurchase) {
                     val imgUrl = attach.previewImageUrl ?: attach.downloadUrl
                     if (existingImgUrls.add(imgUrl)) {
@@ -760,7 +771,8 @@ class VefansHtmlParser(
                     ratings = ratings,
                     attachments = remainingAttachments,
                     quoteUrl = quoteUrl,
-                    pmUrl = pmUrl
+                    pmUrl = pmUrl,
+                    editUrl = editUrl
                 )
             )
         }
@@ -795,7 +807,13 @@ class VefansHtmlParser(
         val linkUrl: String? = null
     )
 
-    private fun parseMessageElement(root: Element, tid: String, out: MutableList<PostContentBlock>) {
+    private fun parseMessageElement(
+        root: Element,
+        tid: String,
+        out: MutableList<PostContentBlock>,
+        attachmentsByAid: Map<String, AttachmentItem> = emptyMap(),
+        inlineEmittedAids: MutableSet<String> = mutableSetOf()
+    ) {
         val spanBuffer = mutableListOf<RichSpan>()
         var currentAlign = TextAlignMode.START
 
@@ -933,6 +951,21 @@ class VefansHtmlParser(
                 is Element -> {
                     val tag = node.tagName().lowercase()
                     if (tag in setOf("script", "style", "noscript", "iframe", "svg", "button")) return
+
+                    // Emit inline [attach] file attachments at their exact original position in the post
+                    if (tag == "span" && node.id().startsWith("attach_") && !node.id().endsWith("_menu")) {
+                        val link = node.selectFirst("a[href*=attachment.php], a[href*=attachment.html]")
+                        val aid = link?.attr("href")?.let { aidRegex.find(it)?.groupValues?.getOrNull(1) ?: it.hashCode().toString() }
+                        val attach = aid?.let { attachmentsByAid[it] }
+                        if (attach != null && (!attach.isImage || attach.needsPurchase)) {
+                            flushRichParagraph()
+                            if (inlineEmittedAids.add(attach.aid)) {
+                                out.add(PostContentBlock.Attachment(attach))
+                            }
+                            return
+                        }
+                    }
+
                     if (isHiddenNode(node)) return
 
                     // Real Discuz! code container (<div class="blockcode"><h5>原始碼:</h5><code>...</code></div> or <pre>)
@@ -1854,15 +1887,24 @@ class VefansHtmlParser(
                         rawPairs.add(k to v)
                     }
                 }
-            } else if (ths.isEmpty() && tds.size >= 2 && tds.size % 2 == 0) {
-                var i = 0
-                while (i + 1 < tds.size) {
-                    val k = tds[i].text().replace("\u00A0", " ").trim().trimEnd(':', '：')
-                    val v = tds[i + 1].text().replace("\u00A0", " ").trim()
+            } else if (ths.isEmpty() && tds.size >= 2) {
+                if (tds.size % 2 == 0) {
+                    var i = 0
+                    while (i + 1 < tds.size) {
+                        val k = tds[i].text().replace("\u00A0", " ").trim().trimEnd(':', '：')
+                        val v = tds[i + 1].text().replace("\u00A0", " ").trim()
+                        if (k.isNotBlank() && k.length <= 16 && v.isNotBlank() && v.length <= 120) {
+                            rawPairs.add(k to v)
+                        }
+                        i += 2
+                    }
+                } else {
+                    // Handle 3-column Discuz! layout rows (label td + value td + trailing spacer/action td)
+                    val k = tds[0].text().replace("\u00A0", " ").trim().trimEnd(':', '：')
+                    val v = tds[1].text().replace("\u00A0", " ").trim()
                     if (k.isNotBlank() && k.length <= 16 && v.isNotBlank() && v.length <= 120) {
                         rawPairs.add(k to v)
                     }
-                    i += 2
                 }
             }
         }
@@ -1878,9 +1920,15 @@ class VefansHtmlParser(
             }
         }
 
+        fun cleanGroupValue(v: String): String {
+            return v.replace("\u00A0", " ")
+                .replace(Regex("""\s*(?:有效期至|到期时间|到期時間).*$"""), "")
+                .trim()
+        }
+
         fun isValidGroupValue(v: String): Boolean {
-            val t = v.trim()
-            if (t.isBlank() || t.length > 18) return false
+            val t = cleanGroupValue(v)
+            if (t.isBlank() || t.length > 24) return false
             val bad = listOf("收费", "收費", "先令", "购买", "購買", "加入", "切换", "切換", "升级", "升級", "权限", "權限", "模载", "模載")
             if (bad.any { t.contains(it) }) return false
             if (Regex("""^\d+\s""").containsMatchIn(t)) return false
@@ -1890,7 +1938,7 @@ class VefansHtmlParser(
         val exactGroupKeys = setOf("用户组", "用戶組", "当前用户组", "當前用戶組", "会员级别", "會員級別", "级别", "級別", "头衔", "頭銜")
         var group = rawPairs.firstOrNull { (k, v) ->
             k in exactGroupKeys && isValidGroupValue(v)
-        }?.second.orEmpty()
+        }?.second?.let(::cleanGroupValue).orEmpty()
         if (group.isBlank() && isValidGroupValue(embeddedGroupFromName)) {
             group = embeddedGroupFromName
         }
@@ -1962,7 +2010,8 @@ class VefansHtmlParser(
         val detailKeywords = listOf(
             "UID", "会员编号", "會員編號", "注册日期", "註冊日期", "上次访问", "上次訪問",
             "最后登录", "最後登錄", "最后发表", "最後發表", "在线时间", "在線時間",
-            "页面访问量", "空間訪問量", "空间访问量", "平均每日发帖", "平均每日發帖",
+            "页面访问量", "頁面訪問量", "空間訪問量", "空间访问量",
+            "发帖数级别", "發帖數級別", "平均每日发帖", "平均每日發帖",
             "性别", "性別", "生日", "来自", "來自", "个人主页", "個人主頁", "QQ", "昵称", "暱稱"
         )
         val profileDetails = mutableListOf<Pair<String, String>>()
@@ -1973,7 +2022,8 @@ class VefansHtmlParser(
             "最後登錄", "最后登录" -> "最后登录"
             "最後發表", "最后发表" -> "最后发表"
             "在線時間", "在线时间" -> "在线时间"
-            "空間訪問量", "空间访问量", "页面访问量" -> "空间访问量"
+            "空間訪問量", "空间访问量", "页面访问量", "頁面訪問量" -> "页面访问量"
+            "發帖數級別", "发帖数级别" -> "发帖数级别"
             "性別", "性别" -> "性别"
             "來自", "来自" -> "来自"
             "個人主頁", "个人主页" -> "个人主页"
@@ -1992,11 +2042,11 @@ class VefansHtmlParser(
                 addDetail(k, v)
             }
         }
-        // Fallback scan for inline `注册日期: 2021-5-12` in <li>/<p>/<td>
-        doc.select("li, p, td").forEach { el ->
+        // Fallback scan for inline `注册日期: 2021-5-12` in <li>/<p>/<td>/<tr>
+        doc.select("li, p, td, tr").forEach { el ->
             val text = el.text().replace("\u00A0", " ").trim()
-            if (text.length > 100) return@forEach
-            val m = Regex("""(注册日期|註冊日期|上次访问|上次訪問|最后发表|最後發表|在线时间|在線時間)\s*[:：]\s*([^\s,;，；]+(?:\s+\d{1,2}:\d{2}|\s*小[时時])?)""").find(text)
+            if (text.length > 140) return@forEach
+            val m = Regex("""(注册日期|註冊日期|上次访问|上次訪問|最后发表|最後發表|在线时间|在線時間|页面访问量|頁面訪問量|发帖数级别|發帖數級別)\s*[:：]\s*([^\s,;，；]+(?:\s+\d{1,2}:\d{2}|\s*小[时時])?)""").find(text)
             if (m != null) {
                 addDetail(m.groupValues[1], m.groupValues[2])
             }
@@ -2005,17 +2055,30 @@ class VefansHtmlParser(
             profileDetails.add(0, "会员编号" to uid)
         }
 
-        // Medals on desktop viewpro / memcp
+        // Medals on desktop viewpro / memcp (both explicit medal rows and img[src*=medal])
         val medals = mutableListOf<UserMedal>()
-        doc.select("img[src*=medal], div.scrolling img, td img[src*=images/common/]").forEach { img ->
+        fun addMedalImg(img: Element) {
             val src = img.attr("data-src").ifBlank { img.attr("src") }.trim()
-            if (src.isBlank() || src.contains("star_level") || src.contains("online_") || src.contains("sendmail")) return@forEach
-            if (!src.contains("medal", true) && img.closest("div.scrolling") == null) return@forEach
+            if (src.isBlank() || src.contains("star_level", true) || src.contains("online_", true) || src.contains("sendmail", true)) return
             val resolved = resolveUrl(src)
             val title = img.attr("alt").ifBlank { img.attr("title") }.trim().ifBlank { "勋章" }
             if (medals.none { it.iconUrl == resolved }) {
                 medals.add(UserMedal(iconUrl = resolved, title = title))
             }
+        }
+        doc.select("table tr").forEach { tr ->
+            val cells = tr.select("> th, > td")
+            if (cells.size >= 2) {
+                val label = cells[0].text().replace("\u00A0", " ").trim().trimEnd(':', '：')
+                if (label == "勋章" || label == "勳章") {
+                    cells[1].select("img").forEach(::addMedalImg)
+                }
+            }
+        }
+        doc.select("img[src*=medal], div.scrolling img, td img[src*=images/common/]").forEach { img ->
+            val src = img.attr("data-src").ifBlank { img.attr("src") }.trim()
+            if (!src.contains("medal", true) && img.closest("div.scrolling") == null) return@forEach
+            addMedalImg(img)
         }
 
         // Signature / self-introduction
@@ -2695,5 +2758,126 @@ class VefansHtmlParser(
             }
         }
         return maxPage
+    }
+
+    fun parseEditPostForm(html: String, tid: String, pid: String, isFirstPost: Boolean): EditPostFormState {
+        val doc = parseCleanDoc(html)
+        val form = doc.selectFirst("form#postform, form[action*=action=edit]")
+        if (form == null) {
+            val errMsg = doc.selectFirst("div.box.message p, div.alert_error, div.alert_info")?.text()?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?.let(::toSimplifiedUiText)
+                ?: "无法加载编辑表单，可能没有编辑权限或登录已过期"
+            return EditPostFormState(
+                tid = tid,
+                pid = pid,
+                actionUrl = resolveUrl("post.php?action=edit&editsubmit=yes"),
+                formHash = extractFormHash(doc).orEmpty(),
+                isFirstPost = isFirstPost,
+                errorMessage = errMsg
+            )
+        }
+
+        val actionAttr = form.attr("action").ifBlank { "post.php?action=edit&editsubmit=yes" }
+        val resolvedAction = resolveUrl(actionAttr)
+        val hiddenFields = linkedMapOf<String, String>()
+        form.select("input[type=hidden]").forEach { input ->
+            val name = input.attr("name").trim()
+            if (name.isNotBlank()) {
+                hiddenFields[name] = input.attr("value")
+            }
+        }
+        form.select("input[type=checkbox][checked]").forEach { cb ->
+            val name = cb.attr("name").trim()
+            if (name.isNotBlank() && name != "delete") {
+                hiddenFields[name] = cb.attr("value").ifBlank { "1" }
+            }
+        }
+
+        val formHash = hiddenFields["formhash"].orEmpty().ifBlank { extractFormHash(doc).orEmpty() }
+        val subjectVal = form.selectFirst("input[name=subject]")?.attr("value").orEmpty()
+        val messageVal = form.selectFirst("textarea[name=message]")?.wholeText().orEmpty()
+        val selectedTypeId = form.selectFirst("select[name=typeid] option[selected]")?.attr("value")
+            ?.takeIf { it.isNotBlank() }
+            ?: hiddenFields["typeid"]?.takeIf { it.isNotBlank() }
+
+        return EditPostFormState(
+            tid = tid,
+            pid = pid,
+            actionUrl = resolvedAction,
+            formHash = formHash,
+            isFirstPost = isFirstPost || subjectVal.isNotBlank(),
+            subject = subjectVal,
+            message = messageVal,
+            typeId = selectedTypeId,
+            hiddenFields = hiddenFields
+        )
+    }
+
+    /**
+     * Parses global server-rendered `@了你` notifications (`#atNoticeBoxContainer .at-float-tip-item`)
+     * present on logged-in pages (portal.php, pm.php, viewthread.php, etc.).
+     */
+    fun parseAtMentions(html: String): List<AtMentionItem> {
+        val doc = parseCleanDoc(html)
+        val container = doc.selectFirst("#atNoticeBoxContainer, div.at-float-tip") ?: return emptyList()
+
+        // Try to extract the exact server AJAX URL pattern inside inline `function readAtNotice(...)`
+        val readAtScriptBlock = Regex(
+            """function\s+readAtNotice\s*\([^)]*\)\s*\{[\s\S]{0,900}\}""",
+            RegexOption.IGNORE_CASE
+        ).find(html)?.value.orEmpty()
+        val rawAjaxPath = Regex("""['"]([^'"\s]+\.php\?[^'"\s]*)['"]""")
+            .find(readAtScriptBlock)?.groupValues?.getOrNull(1)
+
+        val ptidRegex = Regex("""(?:ptid|tid)=(\d+)""", RegexOption.IGNORE_CASE)
+        val pidRegex = Regex("""pid=(\d+)""", RegexOption.IGNORE_CASE)
+        val noticeIdRegex = Regex("""readAtNotice\(\s*['"]?(\d+)['"]?""")
+
+        val results = mutableListOf<AtMentionItem>()
+        for (item in container.select(".at-float-tip-item")) {
+            val link = item.selectFirst("a[href*=redirect.php], a[href*=viewthread.php]") ?: continue
+            val href = link.attr("href").trim()
+            val tid = ptidRegex.find(href)?.groupValues?.getOrNull(1) ?: continue
+            val pid = pidRegex.find(href)?.groupValues?.getOrNull(1)
+
+            val closeOnClick = item.selectFirst("a.close-btn, a[onclick*=readAtNotice]")?.attr("onclick").orEmpty()
+            val noticeId = item.id().removePrefix("atNoticeBox_").takeIf { it.isNotBlank() && it.all(Char::isDigit) }
+                ?: noticeIdRegex.find(closeOnClick)?.groupValues?.getOrNull(1)
+                ?: "${tid}_${pid.orEmpty()}"
+
+            val sender = item.selectFirst("strong")?.text()?.trim().orEmpty().ifBlank { "车友" }
+            val spanText = item.selectFirst("span")?.text()?.replace("\u00A0", " ")?.trim().orEmpty()
+            val cleanMsg = spanText
+                .removePrefix(sender)
+                .replace("点击直达回帖", "")
+                .replace("點擊直達回帖", "")
+                .trim()
+                .trimEnd('，', ',')
+                .ifBlank { "在回帖 @ 了你" }
+
+            val dismissUrl = rawAjaxPath?.let { path ->
+                val urlWithId = when {
+                    path.endsWith("=") -> "$path$noticeId"
+                    path.contains("id=", true) -> path
+                    path.contains("?") -> "$path&id=$noticeId"
+                    else -> "$path?id=$noticeId"
+                }
+                resolveUrl(urlWithId)
+            }
+
+            results.add(
+                AtMentionItem(
+                    noticeId = noticeId,
+                    sender = sender,
+                    message = toSimplifiedUiText(cleanMsg),
+                    tid = tid,
+                    pid = pid,
+                    targetUrl = resolveUrl(href),
+                    dismissUrl = dismissUrl
+                )
+            )
+        }
+        return results.distinctBy { it.noticeId }
     }
 }
