@@ -1,5 +1,10 @@
 package com.vefans.pocket.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -11,6 +16,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -20,9 +26,17 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.NavigateBefore
+import androidx.compose.material.icons.automirrored.outlined.NavigateNext
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.WifiOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -36,21 +50,29 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import coil.size.Precision
@@ -407,6 +429,42 @@ fun ErrorStateView(
     }
 }
 
+/**
+ * Clean floating scroll-to-top button (appears only when scrolled down, zero heavy drop shadow).
+ */
+@Composable
+fun ScrollToTopButton(
+    visible: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = VefansTheme.colors
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn() + scaleIn(initialScale = 0.85f),
+        exit = fadeOut() + scaleOut(targetScale = 0.85f),
+        modifier = modifier
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = colors.surface,
+            border = BorderStroke(0.75.dp, colors.hairline),
+            modifier = Modifier
+                .size(42.dp)
+                .clickable(onClick = onClick)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.Outlined.KeyboardArrowUp,
+                    contentDescription = "回到顶部",
+                    tint = colors.inkPrimary,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+        }
+    }
+}
+
 @Composable
 fun MonoStatText(
     text: String,
@@ -422,4 +480,570 @@ fun MonoStatText(
         color = color,
         maxLines = 1
     )
+}
+
+private val MOD_PREFIX_TAG_REGEX = Regex(
+    """^(?:\[\s*(原|转|轉|改|原创|原創|转载|轉載|免费|免費|付费|付費)\s*]|【\s*(原|转|轉|改|原创|原創|转载|轉載|免费|免費|付费|付費)\s*】)\s*(.+)$"""
+)
+
+/**
+ * Renders a thread title while extracting OMSI/Mod prefix tags
+ * (`[原]`/`[转]`/`[改]`/`[免费]`/`[付费]` with [] or 【】) into a standalone badge right in front of the title.
+ * - `免费`/`免費` is always green; `付费`/`付費` is always red.
+ * - Other tags (`原`/`转`/`改`) follow moderator highlight color/bold/italic/underline settings.
+ */
+@Composable
+fun ThreadTitleWithModTag(
+    rawTitle: String,
+    titleColorHex: String? = null,
+    titleBold: Boolean = false,
+    titleItalic: Boolean = false,
+    titleUnderline: Boolean = false,
+    textStyle: TextStyle = MaterialTheme.typography.titleMedium,
+    maxLines: Int = 2,
+    modifier: Modifier = Modifier
+) {
+    val colors = VefansTheme.colors
+    val parsedColor = remember(titleColorHex, colors.isDark) {
+        titleColorHex?.let { hex ->
+            runCatching { Color(android.graphics.Color.parseColor(hex)) }.getOrNull()?.takeIf { c ->
+                val lum = 0.299f * c.red + 0.587f * c.green + 0.114f * c.blue
+                !(!colors.isDark && lum > 0.84f) && !(colors.isDark && lum < 0.18f)
+            }
+        }
+    }
+    val effectiveColor = parsedColor ?: colors.inkPrimary
+    val match = remember(rawTitle) { MOD_PREFIX_TAG_REGEX.find(rawTitle.trim()) }
+    val modTag = match?.let { it.groupValues[1].ifBlank { it.groupValues[2] } }
+    val cleanTitle = match?.groupValues?.getOrNull(3)?.trim()?.ifBlank { rawTitle } ?: rawTitle
+
+    val resolvedStyle = textStyle.copy(
+        fontWeight = if (titleBold) FontWeight.Bold else textStyle.fontWeight,
+        fontStyle = if (titleItalic) FontStyle.Italic else FontStyle.Normal,
+        textDecoration = if (titleUnderline) TextDecoration.Underline else null
+    )
+
+    if (modTag.isNullOrBlank()) {
+        Text(
+            text = cleanTitle,
+            style = resolvedStyle,
+            color = effectiveColor,
+            maxLines = maxLines,
+            overflow = TextOverflow.Ellipsis,
+            modifier = modifier
+        )
+    } else {
+        val (tagBg, tagInk) = when (modTag) {
+            "免费", "免費" -> if (colors.isDark) Color(0xFF162920) to Color(0xFF4ADE80) else Color(0xFFE8F7EE) to Color(0xFF16794B)
+            "付费", "付費" -> if (colors.isDark) Color(0xFF3A1720) to Color(0xFFFB7185) else Color(0xFFFDECEC) to Color(0xFFD11D42)
+            else -> if (parsedColor != null) {
+                parsedColor.copy(alpha = if (colors.isDark) 0.22f else 0.12f) to parsedColor
+            } else {
+                when (modTag) {
+                    "原", "原创", "原創" -> if (colors.isDark) Color(0xFF162920) to Color(0xFF4ADE80) else Color(0xFFE8F7EE) to Color(0xFF16794B)
+                    "转", "轉", "转载", "轉載" -> if (colors.isDark) Color(0xFF172538) to Color(0xFF60A5FA) else Color(0xFFEAF2FF) to Color(0xFF1D5FD1)
+                    "改" -> if (colors.isDark) Color(0xFF2C2415) to Color(0xFFFBBF24) else Color(0xFFFEF6E6) to Color(0xFFB4690E)
+                    else -> colors.surfaceRaised to effectiveColor
+                }
+            }
+        }
+        Row(
+            modifier = modifier,
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(tagBg)
+                    .padding(horizontal = 6.dp, vertical = 1.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = modTag,
+                    style = resolvedStyle.copy(
+                        fontWeight = if (titleBold) FontWeight.Bold else FontWeight.SemiBold
+                    ),
+                    color = tagInk,
+                    maxLines = 1
+                )
+            }
+            Text(
+                text = cleanTitle,
+                style = resolvedStyle,
+                color = effectiveColor,
+                maxLines = maxLines,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
+fun ThreadPreviewImagesGrid(
+    previewImages: List<String>,
+    totalImageCount: Int,
+    contentDescription: String,
+    modifier: Modifier = Modifier
+) {
+    if (previewImages.isEmpty()) return
+    val colors = VefansTheme.colors
+    val context = LocalContext.current
+
+    when (previewImages.size) {
+        1 -> {
+            AsyncImage(
+                model = ImageRequest.Builder(context)
+                    .data(previewImages[0])
+                    .size(640, 400)
+                    .precision(Precision.INEXACT)
+                    .allowRgb565(true)
+                    .crossfade(true)
+                    .build(),
+                contentDescription = contentDescription,
+                contentScale = ContentScale.Crop,
+                modifier = modifier
+                    .fillMaxWidth()
+                    .height(176.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(colors.surfaceRaised)
+            )
+        }
+        2 -> {
+            Row(
+                modifier = modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                previewImages.forEach { imgUrl ->
+                    AsyncImage(
+                        model = ImageRequest.Builder(context)
+                            .data(imgUrl)
+                            .size(480, 360)
+                            .precision(Precision.INEXACT)
+                            .allowRgb565(true)
+                            .crossfade(true)
+                            .build(),
+                        contentDescription = contentDescription,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(132.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.surfaceRaised)
+                    )
+                }
+            }
+        }
+        else -> {
+            val extraCount = (totalImageCount - 3).coerceAtLeast(0)
+            Row(
+                modifier = modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                previewImages.take(3).forEachIndexed { idx, imgUrl ->
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(104.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.surfaceRaised)
+                    ) {
+                        AsyncImage(
+                            model = ImageRequest.Builder(context)
+                                .data(imgUrl)
+                                .size(360, 360)
+                                .precision(Precision.INEXACT)
+                                .allowRgb565(true)
+                                .crossfade(true)
+                                .build(),
+                            contentDescription = contentDescription,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        if (idx == 2 && extraCount > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Color.Black.copy(alpha = 0.45f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "+$extraCount",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ThreadStatPill(
+    replies: String,
+    views: String,
+    modifier: Modifier = Modifier
+) {
+    val hasReplies = replies.isNotBlank()
+    val hasViews = views.isNotBlank()
+    if (!hasReplies && !hasViews) return
+    val colors = VefansTheme.colors
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(colors.surfaceRaised)
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        if (hasReplies) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.ChatBubbleOutline,
+                    contentDescription = "回复数",
+                    tint = colors.inkMuted,
+                    modifier = Modifier.size(12.dp)
+                )
+                MonoStatText(text = replies, color = colors.inkSecondary)
+            }
+        }
+        if (hasViews) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Visibility,
+                    contentDescription = "浏览数",
+                    tint = colors.inkMuted,
+                    modifier = Modifier.size(13.dp)
+                )
+                MonoStatText(text = views, color = colors.inkSecondary)
+            }
+        }
+    }
+}
+
+private sealed interface PaginationToken {
+    data class Page(val number: Int) : PaginationToken
+    data class Ellipsis(val key: String) : PaginationToken
+}
+
+private fun buildPaginationTokens(currentPage: Int, totalPages: Int): List<PaginationToken> {
+    if (totalPages <= 5) {
+        return (1..totalPages).map { PaginationToken.Page(it) }
+    }
+    return when {
+        currentPage <= 3 -> listOf(
+            PaginationToken.Page(1),
+            PaginationToken.Page(2),
+            PaginationToken.Page(3),
+            PaginationToken.Ellipsis("right"),
+            PaginationToken.Page(totalPages)
+        )
+        currentPage >= totalPages - 2 -> listOf(
+            PaginationToken.Page(1),
+            PaginationToken.Ellipsis("left"),
+            PaginationToken.Page(totalPages - 2),
+            PaginationToken.Page(totalPages - 1),
+            PaginationToken.Page(totalPages)
+        )
+        else -> listOf(
+            PaginationToken.Page(1),
+            PaginationToken.Ellipsis("left"),
+            PaginationToken.Page(currentPage - 1),
+            PaginationToken.Page(currentPage),
+            PaginationToken.Page(currentPage + 1),
+            PaginationToken.Ellipsis("right"),
+            PaginationToken.Page(totalPages)
+        )
+    }
+}
+
+/**
+ * Numbered pagination bar (`< 1 2 3 ... 473 >`). Tapping `...` opens the unified jump-page dialog.
+ */
+@Composable
+fun VefansPaginationBar(
+    currentPage: Int,
+    totalPages: Int,
+    onSelectPage: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    if (totalPages <= 1) return
+    val colors = VefansTheme.colors
+    var showJumpDialog by remember { mutableStateOf(false) }
+    val tokens = remember(currentPage, totalPages) { buildPaginationTokens(currentPage, totalPages) }
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 14.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        // Prev button
+        Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = colors.surface,
+            border = BorderStroke(0.75.dp, colors.hairline),
+            modifier = Modifier
+                .size(34.dp)
+                .clickable(enabled = currentPage > 1) { onSelectPage(currentPage - 1) }
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Outlined.NavigateBefore,
+                    contentDescription = "上一页",
+                    tint = if (currentPage > 1) colors.inkPrimary else colors.inkMuted.copy(alpha = 0.45f),
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+
+        // Numbered page pills & ellipsis
+        tokens.forEach { token ->
+            when (token) {
+                is PaginationToken.Page -> {
+                    val active = token.number == currentPage
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (active) colors.primary else colors.surface,
+                        border = if (active) null else BorderStroke(0.75.dp, colors.hairline),
+                        modifier = Modifier
+                            .height(34.dp)
+                            .defaultMinSize(minWidth = 34.dp)
+                            .clickable(enabled = !active) { onSelectPage(token.number) }
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 8.dp)
+                        ) {
+                            Text(
+                                text = token.number.toString(),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 13.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (active) colors.onPrimary else colors.inkPrimary,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+                is PaginationToken.Ellipsis -> {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = colors.surfaceRaised,
+                        modifier = Modifier
+                            .height(34.dp)
+                            .defaultMinSize(minWidth = 32.dp)
+                            .clickable { showJumpDialog = true }
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 6.dp)
+                        ) {
+                            Text(
+                                text = "···",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.inkSecondary,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Next button
+        Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = colors.surface,
+            border = BorderStroke(0.75.dp, colors.hairline),
+            modifier = Modifier
+                .size(34.dp)
+                .clickable(enabled = currentPage < totalPages) { onSelectPage(currentPage + 1) }
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Outlined.NavigateNext,
+                    contentDescription = "下一页",
+                    tint = if (currentPage < totalPages) colors.inkPrimary else colors.inkMuted.copy(alpha = 0.45f),
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
+
+    if (showJumpDialog) {
+        VefansJumpPageDialog(
+            currentPage = currentPage,
+            totalPages = totalPages,
+            onDismiss = { showJumpDialog = false },
+            onJump = { target ->
+                showJumpDialog = false
+                if (target != currentPage) onSelectPage(target)
+            }
+        )
+    }
+}
+
+/**
+ * Unified jump-page dialog matching VefansPocket's card/tonal UI style.
+ */
+@Composable
+fun VefansJumpPageDialog(
+    currentPage: Int,
+    totalPages: Int,
+    onDismiss: () -> Unit,
+    onJump: (Int) -> Unit
+) {
+    val colors = VefansTheme.colors
+    var input by remember(currentPage) { mutableStateOf(currentPage.toString()) }
+
+    fun submit() {
+        val target = input.toIntOrNull()?.coerceIn(1, totalPages) ?: currentPage
+        onJump(target)
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = colors.surface,
+            border = BorderStroke(0.75.dp, colors.hairline),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "跳转到指定页",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.inkPrimary
+                    )
+                    MonoStatText(text = "$currentPage / $totalPages", color = colors.inkMuted)
+                }
+
+                // Tonal numeric input matching the app's search/reply bar style
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.surfaceRaised)
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                ) {
+                    if (input.isEmpty()) {
+                        Text(
+                            text = "输入页码 (1 ~ $totalPages)",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.inkMuted
+                        )
+                    }
+                    BasicTextField(
+                        value = input,
+                        onValueChange = { raw ->
+                            input = raw.filter(Char::isDigit).take(6)
+                        },
+                        singleLine = true,
+                        textStyle = TextStyle(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.inkPrimary
+                        ),
+                        cursorBrush = SolidColor(colors.primary),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Number,
+                            imeAction = ImeAction.Go
+                        ),
+                        keyboardActions = KeyboardActions(onGo = { submit() }),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                // Quick shortcuts: 首页 / 末页
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = colors.surfaceRaised,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable { onJump(1) }
+                    ) {
+                        Text(
+                            text = "首页 (1)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.inkSecondary,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(vertical = 8.dp)
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = colors.surfaceRaised,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable { onJump(totalPages) }
+                    ) {
+                        Text(
+                            text = "末页 ($totalPages)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.inkSecondary,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(vertical = 8.dp)
+                        )
+                    }
+                }
+
+                VefansHairline()
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Surface(
+                        shape = VefansTheme.dimens.buttonShape,
+                        color = colors.surfaceRaised,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable(onClick = onDismiss)
+                    ) {
+                        Text(
+                            text = "取消",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = colors.inkSecondary,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(vertical = 10.dp)
+                        )
+                    }
+                    VefansPrimaryButton(
+                        text = "跳转",
+                        onClick = ::submit,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+    }
 }

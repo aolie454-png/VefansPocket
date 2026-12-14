@@ -49,11 +49,22 @@ data class PortalHighlightItem(
     val tid: String,
     val title: String,
     val author: String,
+    val authorAvatarUrl: String? = null,
     val forumName: String = "",
     val publishTime: String = "",
     val views: String = "",
     val replies: String = "",
-    val lastPostTime: String = ""
+    val lastPostTime: String = "",
+    val titleColorHex: String? = null,
+    val titleBold: Boolean = false,
+    val titleItalic: Boolean = false,
+    val titleUnderline: Boolean = false
+)
+
+data class ThreadPreviewMeta(
+    val authorAvatarUrl: String? = null,
+    val previewImages: List<String> = emptyList(),
+    val totalImageCount: Int = 0
 )
 
 data class BoardCategory(
@@ -88,6 +99,7 @@ data class ForumPageData(
     val currentPage: Int = 1,
     val totalPages: Int = 1,
     val formHash: String? = null,
+    val activeOrderBy: String = "",
     val canPost: Boolean = true,
     val accessDeniedMessage: String? = null
 )
@@ -108,7 +120,11 @@ data class ThreadSummary(
     val isDigest: Boolean = false,
     val hasAttachment: Boolean = false,
     val hasImage: Boolean = false,
-    val price: String? = null
+    val price: String? = null,
+    val titleColorHex: String? = null,
+    val titleBold: Boolean = false,
+    val titleItalic: Boolean = false,
+    val titleUnderline: Boolean = false
 )
 
 data class ThreadDetailData(
@@ -384,4 +400,26 @@ data class SmiliesAjaxPage(
     val items: List<ForumSmileyItem>,
     val totalPages: Int,
     val otherPacks: List<Pair<String, String>>
+)
+
+data class RateCreditField(
+    val fieldName: String,
+    val creditName: String,
+    val rangeText: String = "",
+    val remainingText: String = "",
+    val options: List<String> = emptyList(),
+    val minVal: Int = -10,
+    val maxVal: Int = 10
+)
+
+data class RateFormState(
+    val tid: String,
+    val pid: String,
+    val actionUrl: String,
+    val formHash: String,
+    val hiddenFields: Map<String, String> = emptyMap(),
+    val creditFields: List<RateCreditField> = emptyList(),
+    val quickReasons: List<String> = emptyList(),
+    val notifyDefault: Boolean = false,
+    val errorMessage: String? = null
 )

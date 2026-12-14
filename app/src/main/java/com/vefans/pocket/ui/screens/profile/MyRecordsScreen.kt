@@ -2,8 +2,10 @@ package com.vefans.pocket.ui.screens.profile
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -21,6 +23,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,6 +56,7 @@ fun MyRecordsScreen(
     val colors = VefansTheme.colors
     val dimens = VefansTheme.dimens
     val scope = rememberCoroutineScope()
+    val session by repository.session.collectAsState()
 
     var items by remember { mutableStateOf<List<UserThreadRecord>?>(null) }
     var isLoading by remember { mutableStateOf(true) }
@@ -92,36 +96,22 @@ fun MyRecordsScreen(
             ) {
                 Text("暂无记录", style = MaterialTheme.typography.bodyMedium, color = colors.inkMuted)
             }
-            else -> LazyColumn(modifier = Modifier.fillMaxSize()) {
+            else -> LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(
+                    horizontal = dimens.screenHorizontalPadding,
+                    vertical = 12.dp
+                ),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 items(items!!, key = { it.tid }) { rec ->
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onOpenThread(rec.tid, rec.title) }
-                            .padding(
-                                horizontal = dimens.screenHorizontalPadding,
-                                vertical = dimens.rowVerticalPadding
-                            )
-                    ) {
-                        Text(
-                            text = rec.title,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = colors.inkPrimary,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Spacer(Modifier.height(6.dp))
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (rec.forumName.isNotBlank()) {
-                                VefansBadge(rec.forumName.removeSurrounding("「", "」"))
-                            }
-                            Spacer(Modifier.weight(1f))
-                            if (rec.postTime.isNotBlank()) {
-                                MonoStatText(rec.postTime)
-                            }
-                        }
-                    }
-                    VefansHairline()
+                    SpacePostThreadCard(
+                        record = rec,
+                        authorName = session?.username.orEmpty(),
+                        authorAvatarUrl = session?.avatarUrl,
+                        repository = repository,
+                        onClick = { onOpenThread(rec.tid, rec.title) }
+                    )
                 }
             }
         }

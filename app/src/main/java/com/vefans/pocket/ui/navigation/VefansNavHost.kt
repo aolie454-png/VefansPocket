@@ -1,6 +1,9 @@
 package com.vefans.pocket.ui.navigation
 
+import android.content.ClipboardManager
+import android.content.Context
 import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -29,6 +32,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -40,9 +44,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -69,10 +77,79 @@ import com.vefans.pocket.ui.screens.post.CreateThreadScreen
 import com.vefans.pocket.ui.screens.profile.MyRecordsScreen
 import com.vefans.pocket.ui.screens.profile.ProfileScreen
 import com.vefans.pocket.ui.screens.profile.SettingsScreen
+import com.vefans.pocket.ui.screens.profile.UserProfileScreen
 import com.vefans.pocket.ui.screens.search.SearchScreen
 import com.vefans.pocket.ui.screens.thread.ThreadScreen
 import com.vefans.pocket.ui.theme.VefansTheme
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+object VefansClipboardGuard {
+    private const val PREF_NAME = "vefans_clipboard_guard"
+    private const val KEY_LAST_HANDLED = "last_handled_clip"
+
+    @Volatile
+    var lastSelfCopiedUrl: String? = null
+
+    fun markHandled(context: Context, text: String) {
+        lastSelfCopiedUrl = text
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_LAST_HANDLED, text)
+            .apply()
+    }
+
+    fun isAlreadyHandled(context: Context, text: String): Boolean {
+        if (text == lastSelfCopiedUrl) return true
+        val saved = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_LAST_HANDLED, null)
+        return text == saved
+    }
+}
+
+private val VEFANS_KNOWN_HOSTS = setOf(
+    "bbs.vefans.com",
+    "vefans.com",
+    "www.vefans.com",
+    "bbs.kingto.info",
+    "www.kingto.uk",
+    "kingto.uk",
+    "bbs.18wos.org",
+    "www.18wos.net",
+    "bbs.18wos.net"
+)
+
+private sealed interface ClipboardTarget {
+    data class Thread(val tid: String) : ClipboardTarget
+    data class Board(val fid: String) : ClipboardTarget
+    data class User(val uid: String) : ClipboardTarget
+}
+
+private fun parseVefansClipboardLink(rawText: String, extraHosts: Set<String>): ClipboardTarget? {
+    val url = Regex("""https?://[^\s<>"'\]）】]+""", RegexOption.IGNORE_CASE).find(rawText)?.value
+        ?: return null
+    val host = runCatching { Uri.parse(url).host?.lowercase().orEmpty() }.getOrDefault("")
+    if (host.isBlank() || (host !in VEFANS_KNOWN_HOSTS && host !in extraHosts)) return null
+
+    // 1. Thread link: viewthread.php?tid=..., thread-12345-1-1.html, redirect.php?goto=findpost&ptid=12345
+    val tid = Regex("""(?:[?&]tid=|[?&]ptid=|thread-)(\d+)""", RegexOption.IGNORE_CASE)
+        .find(url)?.groupValues?.getOrNull(1)
+    if (!tid.isNullOrBlank()) return ClipboardTarget.Thread(tid)
+
+    // 2. Board link: forumdisplay.php?fid=..., forum-166-1.html
+    val fid = Regex("""(?:[?&]fid=|forum-)(\d+)""", RegexOption.IGNORE_CASE)
+        .find(url)?.groupValues?.getOrNull(1)
+    if (!fid.isNullOrBlank()) return ClipboardTarget.Board(fid)
+
+    // 3. User space link: space.php?uid=..., space.html?action=viewpro&uid=...
+    val uid = Regex("""[?&]uid=(\d+)""", RegexOption.IGNORE_CASE)
+        .find(url)?.groupValues?.getOrNull(1)
+    if (!uid.isNullOrBlank() && url.contains("space", ignoreCase = true)) {
+        return ClipboardTarget.User(uid)
+    }
+
+    return null
+}
 
 private enum class MainTab(
     val route: String,
@@ -131,6 +208,48 @@ fun VefansAppShell(
     fun navigateThread(tid: String, title: String) {
         val enc = Uri.encode(title)
         navController.navigate("thread/$tid?title=$enc")
+    }
+
+    // Auto-detect copied Vefans forum links from clipboard when app is opened or resumed (persisted so each link jumps only once)
+    val appContext = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner, repository) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                scope.launch {
+                    // Brief delay so Android 10+ grants window focus for clipboard reads
+                    delay(260L)
+                    val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    val clipText = runCatching {
+                        cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(appContext)?.toString()?.trim()
+                    }.getOrNull().orEmpty()
+                    if (clipText.isBlank() || VefansClipboardGuard.isAlreadyHandled(appContext, clipText)) {
+                        return@launch
+                    }
+                    val customHosts = repository.mirrorManager.mirrors.value.map { it.host.lowercase() }.toSet()
+                    val target = parseVefansClipboardLink(clipText, customHosts) ?: return@launch
+                    VefansClipboardGuard.markHandled(appContext, clipText)
+                    when (target) {
+                        is ClipboardTarget.Thread -> {
+                            Toast.makeText(appContext, "已自动打开剪贴板中的帖子", Toast.LENGTH_SHORT).show()
+                            navigateThread(target.tid, "主题 #${target.tid}")
+                        }
+                        is ClipboardTarget.Board -> {
+                            Toast.makeText(appContext, "已自动打开剪贴板中的板块", Toast.LENGTH_SHORT).show()
+                            navigateBoard(target.fid, "板块 #${target.fid}")
+                        }
+                        is ClipboardTarget.User -> {
+                            Toast.makeText(appContext, "已自动打开剪贴板中的用户主页", Toast.LENGTH_SHORT).show()
+                            val encUid = Uri.encode(target.uid)
+                            navController.navigate("user?uid=$encUid&name=")
+                        }
+                    }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     Scaffold(
@@ -328,7 +447,30 @@ fun VefansAppShell(
                         onBack = { navController.popBackStack() },
                         onOpenLogin = { navController.navigate("login") },
                         onOpenThread = ::navigateThread,
-                        onOpenBoard = ::navigateBoard
+                        onOpenBoard = ::navigateBoard,
+                        onOpenUserProfile = { uid, name ->
+                            val encUid = Uri.encode(uid.orEmpty())
+                            val encName = Uri.encode(name)
+                            navController.navigate("user?uid=$encUid&name=$encName")
+                        }
+                    )
+                }
+
+                composable(
+                    route = "user?uid={uid}&name={name}",
+                    arguments = listOf(
+                        navArgument("uid") { type = NavType.StringType; defaultValue = "" },
+                        navArgument("name") { type = NavType.StringType; defaultValue = "" }
+                    )
+                ) { entry ->
+                    val uid = entry.arguments?.getString("uid")?.takeIf { it.isNotBlank() }
+                    val name = entry.arguments?.getString("name").orEmpty()
+                    UserProfileScreen(
+                        uid = uid,
+                        initialUsername = name,
+                        repository = repository,
+                        onBack = { navController.popBackStack() },
+                        onOpenThread = ::navigateThread
                     )
                 }
 

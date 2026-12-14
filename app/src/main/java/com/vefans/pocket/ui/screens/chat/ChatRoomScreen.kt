@@ -112,10 +112,13 @@ fun ChatRoomScreen(
         if (!silent) isLoading = true
         when (val res = repository.loadChatRoom()) {
             is ActionResult.Success -> {
-                val prevCount = chatState?.messages?.size ?: 0
+                val prevLastId = chatState?.messages?.lastOrNull()?.id
+                val newLastId = res.data.messages.lastOrNull()?.id
                 chatState = res.data
-                if (res.data.messages.size > prevCount && res.data.messages.isNotEmpty()) {
-                    listState.animateScrollToItem(res.data.messages.lastIndex)
+                // With reverseLayout = true, initial load opens directly at the bottom (index 0).
+                // Only smoothly scroll to index 0 when a brand-new message arrives while user is near bottom.
+                if (prevLastId != null && newLastId != null && newLastId != prevLastId && listState.firstVisibleItemIndex <= 1) {
+                    listState.animateScrollToItem(0)
                 }
             }
             is ActionResult.Error -> {
@@ -239,8 +242,12 @@ fun ChatRoomScreen(
                     }
                 }
                 chatState != null -> {
+                    val reversedMessages = remember(chatState!!.messages) {
+                        chatState!!.messages.asReversed()
+                    }
                     LazyColumn(
                         state = listState,
+                        reverseLayout = true,
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(
                             horizontal = dimens.screenHorizontalPadding,
@@ -248,7 +255,7 @@ fun ChatRoomScreen(
                         ),
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        items(chatState!!.messages, key = { it.id }) { msg ->
+                        items(reversedMessages, key = { it.id }) { msg ->
                             val liveAvatar = msg.avatarUrl?.takeIf { it.isNotBlank() }
                                 ?: avatarMap[msg.author]?.takeIf { it.isNotBlank() }
                             ChatMessageRow(

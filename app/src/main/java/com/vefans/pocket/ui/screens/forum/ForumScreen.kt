@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.NavigateBefore
@@ -43,6 +44,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -52,18 +55,28 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.vefans.pocket.data.model.BoardItem
 import com.vefans.pocket.data.model.ThreadSummary
+import com.vefans.pocket.data.model.ThreadTypeFilter
 import com.vefans.pocket.data.repository.ActionResult
 import com.vefans.pocket.data.repository.VefansRepository
 import com.vefans.pocket.ui.components.ErrorStateView
 import com.vefans.pocket.ui.components.MonoStatText
+import com.vefans.pocket.ui.components.ScrollToTopButton
 import com.vefans.pocket.ui.components.ThreadListSkeleton
+import com.vefans.pocket.ui.components.ThreadPreviewImagesGrid
+import com.vefans.pocket.ui.components.ThreadStatPill
+import com.vefans.pocket.ui.components.ThreadTitleWithModTag
+import com.vefans.pocket.ui.components.VefansAvatar
 import com.vefans.pocket.ui.components.VefansBadge
 import com.vefans.pocket.ui.components.VefansCard
 import com.vefans.pocket.ui.components.VefansHairline
+import com.vefans.pocket.ui.components.VefansPaginationBar
 import com.vefans.pocket.ui.components.VefansTopBar
 import com.vefans.pocket.ui.theme.VefansTheme
 import kotlinx.coroutines.launch
@@ -87,9 +100,17 @@ fun ForumScreen(
     val colors = VefansTheme.colors
     val dimens = VefansTheme.dimens
     val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
+    val avatarCache by repository.avatarCache.collectAsState()
 
-    var sortOrder by remember(fid) { mutableStateOf(ForumSortOrder.LAST_POST) }
-    var data by remember(fid) { mutableStateOf(repository.getCachedForum(fid, 1, null, false, ForumSortOrder.LAST_POST.apiValue)) }
+    // null = respect each board's own webpage default sort (no orderby param); non-null = user manually switched
+    var userSortOverride by remember(fid) { mutableStateOf<ForumSortOrder?>(null) }
+    // When a container board (e.g. OMSI 2 mod区) has 0 threads of its own, auto-open its first sub-forum in place
+    var activeSubFid by remember(fid) { mutableStateOf<String?>(null) }
+    var parentSubForums by remember(fid) { mutableStateOf<List<BoardItem>>(emptyList()) }
+    val effectiveFid = activeSubFid ?: fid
+
+    var data by remember(fid) { mutableStateOf(repository.getCachedForum(fid, 1, null, false, "")) }
     var isLoading by remember(fid) { mutableStateOf(data == null) }
     var isRefreshing by remember(fid) { mutableStateOf(false) }
     var errorMsg by remember(fid) { mutableStateOf<String?>(null) }
@@ -98,26 +119,69 @@ fun ForumScreen(
     var selectedTypeId by remember(fid) { mutableStateOf<String?>(null) }
     var digestOnly by remember(fid) { mutableStateOf(false) }
     var stickyExpanded by remember(fid) { mutableStateOf(false) }
+    // Keep full filter chip list per board so selecting a type (which Discuz! turns into non-link <strong>) never loses its chip
+    var cachedTypeFilters by remember(effectiveFid) { mutableStateOf<List<ThreadTypeFilter>>(emptyList()) }
+    LaunchedEffect(data?.fid, data?.typeFilters, selectedTypeId, digestOnly) {
+        val incoming = data?.typeFilters.orEmpty()
+        if (incoming.isNotEmpty() && (cachedTypeFilters.isEmpty() || (selectedTypeId == null && !digestOnly))) {
+            cachedTypeFilters = incoming
+        }
+    }
+
+    val effectiveSortOrder = userSortOverride ?: when (data?.activeOrderBy?.lowercase()) {
+        "dateline" -> ForumSortOrder.DATELINE
+        else -> ForumSortOrder.LAST_POST
+    }
 
     fun load(
         targetPage: Int,
         typeId: String?,
         digest: Boolean,
-        order: ForumSortOrder = sortOrder,
-        refresh: Boolean = false
+        order: ForumSortOrder? = userSortOverride,
+        refresh: Boolean = false,
+        targetFid: String = effectiveFid
     ) {
+        val apiOrder = order?.apiValue.orEmpty()
         scope.launch {
             if (refresh) {
                 isRefreshing = true
             } else {
-                val cached = repository.getCachedForum(fid, targetPage, typeId, digest, order.apiValue)
+                val cached = repository.getCachedForum(targetFid, targetPage, typeId, digest, apiOrder)
                 if (cached != null) data = cached else isLoading = true
             }
             errorMsg = null
-            when (val res = repository.loadForum(fid, targetPage, typeId, digest, order.apiValue, forceRefresh = refresh)) {
+            when (val res = repository.loadForum(targetFid, targetPage, typeId, digest, apiOrder, forceRefresh = refresh)) {
                 is ActionResult.Success -> {
-                    data = res.data
-                    page = targetPage
+                    val loaded = res.data
+                    // Auto-open first sub-forum in place when entering a container board with no threads of its own
+                    if (targetFid == fid &&
+                        activeSubFid == null &&
+                        typeId == null &&
+                        !digest &&
+                        loaded.threads.isEmpty() &&
+                        loaded.subForums.isNotEmpty()
+                    ) {
+                        val firstSub = loaded.subForums.first()
+                        parentSubForums = loaded.subForums
+                        activeSubFid = firstSub.fid
+                        val cachedSub = repository.getCachedForum(firstSub.fid, 1, null, false, "")
+                        if (cachedSub != null) data = cachedSub
+                        when (val subRes = repository.loadForum(firstSub.fid, 1, null, false, "", forceRefresh = refresh)) {
+                            is ActionResult.Success -> {
+                                data = subRes.data
+                                page = 1
+                                if (!refresh) listState.scrollToItem(0)
+                            }
+                            is ActionResult.Error -> {
+                                data = loaded
+                                errorMsg = subRes.message
+                            }
+                        }
+                    } else {
+                        data = loaded
+                        page = targetPage
+                        if (!refresh) listState.scrollToItem(0)
+                    }
                 }
                 is ActionResult.Error -> errorMsg = res.message
             }
@@ -127,10 +191,14 @@ fun ForumScreen(
     }
 
     LaunchedEffect(fid) {
-        load(1, null, false, ForumSortOrder.LAST_POST, refresh = false)
+        load(1, null, false, null, refresh = false, targetFid = fid)
     }
 
-    val title = data?.forumName?.takeIf { it.isNotBlank() } ?: initialName.ifBlank { "板块" }
+    val title = if (activeSubFid != null && initialName.isNotBlank()) {
+        initialName
+    } else {
+        data?.forumName?.takeIf { it.isNotBlank() } ?: initialName.ifBlank { "板块" }
+    }
 
     Scaffold(
         containerColor = colors.canvas,
@@ -142,7 +210,10 @@ fun ForumScreen(
                 onBack = onBack,
                 actions = {
                     IconButton(
-                        onClick = { onCreateThread(fid, title) },
+                        onClick = {
+                            val postBoardName = data?.forumName?.takeIf { it.isNotBlank() } ?: title
+                            onCreateThread(effectiveFid, postBoardName)
+                        },
                         modifier = Modifier.size(38.dp)
                     ) {
                         Icon(Icons.Outlined.Create, "发帖", tint = colors.inkPrimary, modifier = Modifier.size(20.dp))
@@ -174,44 +245,69 @@ fun ForumScreen(
                 )
                 data != null -> {
                     val forum = data!!
+                    val showBackToTop by remember { derivedStateOf { listState.firstVisibleItemIndex > 2 } }
                     PullToRefreshBox(
                         isRefreshing = isRefreshing,
                         onRefresh = { load(page, selectedTypeId, digestOnly, refresh = true) },
                         modifier = Modifier.fillMaxSize()
                     ) {
                         LazyColumn(
+                            state = listState,
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(bottom = 24.dp)
                         ) {
-                            // Sub-forums row
-                            if (forum.subForums.isNotEmpty()) {
+                            // Sub-forums row (keeps sibling tabs visible when auto-opened from a container board)
+                            val displayedSubForums = if (parentSubForums.isNotEmpty()) parentSubForums else forum.subForums
+                            if (displayedSubForums.isNotEmpty()) {
                                 item(key = "subforums_row") {
                                     LazyRow(
                                         contentPadding = PaddingValues(
                                             horizontal = dimens.screenHorizontalPadding,
                                             vertical = 10.dp
                                         ),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        items(forum.subForums, key = { it.fid }) { sub ->
+                                        items(displayedSubForums, key = { it.fid }) { sub ->
+                                            val isActiveSub = activeSubFid != null && sub.fid == activeSubFid
                                             Surface(
-                                                shape = RoundedCornerShape(6.dp),
-                                                color = colors.surface,
-                                                border = BorderStroke(0.75.dp, colors.hairline),
-                                                modifier = Modifier.clickable { onOpenBoard(sub.fid, sub.name) }
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = if (isActiveSub) colors.primary else colors.surface,
+                                                border = if (isActiveSub) null else BorderStroke(0.75.dp, colors.hairline),
+                                                modifier = Modifier
+                                                    .height(32.dp)
+                                                    .clickable {
+                                                        if (parentSubForums.isNotEmpty()) {
+                                                            if (sub.fid != activeSubFid) {
+                                                                activeSubFid = sub.fid
+                                                                selectedTypeId = null
+                                                                digestOnly = false
+                                                                userSortOverride = null
+                                                                stickyExpanded = false
+                                                                load(1, null, false, null, refresh = false, targetFid = sub.fid)
+                                                            }
+                                                        } else {
+                                                            onOpenBoard(sub.fid, sub.name)
+                                                        }
+                                                    }
                                             ) {
                                                 Row(
-                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                                    modifier = Modifier.padding(horizontal = 11.dp),
                                                     verticalAlignment = Alignment.CenterVertically,
                                                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                                                 ) {
                                                     Text(
                                                         text = sub.name.removeSurrounding("「", "」"),
                                                         style = MaterialTheme.typography.labelMedium,
-                                                        color = colors.inkPrimary
+                                                        fontWeight = if (isActiveSub) FontWeight.SemiBold else FontWeight.Normal,
+                                                        color = if (isActiveSub) colors.onPrimary else colors.inkPrimary,
+                                                        maxLines = 1
                                                     )
                                                     if (sub.todayPosts.isNotBlank() && sub.todayPosts != "0") {
-                                                        MonoStatText("+${sub.todayPosts}")
+                                                        MonoStatText(
+                                                            text = "+${sub.todayPosts}",
+                                                            color = if (isActiveSub) colors.onPrimary.copy(alpha = 0.85f) else colors.inkMuted
+                                                        )
                                                     }
                                                 }
                                             }
@@ -245,7 +341,7 @@ fun ForumScreen(
                                                 onClick = {
                                                     selectedTypeId = null
                                                     digestOnly = false
-                                                    load(1, null, false, sortOrder)
+                                                    load(1, null, false, userSortOverride)
                                                 }
                                             )
                                         }
@@ -256,18 +352,19 @@ fun ForumScreen(
                                                 onClick = {
                                                     selectedTypeId = null
                                                     digestOnly = true
-                                                    load(1, null, true, sortOrder)
+                                                    load(1, null, true, userSortOverride)
                                                 }
                                             )
                                         }
-                                        items(forum.typeFilters, key = { it.typeId }) { tf ->
+                                        val activeTypeFilters = if (cachedTypeFilters.isNotEmpty()) cachedTypeFilters else forum.typeFilters
+                                        items(activeTypeFilters, key = { it.typeId }) { tf ->
                                             FilterTabText(
                                                 label = tf.name,
                                                 selected = selectedTypeId == tf.typeId,
                                                 onClick = {
                                                     selectedTypeId = tf.typeId
                                                     digestOnly = false
-                                                    load(1, tf.typeId, false, sortOrder)
+                                                    load(1, tf.typeId, false, userSortOverride)
                                                 }
                                             )
                                         }
@@ -290,7 +387,7 @@ fun ForumScreen(
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         ForumSortOrder.entries.forEach { order ->
-                                            val selected = sortOrder == order
+                                            val selected = effectiveSortOrder == order
                                             Text(
                                                 text = order.label,
                                                 style = MaterialTheme.typography.labelMedium,
@@ -298,8 +395,8 @@ fun ForumScreen(
                                                 color = if (selected) colors.primary else colors.inkMuted,
                                                 modifier = Modifier
                                                     .clickable {
-                                                        if (sortOrder != order) {
-                                                            sortOrder = order
+                                                        if (effectiveSortOrder != order) {
+                                                            userSortOverride = order
                                                             load(1, selectedTypeId, digestOnly, order)
                                                         }
                                                     }
@@ -393,25 +490,42 @@ fun ForumScreen(
                                                 }
                                                 VefansHairline()
                                                 visibleSticky.forEachIndexed { idx, thread ->
+                                                    val pinTint = when (thread.stickyLabel) {
+                                                        "全局置顶" -> colors.primary
+                                                        "分类置顶" -> colors.warning
+                                                        else -> colors.inkSecondary
+                                                    }
                                                     Row(
                                                         modifier = Modifier
                                                             .fillMaxWidth()
                                                             .clickable { onOpenThread(thread.tid, thread.title) }
                                                             .padding(horizontal = 14.dp, vertical = 10.dp),
-                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        verticalAlignment = Alignment.Top,
                                                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                                                     ) {
-                                                        VefansBadge(
-                                                            text = thread.stickyLabel ?: "置顶",
-                                                            backgroundColor = colors.stickyBg,
-                                                            contentColor = colors.stickyInk
-                                                        )
-                                                        Text(
-                                                            text = thread.title,
-                                                            style = MaterialTheme.typography.bodyMedium,
-                                                            color = colors.inkPrimary,
-                                                            maxLines = 1,
-                                                            overflow = TextOverflow.Ellipsis,
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .padding(top = 2.dp)
+                                                                .size(20.dp)
+                                                                .clip(RoundedCornerShape(5.dp))
+                                                                .background(pinTint.copy(alpha = if (colors.isDark) 0.2f else 0.12f)),
+                                                            contentAlignment = Alignment.Center
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = Icons.Outlined.PushPin,
+                                                                contentDescription = thread.stickyLabel ?: "置顶",
+                                                                tint = pinTint,
+                                                                modifier = Modifier.size(12.dp)
+                                                            )
+                                                        }
+                                                        ThreadTitleWithModTag(
+                                                            rawTitle = thread.title,
+                                                            titleColorHex = thread.titleColorHex,
+                                                            titleBold = thread.titleBold,
+                                                            titleItalic = thread.titleItalic,
+                                                            titleUnderline = thread.titleUnderline,
+                                                            textStyle = MaterialTheme.typography.bodyMedium,
+                                                            maxLines = 2,
                                                             modifier = Modifier.weight(1f)
                                                         )
                                                     }
@@ -472,7 +586,9 @@ fun ForumScreen(
                                 items(normalThreads, key = { "normal_${it.tid}" }) { thread ->
                                     ThreadSummaryRow(
                                         thread = thread,
-                                        showLastPostTime = sortOrder == ForumSortOrder.LAST_POST,
+                                        repository = repository,
+                                        cachedAvatarUrl = avatarCache[thread.author],
+                                        showLastPostTime = effectiveSortOrder == ForumSortOrder.LAST_POST,
                                         onClick = { onOpenThread(thread.tid, thread.title) }
                                     )
                                 }
@@ -480,57 +596,75 @@ fun ForumScreen(
 
                             if (forum.totalPages > 1) {
                                 item(key = "pagination") {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(vertical = 16.dp)
-                                            .navigationBarsPadding(),
-                                        horizontalArrangement = Arrangement.Center,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Surface(
-                                            shape = dimens.buttonShape,
-                                            color = colors.canvas,
-                                            border = BorderStroke(0.75.dp, colors.hairline),
-                                            modifier = Modifier.clickable(enabled = page > 1) {
-                                                if (page > 1) load(page - 1, selectedTypeId, digestOnly)
-                                            }
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Icon(Icons.AutoMirrored.Outlined.NavigateBefore, null, tint = colors.inkPrimary, modifier = Modifier.size(18.dp))
-                                                Text("上一页", style = MaterialTheme.typography.labelMedium, color = colors.inkPrimary)
-                                            }
-                                        }
-                                        Spacer(Modifier.width(16.dp))
-                                        MonoStatText(text = "${forum.currentPage} / ${forum.totalPages}", color = colors.inkPrimary)
-                                        Spacer(Modifier.width(16.dp))
-                                        Surface(
-                                            shape = dimens.buttonShape,
-                                            color = colors.canvas,
-                                            border = BorderStroke(0.75.dp, colors.hairline),
-                                            modifier = Modifier.clickable(enabled = page < forum.totalPages) {
-                                                if (page < forum.totalPages) load(page + 1, selectedTypeId, digestOnly)
-                                            }
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Text("下一页", style = MaterialTheme.typography.labelMedium, color = colors.inkPrimary)
-                                                Icon(Icons.AutoMirrored.Outlined.NavigateNext, null, tint = colors.inkPrimary, modifier = Modifier.size(18.dp))
-                                            }
-                                        }
-                                    }
+                                    VefansPaginationBar(
+                                        currentPage = forum.currentPage,
+                                        totalPages = forum.totalPages,
+                                        onSelectPage = { target -> load(target, selectedTypeId, digestOnly) },
+                                        modifier = Modifier.navigationBarsPadding()
+                                    )
                                 }
                             }
                         }
                     }
+
+                    ScrollToTopButton(
+                        visible = showBackToTop,
+                        onClick = { scope.launch { listState.animateScrollToItem(0) } },
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .navigationBarsPadding()
+                            .padding(end = 16.dp, bottom = 16.dp)
+                    )
                 }
             }
         }
+    }
+}
+
+private fun forumTagPalette(label: String, isDark: Boolean): Pair<androidx.compose.ui.graphics.Color, androidx.compose.ui.graphics.Color> {
+    val clean = label.trim()
+    if (clean == "精华" || clean == "精華") {
+        // Digest is ALWAYS purple
+        return if (isDark) {
+            androidx.compose.ui.graphics.Color(0xFF2B1C42) to androidx.compose.ui.graphics.Color(0xFFC4B5FD)
+        } else {
+            androidx.compose.ui.graphics.Color(0xFFF3E8FF) to androidx.compose.ui.graphics.Color(0xFF7C3AED)
+        }
+    }
+    val lightPalette = listOf(
+        androidx.compose.ui.graphics.Color(0xFFEAF2FF) to androidx.compose.ui.graphics.Color(0xFF1D5FD1), // blue
+        androidx.compose.ui.graphics.Color(0xFFE8F7EE) to androidx.compose.ui.graphics.Color(0xFF16794B), // emerald
+        androidx.compose.ui.graphics.Color(0xFFFEF6E6) to androidx.compose.ui.graphics.Color(0xFFB4690E), // amber
+        androidx.compose.ui.graphics.Color(0xFFE6F6F8) to androidx.compose.ui.graphics.Color(0xFF0E7490), // cyan
+        androidx.compose.ui.graphics.Color(0xFFEEF2FF) to androidx.compose.ui.graphics.Color(0xFF4338CA), // indigo
+        androidx.compose.ui.graphics.Color(0xFFFDF2F4) to androidx.compose.ui.graphics.Color(0xFFBE123C)  // rose
+    )
+    val darkPalette = listOf(
+        androidx.compose.ui.graphics.Color(0xFF172538) to androidx.compose.ui.graphics.Color(0xFF60A5FA),
+        androidx.compose.ui.graphics.Color(0xFF162920) to androidx.compose.ui.graphics.Color(0xFF4ADE80),
+        androidx.compose.ui.graphics.Color(0xFF2C2415) to androidx.compose.ui.graphics.Color(0xFFFBBF24),
+        androidx.compose.ui.graphics.Color(0xFF132A30) to androidx.compose.ui.graphics.Color(0xFF22D3EE),
+        androidx.compose.ui.graphics.Color(0xFF1E2240) to androidx.compose.ui.graphics.Color(0xFF818CF8),
+        androidx.compose.ui.graphics.Color(0xFF331822) to androidx.compose.ui.graphics.Color(0xFFFB7185)
+    )
+    val palette = if (isDark) darkPalette else lightPalette
+    val idx = (clean.hashCode() and Int.MAX_VALUE) % palette.size
+    return palette[idx]
+}
+
+private fun resolveThreadTitleColor(
+    hex: String?,
+    fallback: androidx.compose.ui.graphics.Color,
+    isDark: Boolean
+): androidx.compose.ui.graphics.Color {
+    if (hex.isNullOrBlank()) return fallback
+    val parsed = runCatching { androidx.compose.ui.graphics.Color(android.graphics.Color.parseColor(hex)) }.getOrNull()
+        ?: return fallback
+    val lum = 0.299f * parsed.red + 0.587f * parsed.green + 0.114f * parsed.blue
+    return when {
+        !isDark && lum > 0.84f -> fallback
+        isDark && lum < 0.18f -> fallback
+        else -> parsed
     }
 }
 
@@ -541,16 +675,28 @@ private fun FilterTabText(
     onClick: () -> Unit
 ) {
     val colors = VefansTheme.colors
+    val isAll = label == "全部"
+    val isDigest = label == "精华" || label == "精華"
+    val (softBg, accentInk) = if (isAll) {
+        colors.surfaceRaised to colors.inkSecondary
+    } else {
+        forumTagPalette(label, colors.isDark)
+    }
+    val selectedBg = when {
+        isDigest -> androidx.compose.ui.graphics.Color(0xFF7C3AED)
+        isAll -> colors.primary
+        else -> accentInk
+    }
     Surface(
         shape = RoundedCornerShape(8.dp),
-        color = if (selected) colors.primary else colors.surfaceRaised,
+        color = if (selected) selectedBg else softBg,
         modifier = Modifier.clickable(onClick = onClick)
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelMedium,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (selected) colors.onPrimary else colors.inkSecondary,
+            fontWeight = if (selected || isDigest) FontWeight.SemiBold else FontWeight.Medium,
+            color = if (selected) androidx.compose.ui.graphics.Color.White else accentInk,
             modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp)
         )
     }
@@ -559,6 +705,8 @@ private fun FilterTabText(
 @Composable
 private fun ThreadSummaryRow(
     thread: ThreadSummary,
+    repository: VefansRepository,
+    cachedAvatarUrl: String?,
     showLastPostTime: Boolean,
     onClick: () -> Unit
 ) {
@@ -566,6 +714,19 @@ private fun ThreadSummaryRow(
     val dimens = VefansTheme.dimens
     val highlightPublish = !showLastPostTime
     val highlightReply = showLastPostTime
+
+    var preview by remember(thread.tid) {
+        mutableStateOf(repository.getCachedThreadPreview(thread.tid))
+    }
+    LaunchedEffect(thread.tid) {
+        if (preview == null) {
+            preview = repository.loadThreadPreview(thread.tid, thread.author)
+        }
+    }
+
+    val avatarUrl = preview?.authorAvatarUrl?.takeIf { it.isNotBlank() } ?: cachedAvatarUrl
+    val previewImages = preview?.previewImages.orEmpty()
+    val totalImageCount = preview?.totalImageCount ?: previewImages.size
 
     VefansCard(
         onClick = onClick,
@@ -581,60 +742,66 @@ private fun ThreadSummaryRow(
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = 12.dp)
         ) {
-            // Row 1: Author + Badges + Replies/Views pill
+            // Row 1: Badges + Avatar + Author (full remaining width, no truncation bug) + Replies/Views pill
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 if (!thread.typeName.isNullOrBlank()) {
+                    val (tBg, tInk) = forumTagPalette(thread.typeName, colors.isDark)
                     VefansBadge(
                         text = thread.typeName,
-                        backgroundColor = colors.surfaceRaised,
-                        contentColor = colors.inkSecondary
+                        backgroundColor = tBg,
+                        contentColor = tInk
                     )
                 }
                 if (thread.isDigest) {
-                    VefansBadge("精华", colors.digestBg, colors.digestInk)
+                    val (dBg, dInk) = forumTagPalette("精华", colors.isDark)
+                    VefansBadge("精华", dBg, dInk)
                 }
                 if (!thread.price.isNullOrBlank()) {
                     VefansBadge("售价 ${thread.price}", colors.digestBg, colors.digestInk)
                 }
+                VefansAvatar(
+                    avatarUrl = avatarUrl,
+                    name = thread.author,
+                    size = 20.dp
+                )
                 Text(
                     text = thread.author,
                     style = MaterialTheme.typography.labelMedium,
                     color = colors.inkSecondary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false)
+                    modifier = Modifier.weight(1f)
                 )
-                if (thread.hasImage) {
-                    Icon(Icons.Outlined.Image, null, tint = colors.inkMuted, modifier = Modifier.size(14.dp))
-                }
-                if (thread.hasAttachment) {
-                    Icon(Icons.Outlined.AttachFile, null, tint = colors.inkMuted, modifier = Modifier.size(14.dp))
-                }
-                Spacer(Modifier.weight(1f))
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(colors.surfaceRaised)
-                        .padding(horizontal = 8.dp, vertical = 2.5.dp)
-                ) {
-                    MonoStatText(text = "${thread.replies}回 · ${thread.views}阅", color = colors.inkSecondary)
-                }
+                ThreadStatPill(replies = thread.replies, views = thread.views)
             }
 
             Spacer(Modifier.height(7.dp))
 
-            // Row 2: Thread Title
-            Text(
-                text = thread.title,
-                style = MaterialTheme.typography.titleMedium,
-                color = colors.inkPrimary,
+            // Row 2: Thread Title (extracts [原]/[转]/[改] badge & preserves moderator highlight color/bold/italic/underline)
+            ThreadTitleWithModTag(
+                rawTitle = thread.title,
+                titleColorHex = thread.titleColorHex,
+                titleBold = thread.titleBold,
+                titleItalic = thread.titleItalic,
+                titleUnderline = thread.titleUnderline,
+                textStyle = MaterialTheme.typography.titleMedium,
                 maxLines = 2,
-                overflow = TextOverflow.Ellipsis
+                modifier = Modifier.fillMaxWidth()
             )
+
+            // Row 2.5: In-thread preview images (same 1/2/3-photo grid as Home feed)
+            if (previewImages.isNotEmpty()) {
+                Spacer(Modifier.height(9.dp))
+                ThreadPreviewImagesGrid(
+                    previewImages = previewImages,
+                    totalImageCount = totalImageCount,
+                    contentDescription = thread.title
+                )
+            }
 
             // Row 3: Distinct Publish Date (left) vs Last Reply Date (right)
             if (thread.postDate.isNotBlank() || thread.lastPostTime.isNotBlank()) {

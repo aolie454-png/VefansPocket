@@ -18,6 +18,8 @@ import com.vefans.pocket.data.model.PortalPushItem
 import com.vefans.pocket.data.model.PostContentBlock
 import com.vefans.pocket.data.model.PostItem
 import com.vefans.pocket.data.model.PostRatingItem
+import com.vefans.pocket.data.model.RateCreditField
+import com.vefans.pocket.data.model.RateFormState
 import com.vefans.pocket.data.model.RichSpan
 import com.vefans.pocket.data.model.SearchPageData
 import com.vefans.pocket.data.model.SearchResultItem
@@ -54,7 +56,63 @@ class VefansHtmlParser(
      */
     private fun parseCleanDoc(html: String): Document {
         val slim = if (html.length > 40_000) stripHeavyBlocksRegex.replace(html, "") else html
-        return Jsoup.parse(slim)
+        val doc = Jsoup.parse(slim)
+        decodeCfEmails(doc)
+        return doc
+    }
+
+    private fun decodeCfEmails(doc: Document) {
+        doc.select("span.__cf_email__[data-cfemail], a.__cf_email__[data-cfemail]").forEach { el ->
+            val hex = el.attr("data-cfemail").trim()
+            if (hex.length >= 4 && hex.length % 2 == 0) {
+                runCatching {
+                    val key = hex.substring(0, 2).toInt(16)
+                    val bytes = ByteArray((hex.length - 2) / 2) { i ->
+                        (hex.substring(2 + i * 2, 4 + i * 2).toInt(16) xor key).toByte()
+                    }
+                    val decoded = String(bytes, Charsets.UTF_8)
+                    if (decoded.isNotBlank()) el.text(decoded)
+                }
+            }
+        }
+    }
+
+    /**
+     * Converts common Traditional Chinese forum UI terms from Discuz! 6 templates to Simplified Chinese.
+     */
+    fun toSimplifiedUiText(input: String): String {
+        if (input.isBlank()) return input
+        val sb = StringBuilder(input.length)
+        for (ch in input) {
+            sb.append(TRAD_TO_SIMP_MAP[ch] ?: ch)
+        }
+        return sb.toString()
+    }
+
+    companion object {
+        private val TRAD_TO_SIMP_MAP: Map<Char, Char> = mapOf(
+            '當' to '当', '線' to '线', '離' to '离', '狀' to '状', '態' to '态',
+            '會' to '会', '員' to '员', '編' to '编', '號' to '号', '總' to '总',
+            '數' to '数', '註' to '注', '冊' to '册', '載' to '载', '匯' to '汇',
+            '積' to '积', '華' to '华', '級' to '级', '駕' to '驾', '駛' to '驶',
+            '個' to '个', '資' to '资', '訊' to '讯', '問' to '问', '訪' to '访',
+            '發' to '发', '後' to '后', '時' to '时', '間' to '间', '錄' to '录',
+            '權' to '权', '論' to '论', '壇' to '坛', '塊' to '块', '圖' to '图',
+            '歐' to '欧', '車' to '车', '塗' to '涂', '裝' to '装', '題' to '题',
+            '複' to '复', '復' to '复', '輯' to '辑', '於' to '于', '幣' to '币',
+            '錢' to '钱', '貢' to '贡', '獻' to '献', '閱' to '阅', '讀' to '读',
+            '組' to '组', '別' to '别', '銜' to '衔', '簽' to '签', '勳' to '勋',
+            '頁' to '页', '來' to '来', '暱' to '昵', '稱' to '称', '義' to '义',
+            '屬' to '属', '園' to '园', '區' to '区', '國' to '国', '產' to '产',
+            '費' to '费', '轉' to '转', '創' to '创', '開' to '开', '關' to '关',
+            '對' to '对', '無' to '无', '請' to '请', '試' to '试', '錯' to '错',
+            '誤' to '误', '報' to '报', '導' to '导', '說' to '说', '話' to '话',
+            '貼' to '帖', '頂' to '顶', '類' to '类', '網' to '网', '盤' to '盘',
+            '點' to '点', '擊' to '击', '進' to '进', '還' to '还', '沒' to '没',
+            '這' to '这', '為' to '为', '與' to '与', '從' to '从', '裡' to '里',
+            '個' to '个', '們' to '们', '將' to '将', '應' to '应', '該' to '该',
+            '體' to '体', '驗' to '验', '機' to '机', '動' to '动', '車' to '车'
+        )
     }
 
     fun extractTid(url: String?): String? = url?.let { tidRegex.find(it)?.groupValues?.getOrNull(1) }
@@ -201,7 +259,7 @@ class VefansHtmlParser(
 
         fun parseTopColumn(cell: Element?): List<PortalHighlightItem> {
             if (cell == null) return emptyList()
-            return cell.select("a[href*=viewthread]").mapNotNull { link ->
+            return cell.select("a[href*=viewthread], a[href*=redirect.php][href*=tid=], a[href*=redirect.html][href*=tid=]").mapNotNull { link ->
                 val tid = extractTid(link.attr("href")) ?: return@mapNotNull null
                 val tooltip = link.attr("title")
                 val fullTitle = Regex("""主题标题:\s*(.+)""").find(tooltip)?.groupValues?.getOrNull(1)?.trim()
@@ -370,12 +428,20 @@ class VefansHtmlParser(
             )
         }
 
-        // 2. Type filters
+        // 2. Type filters (exclude pagination links like `filter=type&typeid=...&page=2` whose text is "2")
         val typeFilters = doc.select("a[href*=filter=type][href*=typeid=]")
             .mapNotNull { a ->
-                val typeId = typeIdRegex.find(a.attr("href"))?.groupValues?.getOrNull(1) ?: return@mapNotNull null
+                val href = a.attr("href")
+                if (href.contains("page=", ignoreCase = true) || a.closest("div.pages, .pages") != null) {
+                    return@mapNotNull null
+                }
+                val typeId = typeIdRegex.find(href)?.groupValues?.getOrNull(1) ?: return@mapNotNull null
                 val name = a.text().trim().removeSurrounding("[", "]")
-                if (name.isBlank()) null else ThreadTypeFilter(typeId = typeId, name = name)
+                if (name.isBlank() || name.all(Char::isDigit) || name in setOf("上一页", "下一页", "上一頁", "下一頁", "‹‹", "››")) {
+                    null
+                } else {
+                    ThreadTypeFilter(typeId = typeId, name = name)
+                }
             }
             .distinctBy { it.typeId }
 
@@ -396,6 +462,7 @@ class VefansHtmlParser(
                 ?: continue
             val title = titleLink.text().trim()
             if (title.isBlank()) continue
+            val (titleColorHex, titleBold, titleItalic, titleUnderline) = extractTitleHighlight(titleLink)
 
             val typeName = titleSpan?.selectFirst("em a[href*=typeid=], div.titlem a")?.text()?.trim()
                 ?.removeSurrounding("[", "]")
@@ -459,12 +526,17 @@ class VefansHtmlParser(
                     isDigest = isDigest,
                     hasAttachment = hasAttach,
                     hasImage = hasImage,
-                    price = price
+                    price = price,
+                    titleColorHex = titleColorHex,
+                    titleBold = titleBold,
+                    titleItalic = titleItalic,
+                    titleUnderline = titleUnderline
                 )
             )
         }
 
         val totalPages = parseTotalPages(doc, currentPage)
+        val activeOrderBy = doc.selectFirst("select[name=orderby] option[selected]")?.attr("value")?.trim().orEmpty()
 
         return ForumPageData(
             fid = fid,
@@ -474,7 +546,8 @@ class VefansHtmlParser(
             threads = threads.distinctBy { it.tid },
             currentPage = currentPage,
             totalPages = totalPages,
-            formHash = formHash
+            formHash = formHash,
+            activeOrderBy = activeOrderBy
         )
     }
 
@@ -552,15 +625,17 @@ class VefansHtmlParser(
                     val k = dts[i].text().replace("\u00A0", "").trim()
                     val v = dds[i].text().replace("\u00A0", "").trim()
                     if (k.isNotBlank() && v.isNotBlank()) {
-                        authorStats.add(k to v)
+                        authorStats.add(toSimplifiedUiText(k) to toSimplifiedUiText(v))
                     }
                 }
             }
 
             // 4. Parse user group badge (e.g., 模载管理委员会 inside dl.profile > span)
-            val userGroup = profileDl?.select("> span")?.firstOrNull { it.text().trim().length in 2..20 }
-                ?.text()?.trim()
-                ?: authorCell?.selectFirst("p em, p.customstatus")?.text()?.trim().orEmpty()
+            val userGroup = toSimplifiedUiText(
+                profileDl?.select("> span")?.firstOrNull { it.text().trim().length in 2..20 }
+                    ?.text()?.trim()
+                    ?: authorCell?.selectFirst("p em, p.customstatus")?.text()?.trim().orEmpty()
+            )
             val credits = authorStats.joinToString(" · ") { "${it.first}:${it.second}" }
 
             val locationTag = authorCell?.select("span[style*=sticker.png]")?.firstOrNull()?.text()?.trim()
@@ -614,16 +689,33 @@ class VefansHtmlParser(
 
             // 1. Any direct <img> inside postattachlist (not already in postmessage)
             contentCell.select("div.postattachlist img, dl.t_attachlist img").forEach { img ->
-                val raw = img.attr("file").ifBlank { img.attr("data-src") }.ifBlank { img.attr("src") }.trim()
+                val attrSrc = img.attr("src").trim()
+                val attrFile = img.attr("file").ifBlank { img.attr("data-src") }.trim()
+                val isPlaceholderSrc = attrSrc.isBlank() ||
+                    attrSrc.contains("none.gif", true) ||
+                    attrSrc.contains("attachimg.gif", true) ||
+                    attrSrc.contains("images/common/", true) ||
+                    attrSrc.contains("attachicons", true)
+                val raw = when {
+                    !isPlaceholderSrc && attrSrc.contains(".thumb.", true) -> attrSrc
+                    attrFile.isNotBlank() -> attrFile
+                    else -> attrSrc
+                }
                 if (raw.isNotBlank() &&
                     !raw.contains("attachicons", true) &&
                     !raw.contains("attachimg.gif", true) &&
                     !raw.contains("images/common/", true)
                 ) {
                     val resolved = resolveUrl(raw)
+                    val fullRaw = attrFile.takeIf { it.isNotBlank() && it != raw }
+                        ?: Regex("""zoom\(\s*this\s*,\s*['"]([^'"]+)['"]""")
+                            .find(img.attr("onclick"))?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+                    val resolvedOriginal = fullRaw?.let(resolveUrl)
+                        ?: resolved.replace(Regex("""\.thumb\.(jpe?g|png|gif|webp)$""", RegexOption.IGNORE_CASE), "")
+                            .takeIf { it != resolved }
                     if (existingImgUrls.add(resolved)) {
                         val cap = img.attr("title").ifBlank { img.attr("alt") }.takeIf { it.isNotBlank() }
-                        blocks.add(PostContentBlock.Image(url = resolved, caption = cap))
+                        blocks.add(PostContentBlock.Image(url = resolved, caption = cap, originalUrl = resolvedOriginal))
                     }
                 }
             }
@@ -870,9 +962,14 @@ class VefansHtmlParser(
                         }
                         val qContainer = node.selectFirst("blockquote") ?: node
                         val rawQuoteText = extractPreservedText(qContainer)
-                        val isStructured = rawQuoteText.contains('\t') ||
-                            Regex("""[ ]{3,}""").containsMatchIn(rawQuoteText) ||
-                            Regex("""(?m)^\[[^\]]+\]""").containsMatchIn(rawQuoteText)
+                        val quoteLines = rawQuoteText.lines()
+                        val hasMidLineColumns = quoteLines.any { line ->
+                            val trimmedLine = line.trim()
+                            trimmedLine.contains('\t') || Regex("""\S[ ]{3,}\S""").containsMatchIn(trimmedLine)
+                        }
+                        val hasConfigTags = Regex("""(?m)^\s*\[[a-zA-Z0-9_.-]+\]\s*$""").containsMatchIn(rawQuoteText)
+                        val hasLongProseLine = quoteLines.any { it.trim().length > 85 && !it.trim().contains('\t') && !Regex("""\S[ ]{3,}\S""").containsMatchIn(it.trim()) }
+                        val isStructured = (hasMidLineColumns || hasConfigTags) && !hasLongProseLine
                         val qSpans = collectInlineSpans(qContainer, InlineStyleState(), preserveSpaces = isStructured)
                         if (qSpans.isNotEmpty() || rawQuoteText.isNotBlank()) {
                             out.add(
@@ -929,7 +1026,19 @@ class VefansHtmlParser(
                     }
 
                     if (tag == "img") {
-                        val rawSrc = node.attr("file").ifBlank { node.attr("data-src") }.ifBlank { node.attr("src") }.trim()
+                        val attrSrc = node.attr("src").trim()
+                        val attrFile = node.attr("file").ifBlank { node.attr("data-src") }.trim()
+                        val isPlaceholderSrc = attrSrc.isBlank() ||
+                            attrSrc.contains("none.gif", true) ||
+                            attrSrc.contains("attachimg.gif", true) ||
+                            attrSrc.contains("images/common/", true) ||
+                            attrSrc.contains("images/attachicons/", true)
+                        // Prefer server thumbnail for fast initial preview if available, keep full-res in originalUrl
+                        val rawSrc = when {
+                            !isPlaceholderSrc && attrSrc.contains(".thumb.", true) -> attrSrc
+                            attrFile.isNotBlank() -> attrFile
+                            else -> attrSrc
+                        }
                         if (rawSrc.isBlank()) return
                         // Ignore UI icons & attach hover icons
                         if (rawSrc.contains("attachimg.gif", true) || rawSrc.contains("images/attachicons/", true)) return
@@ -949,7 +1058,7 @@ class VefansHtmlParser(
                                 ?.attr("href")?.trim()?.takeIf {
                                     it.isNotBlank() && (imageExtRegex.containsMatchIn(it) || it.contains("attachment.php", true))
                                 }
-                            val rawOriginal = zoomSrc ?: parentHref
+                            val rawOriginal = zoomSrc ?: attrFile.takeIf { it.isNotBlank() && it != rawSrc } ?: parentHref
                             val resolvedOriginal = rawOriginal?.let(resolveUrl)
                                 ?: resolved.replace(Regex("""\.thumb\.(jpe?g|png|gif|webp)$""", RegexOption.IGNORE_CASE), "")
                                     .takeIf { it != resolved }
@@ -1215,22 +1324,95 @@ class VefansHtmlParser(
             val b = rgb.groupValues[3].toIntOrNull()?.coerceIn(0, 255) ?: return null
             return String.format("#%02x%02x%02x", r, g, b)
         }
-        return when (c) {
-            "red" -> "#e03131"
-            "darkred" -> "#b40339"
-            "blue" -> "#1971c2"
-            "deepskyblue" -> "#0ea5e9"
-            "green" -> "#2b8a3e"
-            "orange" -> "#e8590c"
-            "yellow" -> "#ffd43b"
-            "purple" -> "#7048e8"
-            "gray", "grey" -> "#868e96"
-            "white" -> "#ffffff"
-            "black" -> "#1a1a1a"
-            "wheat" -> "#f5deb3"
-            else -> null
-        }
+        return CSS_NAMED_COLORS[c]
     }
+
+    private val CSS_NAMED_COLORS = mapOf(
+        "red" to "#e03131",
+        "darkred" to "#8b0000",
+        "firebrick" to "#b22222",
+        "crimson" to "#dc143c",
+        "indianred" to "#cd5c5c",
+        "tomato" to "#ff6347",
+        "coral" to "#ff7f50",
+        "orangered" to "#ff4500",
+        "darkorange" to "#ff8c00",
+        "orange" to "#e8590c",
+        "gold" to "#d4a017",
+        "goldenrod" to "#daa520",
+        "darkgoldenrod" to "#b8860b",
+        "yellow" to "#d4a017",
+        "olive" to "#808000",
+        "olivedrab" to "#6b8e23",
+        "yellowgreen" to "#7cb342",
+        "green" to "#2b8a3e",
+        "darkgreen" to "#006400",
+        "forestgreen" to "#228b22",
+        "seagreen" to "#2e8b57",
+        "mediumseagreen" to "#3cb371",
+        "limegreen" to "#32cd32",
+        "lime" to "#2fb344",
+        "springgreen" to "#00a86b",
+        "teal" to "#008080",
+        "darkcyan" to "#008b8b",
+        "cyan" to "#0891b2",
+        "aqua" to "#0891b2",
+        "turquoise" to "#14b8a6",
+        "darkturquoise" to "#00ced1",
+        "deepskyblue" to "#0ea5e9",
+        "dodgerblue" to "#1e90ff",
+        "cornflowerblue" to "#6495ed",
+        "steelblue" to "#4682b4",
+        "royalblue" to "#4169e1",
+        "blue" to "#1971c2",
+        "mediumblue" to "#0000cd",
+        "darkblue" to "#00008b",
+        "navy" to "#000080",
+        "midnightblue" to "#191970",
+        "slateblue" to "#6a5acd",
+        "darkslateblue" to "#483d8b",
+        "indigo" to "#4b0082",
+        "purple" to "#7048e8",
+        "rebeccapurple" to "#663399",
+        "blueviolet" to "#8a2be2",
+        "darkviolet" to "#9400d3",
+        "darkorchid" to "#9932cc",
+        "mediumorchid" to "#ba55d3",
+        "mediumpurple" to "#9370db",
+        "orchid" to "#da70d6",
+        "violet" to "#c026d3",
+        "plum" to "#a855f7",
+        "magenta" to "#d946ef",
+        "fuchsia" to "#d946ef",
+        "darkmagenta" to "#8b008b",
+        "deeppink" to "#ff1493",
+        "hotpink" to "#ec4899",
+        "palevioletred" to "#db7093",
+        "pink" to "#f472b6",
+        "maroon" to "#800000",
+        "brown" to "#a52a2a",
+        "sienna" to "#a0522d",
+        "saddlebrown" to "#8b4513",
+        "chocolate" to "#d2691e",
+        "peru" to "#cd853f",
+        "sandybrown" to "#e08e45",
+        "burlywood" to "#b8860b",
+        "tan" to "#b08d57",
+        "wheat" to "#f5deb3",
+        "gray" to "#868e96",
+        "grey" to "#868e96",
+        "dimgray" to "#696969",
+        "dimgrey" to "#696969",
+        "slategray" to "#708090",
+        "slategrey" to "#708090",
+        "darkgray" to "#a9a9a9",
+        "darkgrey" to "#a9a9a9",
+        "silver" to "#c0c0c0",
+        "lightgray" to "#d3d3d3",
+        "lightgrey" to "#d3d3d3",
+        "white" to "#ffffff",
+        "black" to "#1a1a1a"
+    )
 
     private fun parseSpecialBlock(node: Element, tid: String, out: MutableList<PostContentBlock>) {
         val text = extractPreservedText(node)
@@ -1441,8 +1623,12 @@ class VefansHtmlParser(
             val dlText = Regex("""下载次数:\s*(\d+)|下載次數:\s*(\d+)""")
                 .find(fullText)?.groupValues?.drop(1)?.firstOrNull { it.isNotBlank() }?.let { "下载 $it 次" }.orEmpty()
             val buyLink = block.selectFirst("a[href*=action=attachpay], a[href*=action=pay]")
-            val priceText = Regex("""售价:\s*([^,\s]+)|售價:\s*([^,\s]+)""")
-                .find(fullText)?.groupValues?.drop(1)?.firstOrNull { it.isNotBlank() }
+            val priceText = Regex("""(?:售价|售價)\s*[:：]\s*([^,，|\[\(\n]+)""")
+                .find(fullText)?.groupValues?.getOrNull(1)?.trim()
+                ?.replace(Regex("""\s*(?:购买|購買|查看记录|查看記錄|记录|記錄|下载|下載).*$"""), "")
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?.let(::toSimplifiedUiText)
 
             // Check if block directly contains a preview/full <img> for this attachment
             val directImg = block.select("img").firstOrNull { img ->
@@ -1564,28 +1750,57 @@ class VefansHtmlParser(
         )
     }
 
-    fun parseUserProfile(html: String, fallbackSession: AuthSession? = null): AuthSession? {
-        val doc = Jsoup.parse(html)
-        val base = parseCurrentSession(doc) ?: fallbackSession
-        val spaceUsername = doc.selectFirst("#module_userinfo .username, #module_userinfo div.username")
-            ?.text()?.trim()?.takeIf(::isValidUsername)
+    fun parseUserProfile(
+        html: String,
+        fallbackSession: AuthSession? = null,
+        isViewingOtherUser: Boolean = false
+    ): AuthSession? {
+        val doc = parseCleanDoc(html)
+        val base = if (isViewingOtherUser) fallbackSession else (parseCurrentSession(doc) ?: fallbackSession)
+        val rawSpaceName = doc.selectFirst("#module_userinfo .username, #module_userinfo div.username")
+            ?.text()?.replace("\u00A0", " ")?.trim().orEmpty()
+        val embeddedGroupFromName = when {
+            rawSpaceName.contains("所屬") -> rawSpaceName.substringAfter("所屬").trim()
+            rawSpaceName.contains("所属") -> rawSpaceName.substringAfter("所属").trim()
+            else -> ""
+        }
+        val cleanSpaceUsername = rawSpaceName
+            .substringBefore("所屬")
+            .substringBefore("所属")
+            .trim()
+            .takeIf(::isValidUsername)
         val headingUsername = listOf("div#profile h1", "h1.mt", "div.side h2", "#profile h2")
-            .firstNotNullOfOrNull { sel -> doc.selectFirst(sel)?.text()?.trim()?.takeIf(::isValidUsername) }
+            .firstNotNullOfOrNull { sel ->
+                doc.selectFirst(sel)?.text()?.replace("\u00A0", " ")
+                    ?.substringBefore("所屬")?.substringBefore("所属")?.trim()?.takeIf(::isValidUsername)
+            }
 
-        val username = spaceUsername
-            ?: fallbackSession?.username?.takeIf(::isValidUsername)
-            ?: base?.username?.takeIf(::isValidUsername)
-            ?: headingUsername
-            ?: return null
+        val username = if (isViewingOtherUser) {
+            cleanSpaceUsername
+                ?: fallbackSession?.username?.takeIf(::isValidUsername)
+                ?: headingUsername
+                ?: return null
+        } else {
+            cleanSpaceUsername
+                ?: fallbackSession?.username?.takeIf(::isValidUsername)
+                ?: base?.username?.takeIf(::isValidUsername)
+                ?: headingUsername
+                ?: return null
+        }
 
-        val uid = base?.uid?.takeIf { it.isNotBlank() }
-            ?: fallbackSession?.uid?.takeIf { it.isNotBlank() }
-            ?: doc.selectFirst("a[href*=space][href*=uid=]")?.attr("href")?.let(::extractUid)
+        val uid = if (isViewingOtherUser) {
+            fallbackSession?.uid?.takeIf { it.isNotBlank() }
+                ?: doc.selectFirst("#module_userinfo a[href*=uid=], #profile a[href*=uid=]")?.attr("href")?.let(::extractUid)
+        } else {
+            base?.uid?.takeIf { it.isNotBlank() }
+                ?: fallbackSession?.uid?.takeIf { it.isNotBlank() }
+                ?: doc.selectFirst("a[href*=space][href*=uid=]")?.attr("href")?.let(::extractUid)
+        }
 
         val avatar = extractSpaceAvatarUrl(doc)
-        val onlineStatus = doc.selectFirst("#module_userinfo .status span")?.text()?.trim().orEmpty()
+        val onlineStatus = toSimplifiedUiText(doc.selectFirst("#module_userinfo .status span")?.text()?.trim().orEmpty())
 
-        // Collect structured key-value rows from desktop Discuz! viewpro / memcp tables & <dl> lists
+        // Collect structured key-value rows from desktop Discuz! viewpro / memcp tables (both th+td and td+td) & <dl> lists
         val rawPairs = mutableListOf<Pair<String, String>>()
         doc.select("table tr").forEach { tr ->
             val ths = tr.select("> th")
@@ -1597,6 +1812,16 @@ class VefansHtmlParser(
                     if (k.isNotBlank() && k.length <= 16 && v.isNotBlank() && v.length <= 120) {
                         rawPairs.add(k to v)
                     }
+                }
+            } else if (ths.isEmpty() && tds.size >= 2 && tds.size % 2 == 0) {
+                var i = 0
+                while (i + 1 < tds.size) {
+                    val k = tds[i].text().replace("\u00A0", " ").trim().trimEnd(':', '：')
+                    val v = tds[i + 1].text().replace("\u00A0", " ").trim()
+                    if (k.isNotBlank() && k.length <= 16 && v.isNotBlank() && v.length <= 120) {
+                        rawPairs.add(k to v)
+                    }
+                    i += 2
                 }
             }
         }
@@ -1625,6 +1850,9 @@ class VefansHtmlParser(
         var group = rawPairs.firstOrNull { (k, v) ->
             k in exactGroupKeys && isValidGroupValue(v)
         }?.second.orEmpty()
+        if (group.isBlank() && isValidGroupValue(embeddedGroupFromName)) {
+            group = embeddedGroupFromName
+        }
         if (group.isBlank()) {
             group = doc.select("li, p")
                 .firstNotNullOfOrNull { el ->
@@ -1677,14 +1905,14 @@ class VefansHtmlParser(
                 addCredit(matchedKey, v.take(24))
             }
         }
-        // Fallback regex scan across <li>, <tr>, <dd> with negative lookbehind so `下载积分` never triggers `积分`
-        doc.select("li, tr, dd").forEach { el ->
+        // Fallback regex scan across <li>, <td>, <tr>, <dd>, <p> with negative lookbehind so `下载积分` never triggers `积分`
+        doc.select("li, td, tr, dd, p").forEach { el ->
             val text = el.text().replace("\u00A0", " ").trim()
-            if (text.length > 140) return@forEach
+            if (text.length > 260) return@forEach
             for (k in creditLabels) {
                 val m = Regex("""(?<![\u4e00-\u9fa5])$k\s*[:：]?\s*([+-]?\d[\d.,]*(?:\s*(?:分|先令|个|個|次|篇))?)""").find(text)
                 if (m != null) {
-                    addCredit(k, m.groupValues[1].trim())
+                    addCredit(k, toSimplifiedUiText(m.groupValues[1].trim()))
                 }
             }
         }
@@ -1777,11 +2005,13 @@ class VefansHtmlParser(
             username = username,
             uid = uid,
             avatarUrl = avatar ?: base?.avatarUrl ?: fallbackSession?.avatarUrl,
-            userGroup = group.ifBlank { base?.userGroup.orEmpty().ifBlank { fallbackSession?.userGroup.orEmpty() } },
-            customTitle = customTitle.ifBlank { fallbackSession?.customTitle.orEmpty() },
-            onlineStatus = onlineStatus.ifBlank { fallbackSession?.onlineStatus.orEmpty() },
-            creditsSummary = credits.take(10).ifEmpty { fallbackSession?.creditsSummary.orEmpty() },
-            profileDetails = profileDetails.take(12).ifEmpty { fallbackSession?.profileDetails.orEmpty() },
+            userGroup = toSimplifiedUiText(group.ifBlank { base?.userGroup.orEmpty().ifBlank { fallbackSession?.userGroup.orEmpty() } }),
+            customTitle = toSimplifiedUiText(customTitle.ifBlank { fallbackSession?.customTitle.orEmpty() }),
+            onlineStatus = toSimplifiedUiText(onlineStatus.ifBlank { fallbackSession?.onlineStatus.orEmpty() }),
+            creditsSummary = credits.take(10).ifEmpty { fallbackSession?.creditsSummary.orEmpty() }
+                .map { (k, v) -> toSimplifiedUiText(k) to toSimplifiedUiText(v) },
+            profileDetails = profileDetails.take(12).ifEmpty { fallbackSession?.profileDetails.orEmpty() }
+                .map { (k, v) -> toSimplifiedUiText(k) to toSimplifiedUiText(v) },
             medals = medals.ifEmpty { fallbackSession?.medals.orEmpty() },
             signature = signature.ifBlank { fallbackSession?.signature.orEmpty() },
             recentPosts = recentPosts.distinctBy { it.tid }.take(8).ifEmpty { fallbackSession?.recentPosts.orEmpty() },
@@ -1930,10 +2160,59 @@ class VefansHtmlParser(
             }
         }
 
-        val timeRegex = Regex("""(?:\d{4}-\d{1,2}-\d{1,2}\s+)?\d{1,2}:\d{2}(?::\d{2})?""")
+        val timeRegex = Regex(
+            """(?:\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?\s+|\d{1,2}[-/月]\d{1,2}日?\s+|(?:今天|昨天|前天)\s*)?\d{1,2}:\d{2}(?::\d{2})?|(?:刚刚|\d+\s*(?:秒|分钟|小时)前)"""
+        )
 
         for ((idx, rawEl) in blockElements.withIndex()) {
             val el = rawEl.clone()
+
+            // Extract timestamp early (from explicit tags, attributes, raw text before stripping controls, or JS params)
+            var extractedTime = el.selectFirst(".time, .chat-time, .timestamp, time, small, em, i")
+                ?.let { tEl ->
+                    val candidate = tEl.text().trim()
+                    val m = timeRegex.find(candidate)
+                    if (m != null) {
+                        tEl.remove()
+                        m.value
+                    } else null
+                }.orEmpty()
+
+            if (extractedTime.isBlank()) {
+                val attrSource = buildList {
+                    add(el.attr("data-time"))
+                    add(el.attr("data-timestamp"))
+                    add(el.attr("title"))
+                    el.select("[title], [data-time], [data-timestamp]").forEach { node ->
+                        add(node.attr("data-time"))
+                        add(node.attr("data-timestamp"))
+                        add(node.attr("title"))
+                    }
+                }.firstOrNull { it.isNotBlank() && (timeRegex.containsMatchIn(it) || it.trim().matches(Regex("""\d{10,13}"""))) }
+                if (!attrSource.isNullOrBlank()) {
+                    val trimmedAttr = attrSource.trim()
+                    extractedTime = timeRegex.find(trimmedAttr)?.value ?: run {
+                        val epoch = trimmedAttr.toLongOrNull()
+                        if (epoch != null) {
+                            val ms = if (epoch < 100_000_000_000L) epoch * 1000L else epoch
+                            java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())
+                                .format(java.util.Date(ms))
+                        } else ""
+                    }
+                }
+            }
+
+            if (extractedTime.isBlank()) {
+                // Check full raw text BEFORE removing buttons/user tags (in case time is inside them)
+                extractedTime = timeRegex.find(rawEl.text())?.value.orEmpty()
+            }
+
+            if (extractedTime.isBlank()) {
+                // Last resort: check raw outerHtml (e.g., onclick="quoteMsg(...)" or data attributes), ignoring URLs
+                val htmlNoUrls = rawEl.outerHtml().replace(Regex("""https?://[^\s"'<>]+"""), "")
+                extractedTime = Regex("""\d{4}[-/]\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?|\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{2}""")
+                    .find(htmlNoUrls)?.value.orEmpty()
+            }
 
             // Remove interactive action buttons like quoteMsg / deleteMsg controls
             el.select("button, a[onclick*=quoteMsg], a[onclick*=deleteMsg], span[onclick*=quoteMsg], span[onclick*=deleteMsg]").remove()
@@ -2001,11 +2280,11 @@ class VefansHtmlParser(
 
             var remaining = el.text().trim()
 
-            // Extract timestamp
+            // Extract timestamp (prefer early attribute/tag match, fallback to inline text)
             val timeMatch = timeRegex.find(remaining)
-            val timestamp = timeMatch?.value.orEmpty()
-            if (timestamp.isNotBlank()) {
-                remaining = remaining.replaceFirst(timestamp, "").trim()
+            val timestamp = extractedTime.ifBlank { timeMatch?.value.orEmpty() }
+            if (timeMatch != null) {
+                remaining = remaining.replaceFirst(timeMatch.value, "").trim()
                     .removePrefix("[").removePrefix("]").removePrefix("(").removePrefix(")").trim()
             }
 
@@ -2082,6 +2361,224 @@ class VefansHtmlParser(
             requiresLogin = false,
             requiresLoginToSend = currentUsername.isNullOrBlank()
         )
+    }
+
+    fun parseRateForm(rawHtml: String, tid: String, pid: String): RateFormState {
+        val unwrapped = Regex("""<!\[CDATA\[(.*?)]]>""", setOf(RegexOption.DOT_MATCHES_ALL))
+            .find(rawHtml)?.groupValues?.getOrNull(1) ?: rawHtml
+        val doc = Jsoup.parse(unwrapped)
+        val form = doc.selectFirst("form#rateform, form[action*=action=rate], form[name=rateform]")
+        if (form == null) {
+            val msg = doc.selectFirst("div.alert_error, div.alert_info, div.box.message p, p.alert_btnleft")
+                ?.text()?.trim()
+                ?: doc.body().text().trim().take(120).ifBlank { "当前无法对该楼层评分" }
+            return RateFormState(
+                tid = tid,
+                pid = pid,
+                actionUrl = resolveUrl("misc.php?action=rate&ratesubmit=yes&inajax=1"),
+                formHash = extractFormHash(doc).orEmpty(),
+                errorMessage = msg
+            )
+        }
+
+        val actionUrl = form.attr("action").takeIf { it.isNotBlank() }?.let(resolveUrl)
+            ?: resolveUrl("misc.php?action=rate&ratesubmit=yes&inajax=1")
+        val hiddenFields = linkedMapOf<String, String>()
+        form.select("input[type=hidden]").forEach { inp ->
+            val n = inp.attr("name").trim()
+            if (n.isNotBlank()) hiddenFields[n] = inp.attr("value")
+        }
+        val formHash = hiddenFields["formhash"]?.takeIf { it.isNotBlank() } ?: extractFormHash(doc).orEmpty()
+
+        val creditFields = mutableListOf<RateCreditField>()
+        val formText = form.text().replace("\u00A0", " ")
+        val globalRemaining = Regex("""今日[还還]能[评評]分\s*(\d+)\s*分?""").find(formText)?.groupValues?.getOrNull(1).orEmpty()
+
+        // Discuz! 6 style: <select name="extcredits"> + <input name="score"> OR per-credit <input/select name="scoreN">
+        val scoreControls = form.select("input[name^=score], select[name^=score]")
+        val seenFields = mutableSetOf<String>()
+        for (ctrl in scoreControls) {
+            val fieldName = ctrl.attr("name").trim()
+            if (fieldName.isBlank() || !seenFields.add(fieldName)) continue
+            val row = ctrl.closest("tr")
+            val cells = row?.select("th, td").orEmpty()
+            val extSelect = form.selectFirst("select[name=extcredits], select[name=scoretype]")
+            val selectedExtLabel = extSelect?.selectFirst("option[selected]")?.text()?.trim()
+                ?: extSelect?.selectFirst("option")?.text()?.trim()
+            val creditName = toSimplifiedUiText(
+                selectedExtLabel?.takeIf { it.isNotBlank() }
+                    ?: cells.firstOrNull()?.text()?.trim()?.trimEnd(':', '：')?.takeIf { it.isNotBlank() && it != "评分" && it != "評分" }
+                    ?: "下载积分"
+            )
+
+            // Extract options from <select> or Discuz! dropdown <ul id="scoreoption_...">
+            val options = mutableListOf<String>()
+            if (ctrl.tagName().equals("select", true)) {
+                ctrl.select("option").forEach { opt ->
+                    val v = opt.attr("value").ifBlank { opt.text() }.trim()
+                    if (v.isNotBlank() && v != "0" && v != "+0") options.add(v)
+                }
+            } else {
+                val idSuffix = fieldName.removePrefix("score")
+                doc.select("#scoreoption_$idSuffix li, ul[id*=score$idSuffix] li, #score_${idSuffix}_menu li").forEach { li ->
+                    val v = li.text().trim()
+                    if (v.isNotBlank() && v != "0" && v != "+0") options.add(v)
+                }
+            }
+
+            // Parse range text (e.g. `-5 ~ +5` or `1 ~ 10`) and remaining quota from sibling cells
+            var rangeText = ""
+            var remainingText = globalRemaining
+            var minVal = -999
+            var maxVal = globalRemaining.toIntOrNull() ?: 999
+            cells.drop(1).forEach { cell ->
+                val t = cell.text().trim()
+                val rangeMatch = Regex("""([+-]?\d+)\s*[~～-]\s*([+-]?\d+)""").find(t)
+                if (rangeMatch != null && rangeText.isBlank()) {
+                    rangeText = rangeMatch.value
+                    minVal = rangeMatch.groupValues[1].toIntOrNull() ?: minVal
+                    maxVal = rangeMatch.groupValues[2].toIntOrNull() ?: maxVal
+                } else if (t.matches(Regex("""\d+""")) && remainingText.isBlank()) {
+                    remainingText = t
+                } else if ((t.contains("剩余") || t.contains("剩餘") || t.contains("還能評分") || t.contains("还能评分")) && remainingText.isBlank()) {
+                    remainingText = Regex("""\d+""").find(t)?.value ?: t
+                }
+            }
+            if (options.isNotEmpty() && rangeText.isBlank()) {
+                val nums = options.mapNotNull { it.removePrefix("+").toIntOrNull() }
+                if (nums.isNotEmpty()) {
+                    minVal = nums.min()
+                    maxVal = nums.max()
+                    rangeText = "$minVal ~ ${if (maxVal > 0) "+$maxVal" else "$maxVal"}"
+                }
+            }
+
+            creditFields.add(
+                RateCreditField(
+                    fieldName = fieldName,
+                    creditName = creditName,
+                    rangeText = rangeText,
+                    remainingText = remainingText,
+                    options = options.distinct(),
+                    minVal = minVal,
+                    maxVal = maxVal
+                )
+            )
+        }
+
+        // Parse quick reason presets from any reason <select> or #reasonselect list in the rating form
+        val reasonSelectOptions = form.select("select").firstOrNull { sel ->
+            val name = sel.attr("name").lowercase()
+            val id = sel.id().lowercase()
+            val txt = sel.text()
+            id.contains("reason") || name.contains("reason") ||
+                txt.contains("自定義") || txt.contains("自定义") ||
+                txt.contains("感谢分享") || txt.contains("感謝分享") ||
+                txt.contains("--------")
+        }?.select("option").orEmpty()
+
+        val quickReasons = buildList {
+            reasonSelectOptions.forEach { opt ->
+                val t = toSimplifiedUiText(opt.text().trim())
+                if (t.isNotBlank() && t != "自定义" && !t.startsWith("---")) add(t)
+            }
+            if (isEmpty()) {
+                form.select("#reasonselect li, ul.reasonselect li").forEach { el ->
+                    val t = toSimplifiedUiText(el.text().trim())
+                    if (t.isNotBlank() && t != "自定义" && !t.startsWith("---")) add(t)
+                }
+            }
+        }.distinct().ifEmpty {
+            listOf("感谢分享", "活动操作", "很给力！", "支持原创")
+        }
+
+        val notifyDefault = form.selectFirst("input[name=sendreasonpm]")?.hasAttr("checked") == true
+
+        return RateFormState(
+            tid = tid,
+            pid = pid,
+            actionUrl = actionUrl,
+            formHash = formHash,
+            hiddenFields = hiddenFields,
+            creditFields = creditFields,
+            quickReasons = quickReasons,
+            notifyDefault = notifyDefault,
+            errorMessage = if (creditFields.isEmpty()) "当前用户组暂无可用评分项" else null
+        )
+    }
+
+    /**
+     * Parses `digest.php` thread list (36+ latest threads with author avatars, board tags, replies/views, and timestamps).
+     */
+    fun parseDigestThreads(html: String): List<PortalHighlightItem> {
+        val doc = Jsoup.parse(html)
+        val items = mutableListOf<PortalHighlightItem>()
+        for (tbody in doc.select("tbody")) {
+            val subjectLink = tbody.selectFirst("a.subjects[href*=viewthread], span[id^=thread_] a[href*=viewthread]")
+                ?: continue
+            val tid = extractTid(subjectLink.attr("href")) ?: continue
+            val title = subjectLink.text().trim()
+            if (title.isBlank()) continue
+            val (titleColorHex, titleBold, titleItalic, titleUnderline) = extractTitleHighlight(subjectLink)
+
+            val forumName = tbody.selectFirst("div.titlem a")?.text()?.trim().orEmpty()
+            val avatarRaw = tbody.selectFirst("div.author img")?.attr("src")?.trim()
+            val avatarUrl = avatarRaw?.takeIf { it.isNotBlank() && !it.contains("noavatar", true) }?.let(resolveUrl)
+
+            // Format inside <cite>: `介介介石・2026-12-13`
+            val authorDateText = tbody.selectFirst("th cite a[href*=space]")?.text()?.trim().orEmpty()
+            val splitParts = authorDateText.split("・", "·", "\u30FB")
+            val author = splitParts.firstOrNull()?.trim().orEmpty()
+            val publishTime = splitParts.getOrNull(1)?.trim().orEmpty()
+
+            val replies = tbody.selectFirst("td.nums strong")?.text()?.trim().orEmpty()
+            val views = tbody.selectFirst("td.nums em")?.text()?.trim().orEmpty()
+            val lastPostTime = tbody.selectFirst("td.lastpost em a, td.lastpost em")?.text()?.trim().orEmpty()
+
+            items.add(
+                PortalHighlightItem(
+                    tid = tid,
+                    title = title,
+                    author = author,
+                    authorAvatarUrl = avatarUrl,
+                    forumName = forumName,
+                    publishTime = publishTime,
+                    views = views,
+                    replies = replies,
+                    lastPostTime = lastPostTime,
+                    titleColorHex = titleColorHex,
+                    titleBold = titleBold,
+                    titleItalic = titleItalic,
+                    titleUnderline = titleUnderline
+                )
+            )
+        }
+        return items.distinctBy { it.tid }
+    }
+
+    private data class TitleHighlight(
+        val colorHex: String? = null,
+        val bold: Boolean = false,
+        val italic: Boolean = false,
+        val underline: Boolean = false
+    )
+
+    private fun extractTitleHighlight(link: Element): TitleHighlight {
+        val parentStyle = link.parent()?.attr("style").orEmpty()
+        val style = listOf(parentStyle, link.attr("style")).filter { it.isNotBlank() }.joinToString(";")
+        val fontChild = link.selectFirst("font[color]") ?: link.parent()?.selectFirst("font[color]")
+        val rawColor = Regex("""(?:^|;)\s*color\s*:\s*([^;]+)""", RegexOption.IGNORE_CASE)
+            .findAll(style).lastOrNull()?.groupValues?.getOrNull(1)?.trim()
+            ?: fontChild?.attr("color")?.trim()
+        val colorHex = rawColor?.let(::parseCssColorToHex)
+        val bold = Regex("""font-weight\s*:\s*(bold|[6-9]00)""", RegexOption.IGNORE_CASE).containsMatchIn(style) ||
+            link.selectFirst("b, strong") != null ||
+            link.parent()?.tagName()?.lowercase() in setOf("b", "strong")
+        val italic = Regex("""font-style\s*:\s*italic""", RegexOption.IGNORE_CASE).containsMatchIn(style) ||
+            link.selectFirst("i, em") != null
+        val underline = Regex("""text-decoration[^;]*underline""", RegexOption.IGNORE_CASE).containsMatchIn(style) ||
+            link.selectFirst("u") != null
+        return TitleHighlight(colorHex = colorHex, bold = bold, italic = italic, underline = underline)
     }
 
     fun parseJavascriptModFeed(jsBody: String, defaultForumName: String): List<PortalHighlightItem> {

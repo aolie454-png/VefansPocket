@@ -16,12 +16,17 @@ import com.vefans.pocket.data.model.LoginFormState
 import com.vefans.pocket.data.model.NewThreadFormMeta
 import com.vefans.pocket.data.model.PmItem
 import com.vefans.pocket.data.model.PortalData
+import com.vefans.pocket.data.model.PostContentBlock
+import com.vefans.pocket.data.model.RateFormState
 import com.vefans.pocket.data.model.SearchPageData
 import com.vefans.pocket.data.model.ThreadDetailData
+import com.vefans.pocket.data.model.ThreadPreviewMeta
+import com.vefans.pocket.data.model.UserMedal
 import com.vefans.pocket.data.model.UserThreadRecord
 import com.vefans.pocket.data.network.VefansHttpClient
 import com.vefans.pocket.data.parser.VefansHtmlParser
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -31,6 +36,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
@@ -39,6 +46,8 @@ import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
 import org.jsoup.Jsoup
 import java.io.IOException
 
@@ -63,10 +72,13 @@ class VefansRepository(
 
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val avatarPrefs = context.getSharedPreferences("vefans_avatar_cache", Context.MODE_PRIVATE)
+    private val profilePrefs = context.getSharedPreferences("vefans_profile_cache", Context.MODE_PRIVATE)
     private val userAvatarCache = ConcurrentHashMap<String, String>()
     private val inFlightAvatarLookups = ConcurrentHashMap.newKeySet<String>()
     private val _avatarCache = MutableStateFlow<Map<String, String>>(emptyMap())
     val avatarCache: StateFlow<Map<String, String>> = _avatarCache.asStateFlow()
+    @Volatile
+    private var lastProfileRefreshMs: Long = 0L
 
     init {
         // Hydrate persisted username -> avatarUrl map immediately (0ms on startup)
@@ -82,6 +94,129 @@ class VefansRepository(
         if (initial.isNotEmpty()) {
             _avatarCache.value = initial
         }
+        // Hydrate persisted user profile immediately so "我的" opens with 0ms wait
+        if (httpClient.cookieJar.hasSessionCookies()) {
+            loadPersistedProfile()?.let { cached ->
+                _session.value = cached
+            }
+        }
+    }
+
+    private fun savePersistedProfile(session: AuthSession) {
+        runCatching {
+            val obj = JSONObject().apply {
+                put("username", session.username)
+                put("uid", session.uid.orEmpty())
+                put("avatarUrl", session.avatarUrl.orEmpty())
+                put("userGroup", session.userGroup)
+                put("customTitle", session.customTitle)
+                put("onlineStatus", session.onlineStatus)
+                put("signature", session.signature)
+                put("unreadPmCount", session.unreadPmCount)
+                put("creditsSummary", JSONArray().apply {
+                    session.creditsSummary.forEach { (k, v) ->
+                        put(JSONObject().put("k", k).put("v", v))
+                    }
+                })
+                put("profileDetails", JSONArray().apply {
+                    session.profileDetails.forEach { (k, v) ->
+                        put(JSONObject().put("k", k).put("v", v))
+                    }
+                })
+                put("medals", JSONArray().apply {
+                    session.medals.forEach { m ->
+                        put(JSONObject().put("iconUrl", m.iconUrl).put("title", m.title))
+                    }
+                })
+                put("recentPosts", JSONArray().apply {
+                    session.recentPosts.forEach { p ->
+                        put(
+                            JSONObject()
+                                .put("tid", p.tid)
+                                .put("title", p.title)
+                                .put("forumName", p.forumName)
+                                .put("postTime", p.postTime)
+                                .put("statusText", p.statusText)
+                        )
+                    }
+                })
+            }
+            profilePrefs.edit().putString("profile_json", obj.toString()).apply()
+        }
+    }
+
+    private fun loadPersistedProfile(): AuthSession? {
+        return runCatching {
+            val raw = profilePrefs.getString("profile_json", null)?.takeIf { it.isNotBlank() }
+                ?: return@runCatching null
+            val obj = JSONObject(raw)
+            val username = obj.optString("username").trim()
+            if (username.isBlank()) return@runCatching null
+            fun parsePairs(arr: JSONArray?): List<Pair<String, String>> {
+                if (arr == null) return emptyList()
+                return buildList {
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        val k = item.optString("k")
+                        val v = item.optString("v")
+                        if (k.isNotBlank()) add(k to v)
+                    }
+                }
+            }
+            val medalsArr = obj.optJSONArray("medals")
+            val medals = buildList {
+                if (medalsArr != null) {
+                    for (i in 0 until medalsArr.length()) {
+                        val item = medalsArr.optJSONObject(i) ?: continue
+                        val icon = item.optString("iconUrl")
+                        if (icon.isNotBlank()) {
+                            add(UserMedal(iconUrl = mirrorManager.buildUrl(icon), title = item.optString("title")))
+                        }
+                    }
+                }
+            }
+            val postsArr = obj.optJSONArray("recentPosts")
+            val recentPosts = buildList {
+                if (postsArr != null) {
+                    for (i in 0 until postsArr.length()) {
+                        val item = postsArr.optJSONObject(i) ?: continue
+                        val tid = item.optString("tid")
+                        val title = item.optString("title")
+                        if (tid.isNotBlank() && title.isNotBlank()) {
+                            add(
+                                UserThreadRecord(
+                                    tid = tid,
+                                    title = title,
+                                    forumName = item.optString("forumName"),
+                                    postTime = item.optString("postTime"),
+                                    statusText = item.optString("statusText")
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            val avatarRaw = obj.optString("avatarUrl").trim()
+            AuthSession(
+                username = username,
+                uid = obj.optString("uid").takeIf { it.isNotBlank() },
+                avatarUrl = avatarRaw.takeIf { it.isNotBlank() }?.let { mirrorManager.buildUrl(it) },
+                userGroup = obj.optString("userGroup"),
+                customTitle = obj.optString("customTitle"),
+                onlineStatus = obj.optString("onlineStatus"),
+                creditsSummary = parsePairs(obj.optJSONArray("creditsSummary")),
+                profileDetails = parsePairs(obj.optJSONArray("profileDetails")),
+                medals = medals,
+                signature = obj.optString("signature"),
+                recentPosts = recentPosts,
+                unreadPmCount = obj.optInt("unreadPmCount", 0)
+            )
+        }.getOrNull()
+    }
+
+    private fun clearPersistedProfile() {
+        profilePrefs.edit().remove("profile_json").apply()
+        lastProfileRefreshMs = 0L
     }
 
     private fun saveAvatarToCache(username: String, url: String) {
@@ -110,6 +245,87 @@ class VefansRepository(
     private var portalCache: TimedEntry<PortalData>? = null
     private val forumCache = LruCache<String, TimedEntry<ForumPageData>>(24)
     private val threadCache = LruCache<String, TimedEntry<ThreadDetailData>>(30)
+    private val userProfileCache = LruCache<String, TimedEntry<AuthSession>>(30)
+    private val threadPreviewCache = LruCache<String, ThreadPreviewMeta>(120)
+    private val inFlightPreviews = ConcurrentHashMap<String, Deferred<ThreadPreviewMeta>>()
+    private val previewSemaphore = Semaphore(3)
+
+    private fun extractThreadPreview(detail: ThreadDetailData): ThreadPreviewMeta {
+        val op = detail.posts.firstOrNull()
+        val avatar = op?.avatarUrl?.takeIf { it.isNotBlank() }
+        val images = buildList {
+            if (op != null) {
+                op.blocks.filterIsInstance<PostContentBlock.Image>().forEach { img ->
+                    val u = img.url.trim()
+                    if (u.isNotBlank() && isPreviewablePhotoUrl(u)) add(u)
+                }
+                op.attachments.filter { it.isImage }.forEach { att ->
+                    val u = (att.previewImageUrl ?: att.downloadUrl).trim()
+                    if (u.isNotBlank() && isPreviewablePhotoUrl(u)) add(u)
+                }
+            }
+        }.distinct()
+        return ThreadPreviewMeta(
+            authorAvatarUrl = avatar,
+            previewImages = images.take(3),
+            totalImageCount = images.size
+        )
+    }
+
+    private fun isPreviewablePhotoUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        return !lower.contains("/smilies/") &&
+            !lower.contains("/images/common/") &&
+            !lower.contains("/images/default/") &&
+            !lower.contains("attachicons") &&
+            !lower.contains("none.gif") &&
+            !lower.contains("sticker.png")
+    }
+
+    fun getCachedThreadPreview(tid: String): ThreadPreviewMeta? {
+        threadPreviewCache.get(tid)?.let { return it }
+        threadCache.get("$tid:1:")?.data?.let { detail ->
+            val meta = extractThreadPreview(detail)
+            threadPreviewCache.put(tid, meta)
+            return meta
+        }
+        return null
+    }
+
+    suspend fun loadThreadPreview(tid: String, authorHint: String = ""): ThreadPreviewMeta {
+        getCachedThreadPreview(tid)?.let { return it }
+        val deferred = inFlightPreviews.computeIfAbsent(tid) {
+            repoScope.async {
+                try {
+                    previewSemaphore.withPermit {
+                        getCachedThreadPreview(tid)?.let { return@withPermit it }
+                        val html = getHtml("viewthread.php?tid=$tid")
+                        val detail = withContext(Dispatchers.Default) {
+                            parser.parseThread(html, tid, 1)
+                        }
+                        // Pre-warm thread cache so opening this thread from Home is instant
+                        if (detail.posts.isNotEmpty()) {
+                            threadCache.put("$tid:1:", TimedEntry(detail))
+                        }
+                        val meta = extractThreadPreview(detail)
+                        threadPreviewCache.put(tid, meta)
+                        val opName = detail.posts.firstOrNull()?.author?.ifBlank { authorHint } ?: authorHint
+                        if (opName.isNotBlank() && !meta.authorAvatarUrl.isNullOrBlank()) {
+                            saveAvatarToCache(opName, meta.authorAvatarUrl)
+                        }
+                        meta
+                    }
+                } catch (_: Throwable) {
+                    ThreadPreviewMeta(
+                        authorAvatarUrl = userAvatarCache[authorHint.trim()]?.takeIf { it.isNotBlank() }
+                    )
+                } finally {
+                    inFlightPreviews.remove(tid)
+                }
+            }
+        }
+        return deferred.await()
+    }
 
     private fun <T> TimedEntry<T>?.isFresh(ttlMs: Long): Boolean =
         this != null && (System.currentTimeMillis() - savedAtMs) <= ttlMs
@@ -120,7 +336,7 @@ class VefansRepository(
         page: Int,
         typeId: String?,
         digest: Boolean,
-        orderBy: String = "lastpost"
+        orderBy: String = ""
     ): ForumPageData? =
         forumCache.get("$fid:$page:${typeId.orEmpty()}:$digest:$orderBy")?.data
     fun getCachedThread(tid: String, page: Int, authorUidOnly: String?): ThreadDetailData? =
@@ -201,8 +417,11 @@ class VefansRepository(
         if (!forceRefresh && portalCache.isFresh(90_000L)) {
             return@runCatching ActionResult.Success(portalCache!!.data)
         }
-        val (html, omsi1, omsi2, ets1, ets2) = coroutineScope {
+        val fetched = coroutineScope {
             val portalDef = async(Dispatchers.IO) { getHtml("portal.php") }
+            val digestDef = async(Dispatchers.IO) {
+                runCatching { getHtml("digest.php") }.getOrDefault("")
+            }
             val omsi1Def = async(Dispatchers.IO) {
                 runCatching { getHtml("api/javascript.php?key=Vefans%20%E6%AC%A72%E4%B8%93%E9%A2%98%E7%B2%BE%E5%8D%8Emod") }.getOrDefault("")
             }
@@ -215,18 +434,31 @@ class VefansRepository(
             val ets2Def = async(Dispatchers.IO) {
                 runCatching { getHtml("api/javascript.php?key=Vefans%20%E6%AC%A72%E4%B8%93%E9%A2%98mod%E6%9C%80%E6%96%B02") }.getOrDefault("")
             }
-            listOf(portalDef.await(), omsi1Def.await(), omsi2Def.await(), ets1Def.await(), ets2Def.await())
+            listOf(portalDef.await(), digestDef.await(), omsi1Def.await(), omsi2Def.await(), ets1Def.await(), ets2Def.await())
         }
+        val html = fetched[0]
+        val digestHtml = fetched[1]
+        val omsi1 = fetched[2]
+        val omsi2 = fetched[3]
+        val ets1 = fetched[4]
+        val ets2 = fetched[5]
         val data = withContext(Dispatchers.Default) {
             val base = parser.parsePortal(html)
+            val digestThreads = if (digestHtml.isNotBlank()) parser.parseDigestThreads(digestHtml) else emptyList()
             val omsiMods = (parser.parseJavascriptModFeed(omsi1, "OMSI 2 mod区") +
                 parser.parseJavascriptModFeed(omsi2, "OMSI 2 mod区")).distinctBy { it.tid }
             val ets2Mods = (parser.parseJavascriptModFeed(ets1, "欧卡2mod区") +
                 parser.parseJavascriptModFeed(ets2, "欧卡2mod区")).distinctBy { it.tid }
             base.copy(
+                latestThreads = if (digestThreads.isNotEmpty()) digestThreads else base.latestThreads,
                 omsiLatestMods = omsiMods,
                 ets2LatestMods = ets2Mods
             )
+        }
+        data.latestThreads.forEach { item ->
+            if (item.author.isNotBlank() && !item.authorAvatarUrl.isNullOrBlank()) {
+                saveAvatarToCache(item.author, item.authorAvatarUrl)
+            }
         }
         portalCache = TimedEntry(data)
         data.formHash?.let { _cachedFormHash.value = it }
@@ -252,7 +484,7 @@ class VefansRepository(
         page: Int = 1,
         typeId: String? = null,
         filterDigest: Boolean = false,
-        orderBy: String = "lastpost",
+        orderBy: String = "",
         forceRefresh: Boolean = false
     ): ActionResult<ForumPageData> = runCatching {
         val cacheKey = "$fid:$page:${typeId.orEmpty()}:$filterDigest:$orderBy"
@@ -395,49 +627,149 @@ class VefansRepository(
             runCatching { getHtml("logging.php?action=logout&formhash=$fh") }
         }
         httpClient.cookieJar.clearAll()
+        clearPersistedProfile()
         _session.value = null
         ActionResult.Success(Unit, "已退出登录")
     }.getOrElse {
         httpClient.cookieJar.clearAll()
+        clearPersistedProfile()
         _session.value = null
         ActionResult.Success(Unit, "已清除本地登录状态")
     }
 
-    suspend fun refreshProfile(): ActionResult<AuthSession?> = runCatching {
+    suspend fun refreshProfile(force: Boolean = true): ActionResult<AuthSession?> = runCatching {
         val current = _session.value
+        val now = System.currentTimeMillis()
+        if (!force &&
+            current != null &&
+            current.creditsSummary.isNotEmpty() &&
+            current.profileDetails.size > 1 &&
+            (now - lastProfileRefreshMs) < 60_000L
+        ) {
+            return@runCatching ActionResult.Success(current)
+        }
+
         val uid = current?.uid?.takeIf { it.isNotBlank() }
         var merged = current
 
-        // 1. Personal space (`space.php?uid=...`): reliable username, avatar, online status & recent space posts
-        val primaryPath = if (uid != null) "space.php?uid=$uid" else "memcp.php"
-        val primaryHtml = getHtml(primaryPath)
-        parser.parseUserProfile(primaryHtml, merged)?.let { merged = it }
-
-        // 2. Desktop full profile (`space.php?action=viewpro&uid=...`): user group, credits, medals, regdate, last visit, signature
-        val resolvedUid = merged?.uid?.takeIf { it.isNotBlank() }
-        if (resolvedUid != null) {
-            runCatching {
-                val viewproHtml = getHtml("space.php?action=viewpro&uid=$resolvedUid")
+        if (uid != null) {
+            // Fetch personal space & desktop full profile in parallel for 2x faster refresh
+            val (spaceHtml, viewproHtml) = coroutineScope {
+                val spaceDef = async(Dispatchers.IO) { runCatching { getHtml("space.php?uid=$uid") }.getOrNull() }
+                val viewproDef = async(Dispatchers.IO) { runCatching { getHtml("space.php?action=viewpro&uid=$uid") }.getOrNull() }
+                spaceDef.await() to viewproDef.await()
+            }
+            if (!spaceHtml.isNullOrBlank()) {
+                parser.parseUserProfile(spaceHtml, merged)?.let { merged = it }
+            }
+            if (!viewproHtml.isNullOrBlank()) {
                 parser.parseUserProfile(viewproHtml, merged)?.let { merged = it }
+            }
+        } else {
+            val primaryHtml = getHtml("memcp.php")
+            parser.parseUserProfile(primaryHtml, merged)?.let { merged = it }
+            val resolvedUid = merged?.uid?.takeIf { it.isNotBlank() }
+            if (resolvedUid != null) {
+                val (spaceHtml, viewproHtml) = coroutineScope {
+                    val spaceDef = async(Dispatchers.IO) { runCatching { getHtml("space.php?uid=$resolvedUid") }.getOrNull() }
+                    val viewproDef = async(Dispatchers.IO) { runCatching { getHtml("space.php?action=viewpro&uid=$resolvedUid") }.getOrNull() }
+                    spaceDef.await() to viewproDef.await()
+                }
+                if (!spaceHtml.isNullOrBlank()) {
+                    parser.parseUserProfile(spaceHtml, merged)?.let { merged = it }
+                }
+                if (!viewproHtml.isNullOrBlank()) {
+                    parser.parseUserProfile(viewproHtml, merged)?.let { merged = it }
+                }
             }
         }
 
-        // 3. Fallback control panel (`memcp.php`) if credits or desktop details are still sparse
-        if (merged != null && (merged.creditsSummary.isEmpty() || merged.profileDetails.size <= 1)) {
+        // Fallback control panel (`memcp.php`) if credits or desktop details are still sparse
+        val sparseCheck = merged
+        if (sparseCheck != null && (sparseCheck.creditsSummary.isEmpty() || sparseCheck.profileDetails.size <= 1)) {
             runCatching {
                 val memcpHtml = getHtml("memcp.php")
                 parser.parseUserProfile(memcpHtml, merged)?.let { merged = it }
             }
         }
 
-        if (merged != null) {
-            _session.value = merged
-            if (merged.username.isNotBlank() && !merged.avatarUrl.isNullOrBlank()) {
-                saveAvatarToCache(merged.username, merged.avatarUrl)
+        val finalMerged = merged
+        if (finalMerged != null) {
+            _session.value = finalMerged
+            lastProfileRefreshMs = System.currentTimeMillis()
+            savePersistedProfile(finalMerged)
+            if (finalMerged.username.isNotBlank() && !finalMerged.avatarUrl.isNullOrBlank()) {
+                saveAvatarToCache(finalMerged.username, finalMerged.avatarUrl)
             }
         }
         ActionResult.Success(_session.value)
     }.getOrElse { ActionResult.Error(it.message ?: "获取个人资料失败", it) }
+
+    fun getCachedUserProfile(uid: String?, username: String): AuthSession? {
+        val key = uid?.takeIf { it.isNotBlank() }?.let { "uid:$it" } ?: "name:${username.trim()}"
+        return userProfileCache.get(key)?.data
+    }
+
+    suspend fun loadUserProfile(
+        uid: String?,
+        username: String,
+        forceRefresh: Boolean = false
+    ): ActionResult<AuthSession> = runCatching {
+        val cleanUid = uid?.takeIf { it.isNotBlank() }
+        val cleanName = username.trim()
+        val key = cleanUid?.let { "uid:$it" } ?: "name:$cleanName"
+        if (!forceRefresh) {
+            val cached = userProfileCache.get(key)
+            if (cached.isFresh(120_000L)) {
+                return@runCatching ActionResult.Success(cached.data)
+            }
+        }
+        var merged: AuthSession? = AuthSession(
+            username = cleanName.ifBlank { "用户" },
+            uid = cleanUid,
+            avatarUrl = userAvatarCache[cleanName]?.takeIf { it.isNotBlank() }
+        )
+        if (cleanUid != null) {
+            val (spaceHtml, viewproHtml, threadsHtml) = coroutineScope {
+                val spaceDef = async(Dispatchers.IO) { runCatching { getHtml("space.php?uid=$cleanUid") }.getOrNull() }
+                val viewproDef = async(Dispatchers.IO) { runCatching { getHtml("space.php?action=viewpro&uid=$cleanUid") }.getOrNull() }
+                val threadsDef = async(Dispatchers.IO) { runCatching { getHtml("space.php?$cleanUid/mythreads") }.getOrNull() }
+                Triple(spaceDef.await(), viewproDef.await(), threadsDef.await())
+            }
+            if (!spaceHtml.isNullOrBlank()) {
+                parser.parseUserProfile(spaceHtml, merged, isViewingOtherUser = true)?.let { merged = it }
+            }
+            if (!viewproHtml.isNullOrBlank()) {
+                parser.parseUserProfile(viewproHtml, merged, isViewingOtherUser = true)?.let { merged = it }
+            }
+            val currentMerged = merged
+            if (currentMerged != null && currentMerged.recentPosts.isEmpty() && !threadsHtml.isNullOrBlank()) {
+                val fallbackPosts = parser.parseUserThreadRecords(threadsHtml)
+                if (fallbackPosts.isNotEmpty()) {
+                    merged = currentMerged.copy(recentPosts = fallbackPosts.take(20))
+                }
+            }
+        } else if (cleanName.isNotBlank()) {
+            val enc = URLEncoder.encode(cleanName, "UTF-8")
+            val (spaceHtml, viewproHtml) = coroutineScope {
+                val spaceDef = async(Dispatchers.IO) { runCatching { getHtml("space.php?username=$enc") }.getOrNull() }
+                val viewproDef = async(Dispatchers.IO) { runCatching { getHtml("space.php?action=viewpro&username=$enc") }.getOrNull() }
+                spaceDef.await() to viewproDef.await()
+            }
+            if (!spaceHtml.isNullOrBlank()) {
+                parser.parseUserProfile(spaceHtml, merged, isViewingOtherUser = true)?.let { merged = it }
+            }
+            if (!viewproHtml.isNullOrBlank()) {
+                parser.parseUserProfile(viewproHtml, merged, isViewingOtherUser = true)?.let { merged = it }
+            }
+        }
+        val finalProfile = merged ?: throw IOException("未找到该用户的资料")
+        userProfileCache.put(key, TimedEntry(finalProfile))
+        if (finalProfile.username.isNotBlank() && !finalProfile.avatarUrl.isNullOrBlank()) {
+            saveAvatarToCache(finalProfile.username, finalProfile.avatarUrl)
+        }
+        ActionResult.Success(finalProfile)
+    }.getOrElse { ActionResult.Error(it.message ?: "获取用户资料失败", it) }
 
     suspend fun loadMyThreads(): ActionResult<List<UserThreadRecord>> = runCatching {
         val html = getHtml("my.php?item=threads")
@@ -448,6 +780,59 @@ class VefansRepository(
         val html = getHtml("my.php?item=posts")
         ActionResult.Success(parser.parseUserThreadRecords(html))
     }.getOrElse { ActionResult.Error(it.message ?: "加载我的回复失败", it) }
+
+    suspend fun fetchRateForm(tid: String, pid: String): ActionResult<RateFormState> = runCatching {
+        val raw = getHtml("misc.php?action=rate&tid=$tid&pid=$pid&inajax=1")
+        val state = withContext(Dispatchers.Default) { parser.parseRateForm(raw, tid, pid) }
+        if (state.formHash.isNotBlank()) _cachedFormHash.value = state.formHash
+        ActionResult.Success(state)
+    }.getOrElse { ActionResult.Error(it.message ?: "获取评分选项失败", it) }
+
+    suspend fun submitRate(
+        form: RateFormState,
+        scores: Map<String, String>,
+        reason: String,
+        notifyAuthor: Boolean
+    ): ActionResult<String> = runCatching {
+        val fields = linkedMapOf<String, String>()
+        fields.putAll(form.hiddenFields)
+        fields["formhash"] = form.formHash.ifBlank { _cachedFormHash.value.orEmpty() }
+        fields["tid"] = form.tid
+        fields["pid"] = form.pid
+        fields["referer"] = mirrorManager.buildUrl("viewthread.php?tid=${form.tid}")
+        fields["ratesubmit"] = "true"
+        scores.forEach { (field, value) ->
+            val v = value.trim()
+            if (v.isNotBlank() && v != "0" && v != "+0") {
+                fields[field] = v
+            }
+        }
+        fields["reason"] = reason.trim()
+        if (notifyAuthor) {
+            fields["sendreasonpm"] = "on"
+        }
+
+        val resp = postForm(form.actionUrl, fields)
+        val unwrapped = Regex("""<!\[CDATA\[(.*?)]]>""", setOf(RegexOption.DOT_MATCHES_ALL))
+            .find(resp)?.groupValues?.getOrNull(1) ?: resp
+        val doc = Jsoup.parse(unwrapped)
+        val alertErr = doc.selectFirst("div.alert_error")?.text()?.trim()
+        val bodyText = doc.body().text().trim()
+        val isSuccess = unwrapped.contains("succeedhandle", ignoreCase = true) ||
+            bodyText.contains("感谢您的参与") ||
+            bodyText.contains("感謝您的參與") ||
+            bodyText.contains("评分成功") ||
+            bodyText.contains("評分成功")
+
+        if (!alertErr.isNullOrBlank() && !isSuccess) {
+            ActionResult.Error(alertErr)
+        } else if (!isSuccess && (bodyText.contains("对不起") || bodyText.contains("對不起") || bodyText.contains("没有权限") || bodyText.contains("沒有權限") || bodyText.contains("超出") || bodyText.contains("不能"))) {
+            ActionResult.Error(bodyText.take(120))
+        } else {
+            invalidateThreadCache(form.tid)
+            ActionResult.Success("评分成功")
+        }
+    }.getOrElse { ActionResult.Error(it.message ?: "提交评分失败", it) }
 
     suspend fun postReply(
         fid: String,

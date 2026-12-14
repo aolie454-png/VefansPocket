@@ -13,6 +13,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -22,9 +23,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -55,15 +57,18 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.graphics.drawable.toBitmap
+import androidx.core.view.WindowCompat
 import coil.Coil
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
@@ -125,18 +130,20 @@ fun ImageLightboxDialog(
     ) {
         val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
         SideEffect {
-            dialogWindow?.setLayout(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.MATCH_PARENT
-            )
-            dialogWindow?.setDimAmount(1f)
+            dialogWindow?.let { w ->
+                WindowCompat.setDecorFitsSystemWindows(w, false)
+                w.setLayout(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT
+                )
+                w.setDimAmount(1f)
+            }
         }
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black)
-                .systemBarsPadding()
         ) {
             HorizontalPager(
                 state = pagerState,
@@ -144,8 +151,34 @@ fun ImageLightboxDialog(
             ) { page ->
                 var scale by remember(page) { mutableFloatStateOf(1f) }
                 var offset by remember(page) { mutableStateOf(Offset.Zero) }
+                var containerSize by remember(page) { mutableStateOf(IntSize.Zero) }
+                var imageAspectRatio by remember(page) { mutableFloatStateOf(0f) }
                 val useOriginal = originalRequested[page] == true
                 val targetUrl = if (useOriginal) getOriginalUrl(page) else images[page]
+
+                fun clampOffset(raw: Offset, targetScale: Float): Offset {
+                    if (targetScale <= 1.001f || containerSize.width <= 0 || containerSize.height <= 0) {
+                        return Offset.Zero
+                    }
+                    val cw = containerSize.width.toFloat()
+                    val ch = containerSize.height.toFloat()
+                    val (fitW, fitH) = if (imageAspectRatio > 0f) {
+                        val containerRatio = cw / ch
+                        if (imageAspectRatio > containerRatio) {
+                            cw to (cw / imageAspectRatio)
+                        } else {
+                            (ch * imageAspectRatio) to ch
+                        }
+                    } else {
+                        cw to ch
+                    }
+                    val maxX = ((fitW * targetScale - cw) / 2f).coerceAtLeast(0f)
+                    val maxY = ((fitH * targetScale - ch) / 2f).coerceAtLeast(0f)
+                    return Offset(
+                        x = raw.x.coerceIn(-maxX, maxX),
+                        y = raw.y.coerceIn(-maxY, maxY)
+                    )
+                }
 
                 val request = remember(targetUrl, useOriginal) {
                     ImageRequest.Builder(context)
@@ -168,14 +201,19 @@ fun ImageLightboxDialog(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
+                        .onSizeChanged { containerSize = it }
                         .pointerInput(page) {
                             detectTapGestures(
-                                onDoubleTap = {
+                                onDoubleTap = { tapPos ->
                                     if (scale > 1.1f) {
                                         scale = 1f
                                         offset = Offset.Zero
                                     } else {
-                                        scale = 2.5f
+                                        val targetScale = 2.5f
+                                        val center = Offset(containerSize.width / 2f, containerSize.height / 2f)
+                                        val desired = (center - tapPos) * (targetScale - 1f)
+                                        scale = targetScale
+                                        offset = clampOffset(desired, targetScale)
                                     }
                                 }
                             )
@@ -188,14 +226,20 @@ fun ImageLightboxDialog(
                                     val pointerCount = event.changes.count { it.pressed }
                                     val zoom = event.calculateZoom()
                                     val pan = event.calculatePan()
-                                    if (pointerCount >= 2 || scale > 1.02f) {
-                                        val newScale = (scale * zoom).coerceIn(1f, 6f)
-                                        scale = newScale
-                                        offset = if (newScale > 1.02f) {
-                                            offset + pan
+                                    if (pointerCount >= 2 || scale > 1.01f) {
+                                        val oldScale = scale
+                                        val newScale = (oldScale * zoom).coerceIn(1f, 5f)
+                                        val scaleFactor = if (oldScale > 0f) newScale / oldScale else 1f
+                                        val centroid = event.calculateCentroid(useCurrent = false)
+                                        val center = Offset(containerSize.width / 2f, containerSize.height / 2f)
+                                        // Zoom smoothly around pinch centroid and proportionally pull offset back on zoom-out
+                                        val adjustedOffset = if (centroid != Offset.Unspecified && pointerCount >= 2) {
+                                            (offset - (centroid - center)) * scaleFactor + (centroid - center) + pan
                                         } else {
-                                            Offset.Zero
+                                            offset * scaleFactor + pan
                                         }
+                                        scale = newScale
+                                        offset = clampOffset(adjustedOffset, newScale)
                                         event.changes.forEach { change ->
                                             if (change.positionChanged()) change.consume()
                                         }
@@ -213,9 +257,13 @@ fun ImageLightboxDialog(
                             if (useOriginal) originalLoading[page] = true
                         },
                         onSuccess = { state ->
+                            val d = state.result.drawable
+                            if (d.intrinsicWidth > 0 && d.intrinsicHeight > 0) {
+                                imageAspectRatio = d.intrinsicWidth.toFloat() / d.intrinsicHeight.toFloat()
+                                offset = clampOffset(offset, scale)
+                            }
                             if (useOriginal) {
                                 originalLoading[page] = false
-                                val d = state.result.drawable
                                 if (d.intrinsicWidth > 0 && d.intrinsicHeight > 0) {
                                     originalResolution[page] = "${d.intrinsicWidth}×${d.intrinsicHeight}"
                                 } else {
@@ -248,6 +296,7 @@ fun ImageLightboxDialog(
                     .fillMaxWidth()
                     .align(Alignment.TopCenter)
                     .background(Color.Black.copy(alpha = 0.55f))
+                    .statusBarsPadding()
                     .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -281,7 +330,7 @@ fun ImageLightboxDialog(
                 }
             }
 
-            // Bottom overlay bar: View Original Image button
+            // Bottom overlay bar: View Original Image button (with explicit safe clearance above gesture bar)
             val curPage = pagerState.currentPage
             val isOrigRequested = originalRequested[curPage] == true
             val isOrigLoading = originalLoading[curPage] == true
@@ -291,7 +340,8 @@ fun ImageLightboxDialog(
                 modifier = Modifier
                     .fillMaxWidth()
                     .align(Alignment.BottomCenter)
-                    .padding(horizontal = 16.dp, vertical = 22.dp),
+                    .navigationBarsPadding()
+                    .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 72.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Surface(

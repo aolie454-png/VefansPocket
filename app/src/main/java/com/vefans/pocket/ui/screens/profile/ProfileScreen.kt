@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Article
 import androidx.compose.material.icons.automirrored.outlined.Comment
@@ -68,8 +69,12 @@ fun ProfileScreen(
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(session?.uid, session?.username) {
-        if (session != null && (session.avatarUrl.isNullOrBlank() || session.creditsSummary.isEmpty() || session.profileDetails.size <= 1)) {
-            repository.refreshProfile()
+        if (session != null) {
+            // Render persisted profile immediately (0ms), then silently refresh in background to replace with latest data
+            val needsImmediate = session.avatarUrl.isNullOrBlank() ||
+                session.creditsSummary.isEmpty() ||
+                session.profileDetails.size <= 1
+            repository.refreshProfile(force = needsImmediate)
         }
     }
 
@@ -331,56 +336,25 @@ fun ProfileScreen(
                     }
                 }
 
-                // 5. Recent Space Posts Card
+                // 5. Recent Space Posts (matching Home/Forum thread card style with board tag, avatar & preview images)
                 if (session.recentPosts.isNotEmpty()) {
                     item {
-                        VefansCard(modifier = Modifier.fillMaxWidth()) {
-                            Column(modifier = Modifier.fillMaxWidth()) {
-                                Text(
-                                    text = "空间文集",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = colors.inkSecondary,
-                                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 8.dp)
-                                )
-                                VefansHairline()
-                                session.recentPosts.forEachIndexed { idx, record ->
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable { onOpenThread(record.tid, record.title) }
-                                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Column(
-                                            modifier = Modifier.weight(1f),
-                                            verticalArrangement = Arrangement.spacedBy(3.dp)
-                                        ) {
-                                            Text(
-                                                text = record.title,
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                fontWeight = FontWeight.Medium,
-                                                color = colors.inkPrimary,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                            val meta = listOfNotNull(
-                                                record.forumName.removeSurrounding("「", "」").takeIf { it.isNotBlank() },
-                                                record.postTime.takeIf { it.isNotBlank() }
-                                            ).joinToString(" · ")
-                                            if (meta.isNotBlank()) {
-                                                Text(meta, style = MaterialTheme.typography.labelSmall, color = colors.inkMuted)
-                                            }
-                                        }
-                                        Spacer(Modifier.width(8.dp))
-                                        Icon(Icons.Outlined.ChevronRight, null, tint = colors.inkMuted, modifier = Modifier.size(18.dp))
-                                    }
-                                    if (idx < session.recentPosts.lastIndex) {
-                                        VefansHairline(modifier = Modifier.padding(horizontal = 16.dp))
-                                    }
-                                }
-                            }
-                        }
+                        Text(
+                            text = "空间文集 (${session.recentPosts.size})",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.inkSecondary,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                        )
+                    }
+                    items(session.recentPosts, key = { "my_space_${it.tid}" }) { record ->
+                        SpacePostThreadCard(
+                            record = record,
+                            authorName = session.username,
+                            authorAvatarUrl = session.avatarUrl,
+                            repository = repository,
+                            onClick = { onOpenThread(record.tid, record.title) }
+                        )
                     }
                 }
             }

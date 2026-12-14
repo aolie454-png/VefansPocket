@@ -499,7 +499,7 @@ class VefansHtmlParserTest {
 
         assertEquals("慕黑", merged!!.username)
         assertEquals("350756", merged.uid)
-        assertEquals("當前在線", merged.onlineStatus)
+        assertEquals("当前在线", merged.onlineStatus)
         assertEquals("金牌驾驶员", merged.userGroup)
         assertEquals("热爱巴士与场景制作", merged.signature)
         assertTrue(merged.creditsSummary.any { it.first == "下载积分" && it.second == "860" })

@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -35,6 +36,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,16 +49,22 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.vefans.pocket.data.model.SearchPageData
+import com.vefans.pocket.data.model.SearchResultItem
 import com.vefans.pocket.data.repository.ActionResult
 import com.vefans.pocket.data.repository.VefansRepository
 import com.vefans.pocket.ui.components.ErrorStateView
 import com.vefans.pocket.ui.components.LoadingStateView
-import com.vefans.pocket.ui.components.MonoStatText
+import com.vefans.pocket.ui.components.ThreadPreviewImagesGrid
+import com.vefans.pocket.ui.components.ThreadStatPill
+import com.vefans.pocket.ui.components.ThreadTitleWithModTag
+import com.vefans.pocket.ui.components.VefansAvatar
 import com.vefans.pocket.ui.components.VefansBadge
+import com.vefans.pocket.ui.components.VefansCard
 import com.vefans.pocket.ui.components.VefansHairline
 import com.vefans.pocket.ui.components.VefansPrimaryButton
 import com.vefans.pocket.ui.components.VefansTopBar
 import com.vefans.pocket.ui.theme.VefansTheme
+import com.vefans.pocket.ui.theme.boardTagColors
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -70,6 +79,8 @@ fun SearchScreen(
     val colors = VefansTheme.colors
     val dimens = VefansTheme.dimens
     val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
+    val avatarCache by repository.avatarCache.collectAsState()
 
     var query by remember { mutableStateOf("") }
     var isSearching by remember { mutableStateOf(false) }
@@ -84,7 +95,10 @@ fun SearchScreen(
             isSearching = true
             errorMsg = null
             when (val res = repository.searchThreads(clean, page, nextUrl)) {
-                is ActionResult.Success -> result = res.data
+                is ActionResult.Success -> {
+                    result = res.data
+                    listState.scrollToItem(0)
+                }
                 is ActionResult.Error -> errorMsg = res.message
             }
             isSearching = false
@@ -226,8 +240,10 @@ fun SearchScreen(
                     }
                 } else {
                     LazyColumn(
+                        state = listState,
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(bottom = 24.dp)
+                        contentPadding = PaddingValues(top = 6.dp, bottom = 24.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         item {
                             Text(
@@ -236,46 +252,17 @@ fun SearchScreen(
                                 color = colors.inkMuted,
                                 modifier = Modifier.padding(
                                     horizontal = dimens.screenHorizontalPadding,
-                                    vertical = 6.dp
+                                    vertical = 2.dp
                                 )
                             )
-                            VefansHairline()
                         }
                         items(data.results, key = { it.tid }) { item ->
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { onOpenThread(item.tid, item.title) }
-                                    .padding(
-                                        horizontal = dimens.screenHorizontalPadding,
-                                        vertical = dimens.rowVerticalPadding
-                                    )
-                            ) {
-                                Text(
-                                    text = item.title,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = colors.inkPrimary,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Spacer(Modifier.height(6.dp))
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    if (item.forumName.isNotBlank()) {
-                                        VefansBadge(item.forumName.removeSurrounding("「", "」"))
-                                    }
-                                    if (item.author.isNotBlank()) {
-                                        Text(item.author, style = MaterialTheme.typography.labelMedium, color = colors.inkSecondary)
-                                    }
-                                    Spacer(Modifier.weight(1f))
-                                    if (item.replies.isNotBlank()) {
-                                        MonoStatText("${item.replies}/${item.views}")
-                                    }
-                                }
-                            }
-                            VefansHairline()
+                            SearchResultThreadCard(
+                                item = item,
+                                repository = repository,
+                                cachedAvatarUrl = avatarCache[item.author],
+                                onClick = { onOpenThread(item.tid, item.title) }
+                            )
                         }
                         if (!data.nextPageUrl.isNullOrBlank()) {
                             item {
@@ -293,6 +280,110 @@ fun SearchScreen(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SearchResultThreadCard(
+    item: SearchResultItem,
+    repository: VefansRepository,
+    cachedAvatarUrl: String?,
+    onClick: () -> Unit
+) {
+    val colors = VefansTheme.colors
+    val dimens = VefansTheme.dimens
+    val cleanForum = item.forumName.removeSurrounding("「", "」")
+    val (tagBg, tagInk) = boardTagColors(cleanForum, colors.isDark)
+    val displayTime = item.lastPostTime.removePrefix("2026-").removePrefix("2025-")
+
+    var preview by remember(item.tid) {
+        mutableStateOf(repository.getCachedThreadPreview(item.tid))
+    }
+    LaunchedEffect(item.tid) {
+        if (preview == null) {
+            preview = repository.loadThreadPreview(item.tid, item.author)
+        }
+    }
+
+    val avatarUrl = preview?.authorAvatarUrl?.takeIf { it.isNotBlank() } ?: cachedAvatarUrl
+    val previewImages = preview?.previewImages.orEmpty()
+    val totalImageCount = preview?.totalImageCount ?: previewImages.size
+
+    VefansCard(
+        onClick = onClick,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = dimens.screenHorizontalPadding)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 13.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (cleanForum.isNotBlank()) {
+                    VefansBadge(text = cleanForum, backgroundColor = tagBg, contentColor = tagInk)
+                    Spacer(Modifier.width(8.dp))
+                }
+                if (item.author.isNotBlank()) {
+                    VefansAvatar(
+                        avatarUrl = avatarUrl,
+                        name = item.author,
+                        size = 20.dp
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = item.author,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.inkSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
+                if (displayTime.isNotBlank()) {
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = displayTime,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.inkMuted
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            ThreadTitleWithModTag(
+                rawTitle = item.title,
+                textStyle = MaterialTheme.typography.titleMedium,
+                maxLines = 2,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            if (previewImages.isNotEmpty()) {
+                Spacer(Modifier.height(10.dp))
+                ThreadPreviewImagesGrid(
+                    previewImages = previewImages,
+                    totalImageCount = totalImageCount,
+                    contentDescription = item.title
+                )
+            }
+
+            if (item.replies.isNotBlank() || item.views.isNotBlank()) {
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    ThreadStatPill(replies = item.replies, views = item.views)
                 }
             }
         }
