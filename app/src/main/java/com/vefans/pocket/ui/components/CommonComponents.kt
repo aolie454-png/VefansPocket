@@ -36,6 +36,7 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.NavigateBefore
 import androidx.compose.material.icons.automirrored.outlined.NavigateNext
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Visibility
@@ -1127,9 +1128,8 @@ fun UserGroupBadge(
 }
 
 /**
- * Web-faithful "正版认证" Mod ownership card:
- * dark midnight-navy surface, subtle teal border, two-line teal "正版\n认证" stamp on the left,
- * vertical divider, and crisp white Mod title (underlined when linked) on the right.
+ * Option C: Compact single-line soft-green pill for "正版认证" Mod ownership.
+ * Flows cleanly side-by-side without overpowering post body text, with light & dark mode palettes.
  */
 @Composable
 fun VerifiedModBadgeCard(
@@ -1138,45 +1138,35 @@ fun VerifiedModBadgeCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val cardBg = Color(0xFF1A2040)
-    val tealAccent = Color(0xFF34D399)
-    val borderCol = Color(0xFF2DD4BF).copy(alpha = 0.42f)
+    val colors = VefansTheme.colors
+    val pillBg = if (colors.isDark) Color(0xFF14532D).copy(alpha = 0.36f) else Color(0xFFE6F4EC)
+    val pillBorder = if (colors.isDark) Color(0xFF4ADE80).copy(alpha = 0.34f) else Color(0xFFBBE0CC)
+    val pillInk = if (colors.isDark) Color(0xFF86EFAC) else Color(0xFF14532D)
 
     Surface(
-        shape = RoundedCornerShape(7.dp),
-        color = cardBg,
-        border = BorderStroke(0.85.dp, borderCol),
+        shape = RoundedCornerShape(999.dp),
+        color = pillBg,
+        border = BorderStroke(0.75.dp, pillBorder),
         modifier = modifier.clickable(onClick = onClick)
     ) {
         Row(
-            modifier = Modifier
-                .height(IntrinsicSize.Min)
-                .padding(horizontal = 9.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Text(
-                text = "正版\n认证",
-                fontSize = 10.sp,
-                lineHeight = 12.sp,
-                fontWeight = FontWeight.Bold,
-                color = tealAccent,
-                textAlign = TextAlign.Center
-            )
-            Box(
-                modifier = Modifier
-                    .padding(horizontal = 8.dp)
-                    .width(0.8.dp)
-                    .fillMaxHeight()
-                    .background(Color.White.copy(alpha = 0.24f))
+            Icon(
+                imageVector = Icons.Outlined.Check,
+                contentDescription = null,
+                tint = pillInk,
+                modifier = Modifier.size(12.dp)
             )
             Text(
-                text = title,
-                fontSize = 11.5.sp,
-                lineHeight = 15.sp,
+                text = "正版 · $title",
+                fontSize = 11.sp,
+                lineHeight = 14.sp,
                 fontWeight = FontWeight.Medium,
-                color = Color.White,
-                textDecoration = if (hasLink) TextDecoration.Underline else TextDecoration.None,
-                maxLines = 2,
+                color = pillInk,
+                maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
         }

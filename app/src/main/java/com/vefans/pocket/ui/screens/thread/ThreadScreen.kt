@@ -5,6 +5,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -61,6 +62,7 @@ import androidx.compose.material.icons.outlined.FormatQuote
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.LockOpen
+import androidx.compose.material.icons.outlined.MailOutline
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Share
@@ -109,6 +111,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -162,7 +165,9 @@ import com.vefans.pocket.ui.components.VefansPaginationBar
 import com.vefans.pocket.ui.components.VefansPrimaryButton
 import com.vefans.pocket.ui.components.VefansSecondaryButton
 import com.vefans.pocket.ui.components.VefansTopBar
+import com.vefans.pocket.data.model.PmConversation
 import com.vefans.pocket.ui.components.VerifiedModBadgeCard
+import com.vefans.pocket.ui.screens.messages.PmConversationChatSheet
 import com.vefans.pocket.ui.theme.VefansTheme
 import com.vefans.pocket.ui.theme.boardTagColors
 import kotlinx.coroutines.launch
@@ -212,6 +217,7 @@ fun ThreadScreen(
     var ratingPost by remember(tid) { mutableStateOf<PostItem?>(null) }
     var editingPost by remember(tid) { mutableStateOf<PostItem?>(null) }
     var downloadingAttachment by remember(tid) { mutableStateOf<AttachmentItem?>(null) }
+    var pmTargetAuthor by remember(tid) { mutableStateOf<String?>(null) }
     var activeBilibiliUrl by remember(tid) { mutableStateOf<String?>(null) }
     var showSharePoster by remember(tid) { mutableStateOf(false) }
 
@@ -242,7 +248,7 @@ fun ThreadScreen(
     }
 
     // Image/file upload picker for reply
-    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
         val fid = data?.fid.orEmpty()
         if (fid.isBlank()) {
@@ -513,7 +519,7 @@ fun ThreadScreen(
                                         Toast.makeText(context, "请先登录后再上传图片或附件", Toast.LENGTH_SHORT).show()
                                         onOpenLogin()
                                     } else {
-                                        filePicker.launch("*/*")
+                                        filePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                                     }
                                 },
                                 modifier = Modifier.size(36.dp)
@@ -750,6 +756,14 @@ fun ThreadScreen(
                                 },
                                 onOpenUserProfile = onOpenUserProfile,
                                 onEdit = post.editUrl?.let { { editingPost = post } },
+                                onSendPm = {
+                                    if (!isLoggedIn) {
+                                        Toast.makeText(context, "请先登录后再发送私信", Toast.LENGTH_SHORT).show()
+                                        onOpenLogin()
+                                    } else {
+                                        pmTargetAuthor = post.author
+                                    }
+                                },
                                 onCopyLink = {
                                     val linkUrl = if (post.floorNumber == 1) {
                                         repository.mirrorManager.buildUrl("viewthread.php?tid=$tid")
@@ -872,6 +886,32 @@ fun ThreadScreen(
                 shareUrl = shareUrl
             ),
             onDismiss = { showSharePoster = false }
+        )
+    }
+
+    // Open QQ-style two-way PM chat directly with post author
+    pmTargetAuthor?.let { targetAuthor ->
+        val avatarCache by repository.avatarCache.collectAsState()
+        val currentSession by repository.session.collectAsState()
+        val peerPost = data?.posts?.firstOrNull { it.author.equals(targetAuthor, ignoreCase = true) }
+        val peerAvatar = peerPost?.avatarUrl?.takeIf { it.isNotBlank() }
+            ?: avatarCache[targetAuthor]?.takeIf { it.isNotBlank() }
+        PmConversationChatSheet(
+            conversation = PmConversation(
+                peerName = targetAuthor,
+                avatarUrl = peerAvatar,
+                fallbackAvatarUrls = emptyList(),
+                messages = emptyList()
+            ),
+            peerAvatarUrl = peerAvatar,
+            peerUid = peerPost?.authorUid,
+            myName = currentSession?.username.orEmpty().ifBlank { "我" },
+            myAvatarUrl = currentSession?.avatarUrl,
+            repository = repository,
+            autoLoadHistory = true,
+            addNavigationBarPadding = true,
+            onDismiss = { pmTargetAuthor = null },
+            onMessageSent = {}
         )
     }
 
@@ -1273,6 +1313,7 @@ private fun PostFloorCard(
     onRate: () -> Unit,
     onOpenUserProfile: (uid: String?, username: String) -> Unit,
     onEdit: (() -> Unit)? = null,
+    onSendPm: () -> Unit,
     onCopyLink: () -> Unit
 ) {
     val colors = VefansTheme.colors
@@ -1296,9 +1337,9 @@ private fun PostFloorCard(
                 )
                 Spacer(Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Text(
                             text = post.author,
@@ -1308,7 +1349,6 @@ private fun PostFloorCard(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier
-                                .weight(1f, fill = false)
                                 .clickable { onOpenUserProfile(post.authorUid, post.author) }
                         )
                         if (post.isAuthor) {
@@ -1345,14 +1385,6 @@ private fun PostFloorCard(
                                 modifier = Modifier.align(Alignment.CenterVertically)
                             )
                         }
-                        post.lastEditTime?.takeIf { it.isNotBlank() }?.let { et ->
-                            Text(
-                                text = "· 编辑于 $et",
-                                style = metaStyle,
-                                color = colors.inkMuted,
-                                modifier = Modifier.align(Alignment.CenterVertically)
-                            )
-                        }
                         post.locationTag?.takeIf { it.isNotBlank() }?.let {
                             Text(
                                 text = "· $it",
@@ -1362,6 +1394,17 @@ private fun PostFloorCard(
                             )
                         }
                     }
+                }
+                IconButton(
+                    onClick = onSendPm,
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.MailOutline,
+                        contentDescription = "发私信",
+                        tint = colors.inkMuted,
+                        modifier = Modifier.size(18.dp)
+                    )
                 }
                 IconButton(
                     onClick = onCopyLink,

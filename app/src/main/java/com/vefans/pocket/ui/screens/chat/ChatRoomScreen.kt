@@ -4,6 +4,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -14,9 +15,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -60,7 +63,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.vefans.pocket.data.model.ChatMessage
@@ -130,7 +135,7 @@ fun ChatRoomScreen(
         isLoading = false
     }
 
-    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
             isUploadingImage = true
@@ -338,7 +343,7 @@ fun ChatRoomScreen(
                         if (!isLoggedIn && chatState?.requiresLogin == true) {
                             onOpenLogin()
                         } else {
-                            imagePicker.launch("image/*")
+                            imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                         }
                     },
                     modifier = Modifier.size(36.dp)
@@ -518,21 +523,77 @@ private fun ChatMessageBody(
     val colors = VefansTheme.colors
     val textColor = if (isSelfBubble) colors.onPrimary else colors.inkPrimary
 
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         message.quoteText?.takeIf { it.isNotBlank() }?.let { q ->
-            Row(modifier = Modifier.fillMaxWidth()) {
+            val quoteBg = if (isSelfBubble) colors.onPrimary.copy(alpha = 0.14f) else colors.surfaceRaised
+            val quoteBarColor = if (isSelfBubble) colors.onPrimary.copy(alpha = 0.65f) else colors.primary
+            val quoteAuthorColor = if (isSelfBubble) colors.onPrimary.copy(alpha = 0.92f) else colors.inkPrimary
+            val quoteBodyColor = if (isSelfBubble) colors.onPrimary.copy(alpha = 0.80f) else colors.inkSecondary
+
+            val splitIdx = q.indexOfFirst { it == ':' || it == '：' }
+            val hasAuthorPrefix = splitIdx in 1..28
+            val quoteAuthor = if (hasAuthorPrefix) q.substring(0, splitIdx).trim() else null
+            val quoteBodyRaw = if (hasAuthorPrefix) q.substring(splitIdx + 1).trim() else q
+            val quoteBodyForDisplay = if (!message.quoteImageUrl.isNullOrBlank()) {
+                quoteBodyRaw.replace("[图片]", "").replace("[圖片]", "").trim()
+            } else {
+                quoteBodyRaw
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Min)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(quoteBg)
+                    .then(
+                        if (!isSelfBubble) Modifier.border(0.75.dp, colors.hairline, RoundedCornerShape(8.dp))
+                        else Modifier
+                    )
+            ) {
                 Box(
                     modifier = Modifier
-                        .width(2.dp)
-                        .heightIn(min = 18.dp)
-                        .background(if (isSelfBubble) colors.onPrimary.copy(alpha = 0.45f) else colors.quoteBar)
+                        .width(3.dp)
+                        .fillMaxHeight()
+                        .background(quoteBarColor)
                 )
-                Spacer(Modifier.width(7.dp))
-                Text(
-                    text = q,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (isSelfBubble) colors.onPrimary.copy(alpha = 0.78f) else colors.inkSecondary
-                )
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 9.dp, vertical = 7.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    if (!quoteAuthor.isNullOrBlank()) {
+                        Text(
+                            text = quoteAuthor,
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = quoteAuthorColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (quoteBodyForDisplay.isNotBlank()) {
+                        Text(
+                            text = quoteBodyForDisplay,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = quoteBodyColor,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    message.quoteImageUrl?.takeIf { it.isNotBlank() }?.let { qImgUrl ->
+                        AsyncImage(
+                            model = qImgUrl,
+                            contentDescription = "引用图片",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 72.dp, max = 156.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { onImageClick(qImgUrl) }
+                        )
+                    }
+                }
             }
         }
 

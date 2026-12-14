@@ -70,18 +70,27 @@ class MirrorFailoverInterceptor(
                 val response = chain.proceed(requestWithHeaders)
                 val latencyMs = (System.nanoTime() - startNs) / 1_000_000L
 
-                if (response.code in 500..599 && index < candidates.lastIndex) {
+                val isSafeMethod = original.method.equals("GET", ignoreCase = true) ||
+                    original.method.equals("HEAD", ignoreCase = true)
+                if (response.code in 500..599 && isSafeMethod && index < candidates.lastIndex) {
                     mirrorManager.markMirrorResult(mirrorBase, online = false)
                     lastResponse = response
                     continue
                 }
 
-                mirrorManager.markMirrorResult(mirrorBase, online = true, latencyMs = latencyMs)
-                if (index > 0) {
+                if (response.code < 500) {
+                    mirrorManager.markMirrorResult(mirrorBase, online = true, latencyMs = latencyMs)
+                }
+                if (index > 0 && response.code < 500) {
                     mirrorManager.selectMirror(mirrorBase, notifyUser = true)
                 }
                 return response
             } catch (io: IOException) {
+                if (!original.method.equals("GET", ignoreCase = true) &&
+                    !original.method.equals("HEAD", ignoreCase = true)
+                ) {
+                    throw io
+                }
                 mirrorManager.markMirrorResult(mirrorBase, online = false)
                 lastException = io
             }

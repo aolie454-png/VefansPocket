@@ -2136,16 +2136,21 @@ class VefansHtmlParser(
         }.distinctBy { it.tid }
     }
 
-    fun parsePmList(html: String): List<PmItem> {
+    fun parsePmList(html: String, isSentFolder: Boolean = false): List<PmItem> {
         val doc = Jsoup.parse(html)
         val items = mutableListOf<PmItem>()
-        for (row in doc.select("table tr, ul.pm_list li, div.pm_list li")) {
-            val link = row.selectFirst("a[href*=action=view], a[href*=pmid=], a[href*=uid=]") ?: continue
+        val pmidRegex = Regex("""pmid=(\d+)""", RegexOption.IGNORE_CASE)
+        for (row in doc.select("table#pmlist tbody tr[id^=pmrow_], table tr, ul.pm_list li, div.pm_list li")) {
+            val link = row.selectFirst("a[id^=pm_view_], a[href*=action=view], a[href*=pmid=]") ?: continue
             val subject = link.text().trim()
-            if (subject.isBlank() || subject in setOf("发私信", "发送", "删除", "返回")) continue
+            if (subject.isBlank() || subject in setOf("发私信", "发送", "删除", "返回", "發短消息")) continue
             val senderLink = row.selectFirst("a[href*=space], td.user a, cite a[href*=uid=]")
             val sender = senderLink?.text()?.trim().orEmpty().ifBlank { "系统通知" }
             val senderUid = extractUid(senderLink?.attr("href")) ?: extractUid(link.attr("href"))
+            val href = link.attr("href")
+            val pmid = row.id().removePrefix("pmrow_").toLongOrNull()
+                ?: pmidRegex.find(href)?.groupValues?.getOrNull(1)?.toLongOrNull()
+                ?: 0L
 
             // 1. Prefer explicit avatar <img> inside the row (excluding small status icons)
             val rawRowAvatar = row.select("img").firstOrNull { img ->
@@ -2169,23 +2174,97 @@ class VefansHtmlParser(
             val fallbacks = if (rawRowAvatar != null) uidCandidates else uidCandidates.drop(1)
 
             val time = Regex("""\d{4}-\d{1,2}-\d{1,2}(?:\s+\d{1,2}:\d{2})?""").find(row.text())?.value.orEmpty()
-            val isUnread = row.hasClass("new") || row.selectFirst("img[src*=new], strong") != null
+            val isUnread = if (isSentFolder) false else (row.hasClass("new") || row.selectFirst("img[src*=new], strong") != null)
+            val uniqueId = if (pmid > 0L) "${if (isSentFolder) "s" else "r"}_$pmid" else "${if (isSentFolder) "s" else "r"}_${href.hashCode()}"
             items.add(
                 PmItem(
-                    id = link.attr("href").hashCode().toString(),
+                    id = uniqueId,
                     sender = sender,
                     senderUid = senderUid,
                     avatarUrl = primaryAvatar,
                     fallbackAvatarUrls = fallbacks,
                     subject = subject,
-                    preview = row.text().trim().take(120),
+                    preview = subject,
                     time = time,
                     isUnread = isUnread,
-                    detailUrl = resolveUrl(link.attr("href"))
+                    detailUrl = resolveUrl(href),
+                    pmid = pmid,
+                    isFromMe = isSentFolder
                 )
             )
         }
         return items.distinctBy { it.id }
+    }
+
+    /**
+     * Extracts the full message body text from `pm.php?action=view&folder=...&pmid=...`.
+     */
+    fun parsePmDetailBody(html: String): String {
+        val unwrapped = Regex("""<!\[CDATA\[(.*?)]]>""", setOf(RegexOption.DOT_MATCHES_ALL))
+            .find(html)?.groupValues?.getOrNull(1) ?: html
+        val doc = parseCleanDoc(unwrapped)
+        val bodyEl = doc.selectFirst("div.pmmessage, td.pmmessage, div.t_msgfont, div#pm_content, div.postmessage")
+            ?: doc.selectFirst("table.pm_view td:not(.selector)")
+        if (bodyEl != null) {
+            bodyEl.select("script, style, div.pm_actions, p.pm_action").remove()
+            // Remove Discuz auto-appended quote block when replying to a PM, preserving fallback if body is empty
+            val cleanedEl = bodyEl.clone()
+            cleanedEl.select("div.quote, blockquote").remove()
+            val cleanedRaw = decodeNotifB64IfPresent(normalizePmBodyText(cleanedEl.wholeText()))
+            val stripped = stripDiscuzPmOriginalQuote(cleanedRaw)
+            if (stripped.isNotBlank()) return stripped
+            val fallback = stripDiscuzPmOriginalQuote(decodeNotifB64IfPresent(normalizePmBodyText(bodyEl.wholeText())))
+            if (fallback.isNotBlank()) return fallback
+        }
+        return ""
+    }
+
+    private fun decodeNotifB64IfPresent(text: String): String {
+        val marker = "NOTIF_B64:"
+        val idx = text.indexOf(marker)
+        if (idx < 0) return text
+        val prefix = text.substring(0, idx).trim()
+        val after = text.substring(idx + marker.length)
+        val b64Clean = Regex("""[A-Za-z0-9+/=\s]+""").find(after)?.value
+            ?.replace(Regex("""\s+"""), "")
+            .orEmpty()
+        if (b64Clean.length < 16) return text
+        val decodedHtml = runCatching {
+            String(java.util.Base64.getMimeDecoder().decode(b64Clean), Charsets.UTF_8)
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: return text
+
+        val frag = Jsoup.parseBodyFragment(decodedHtml)
+        frag.select("script, style").remove()
+        frag.select("br").before("\n")
+        frag.select("p, div").after("\n")
+        val decodedText = frag.body().wholeText()
+            .replace("\r\n", "\n")
+            .lines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n")
+            .trim()
+        if (decodedText.isBlank()) return text
+        return if (prefix.isNotBlank()) "$prefix\n$decodedText" else decodedText
+    }
+
+    private fun normalizePmBodyText(raw: String): String =
+        raw.replace("\r\n", "\n")
+            .lines()
+            .map { it.trimEnd() }
+            .dropWhile { it.isBlank() }
+            .dropLastWhile { it.isBlank() }
+            .joinToString("\n")
+            .trim()
+
+    private fun stripDiscuzPmOriginalQuote(text: String): String {
+        val cutOriginal = Regex("""\s*(?:原始短消息|原始短訊息)\s*[:：][\s\S]*$""")
+            .replace(text, "")
+            .trim()
+        val cutQuoteBox = Regex("""\s*引用框\s*[:：][\s\S]*$""")
+            .replace(cutOriginal, "")
+            .trim()
+        return cutQuoteBox.ifBlank { text }
     }
 
     fun parseAvatarFromSpaceHtml(html: String): String? {
@@ -2318,8 +2397,37 @@ class VefansHtmlParser(
                     .find(htmlNoUrls)?.value.orEmpty()
             }
 
+            // Extract uid from onclick="quoteMsg('Author|123456: ...')" before stripping action buttons
+            val quoteMsgOnclick = el.selectFirst("[onclick*=quoteMsg]")?.attr("onclick").orEmpty()
+            val quoteMsgUid = Regex("""quoteMsg\(\s*['"][^|'"]+\|(\d+)\s*:""").find(quoteMsgOnclick)?.groupValues?.getOrNull(1)
+
             // Remove interactive action buttons like quoteMsg / deleteMsg controls
             el.select("button, a[onclick*=quoteMsg], a[onclick*=deleteMsg], span[onclick*=quoteMsg], span[onclick*=deleteMsg]").remove()
+
+            // Extract quote block BEFORE extracting main body images so quoted images stay in quoteImageUrl
+            var quoteText: String? = null
+            var quoteImageUrl: String? = null
+            val quoteEl = el.selectFirst(".quote, blockquote, .chat-quote")
+                ?: el.select("div").firstOrNull { div ->
+                    div != el && (
+                        div.attr("style").contains("quotebg", ignoreCase = true) ||
+                            div.attr("style").contains("quotesolid", ignoreCase = true) ||
+                            div.attr("style").contains("border-left", ignoreCase = true)
+                        )
+                }
+            if (quoteEl != null) {
+                quoteEl.selectFirst("img")?.let { qImg ->
+                    val rawSrc = qImg.attr("data-src").ifBlank { qImg.attr("src") }.trim()
+                    if (rawSrc.isNotBlank() && !rawSrc.contains("smilies", ignoreCase = true)) {
+                        quoteImageUrl = resolveUrl(rawSrc)
+                    }
+                    qImg.remove()
+                }
+                val rawQuote = quoteEl.text().trim()
+                val cleanedQuote = rawQuote.replace(Regex("""^([^:：\s|]{1,32})\|\d+(\s*[:：])"""), "$1$2")
+                quoteText = cleanedQuote.takeIf { it.isNotBlank() }
+                quoteEl.remove()
+            }
 
             // Extract images vs smilies
             val imageUrls = mutableListOf<String>()
@@ -2345,18 +2453,10 @@ class VefansHtmlParser(
                 img.remove()
             }
 
-            // Extract quote block
-            var quoteText: String? = null
-            val quoteEl = el.selectFirst(".quote, blockquote, .chat-quote")
-            if (quoteEl != null) {
-                quoteText = quoteEl.text().trim().takeIf { it.isNotBlank() }
-                quoteEl.remove()
-            }
-
             // Extract author & uid (handles <a>, <strong>/<b>, styled <span>/<font>, `Name: msg`, `Name msg`, or solo name before image/smiley)
             val userAnchor = el.selectFirst("a[href*=space], a[href*=uid=]")
             val explicitUserTag = userAnchor ?: el.selectFirst(".author, .user, .username, strong, b")
-            val uid = extractUid(userAnchor?.attr("href"))
+            val uid = extractUid(userAnchor?.attr("href")) ?: quoteMsgUid
             var author = explicitUserTag?.text()?.trim()?.removeSuffix(":")?.removeSuffix("：").orEmpty()
             if (explicitUserTag != null && author.isNotBlank()) {
                 explicitUserTag.remove()
@@ -2417,8 +2517,28 @@ class VefansHtmlParser(
             // Parse inline [quote]...[/quote] if server didn't render HTML quote
             val inlineQuote = Regex("""\[quote](.*?)\[/quote]""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(remaining)
             if (inlineQuote != null && quoteText == null) {
-                quoteText = inlineQuote.groupValues[1].trim()
+                var rawInline = inlineQuote.groupValues[1].trim()
+                val imgTag = Regex("""\[img](.*?)\[/img]""", RegexOption.IGNORE_CASE).find(rawInline)
+                if (imgTag != null) {
+                    val imgSrc = imgTag.groupValues[1].trim()
+                    if (imgSrc.isNotBlank() && quoteImageUrl == null) {
+                        quoteImageUrl = resolveUrl(imgSrc)
+                    }
+                    rawInline = rawInline.replace(imgTag.value, "[图片]").trim()
+                }
+                quoteText = rawInline.replace(Regex("""^([^:：\s|]{1,32})\|\d+(\s*[:：])"""), "$1$2")
+                    .takeIf { it.isNotBlank() }
                 remaining = remaining.replace(inlineQuote.value, "").trim()
+            }
+
+            // If quote references [图片] / [圖片] without an embedded URL, resolve from the quoted author's latest prior image message
+            if (quoteImageUrl == null && !quoteText.isNullOrBlank() && (quoteText.contains("[图片]") || quoteText.contains("[圖片]"))) {
+                val quotedAuthor = Regex("""^([^:：\s|]{1,32})\s*[:：]""").find(quoteText)?.groupValues?.getOrNull(1)?.trim()
+                if (!quotedAuthor.isNullOrBlank()) {
+                    quoteImageUrl = messages.lastOrNull { prev ->
+                        prev.author.equals(quotedAuthor, ignoreCase = true) && prev.imageUrls.isNotEmpty()
+                    }?.imageUrls?.firstOrNull()
+                }
             }
 
             if (remaining.isBlank() && imageUrls.isEmpty() && smileyUrls.isEmpty() && quoteText.isNullOrBlank()) {
@@ -2447,6 +2567,7 @@ class VefansHtmlParser(
                     fallbackAvatarUrls = fallbacks,
                     content = remaining,
                     quoteText = quoteText,
+                    quoteImageUrl = quoteImageUrl,
                     imageUrls = imageUrls,
                     smileyUrls = smileyUrls,
                     timestamp = timestamp,
@@ -2822,13 +2943,20 @@ class VefansHtmlParser(
         val doc = parseCleanDoc(html)
         val container = doc.selectFirst("#atNoticeBoxContainer, div.at-float-tip") ?: return emptyList()
 
-        // Try to extract the exact server AJAX URL pattern inside inline `function readAtNotice(...)`
+        // Try to extract the exact server AJAX URL & HTTP method inside inline `function readAtNotice(...)`
         val readAtScriptBlock = Regex(
-            """function\s+readAtNotice\s*\([^)]*\)\s*\{[\s\S]{0,900}\}""",
+            """function\s+readAtNotice\s*\([^)]*\)\s*\{[\s\S]{0,1400}\}""",
             RegexOption.IGNORE_CASE
         ).find(html)?.value.orEmpty()
-        val rawAjaxPath = Regex("""['"]([^'"\s]+\.php\?[^'"\s]*)['"]""")
+        val rawAjaxPath = Regex("""['"]([^'"\s]+\.php(?:\?[^'"\s]*)?)['"]""")
             .find(readAtScriptBlock)?.groupValues?.getOrNull(1)
+        val isPostMethod = Regex("""\bPOST\b|\$\.post\b""", RegexOption.IGNORE_CASE)
+            .containsMatchIn(readAtScriptBlock)
+        val postParamName = Regex("""['"]([a-zA-Z0-9_]+)=\s*['"]\s*\+|\b([a-zA-Z0-9_]+)\s*:\s*(?:id|nid|noticeId)\b""")
+            .find(readAtScriptBlock)
+            ?.let { m -> m.groupValues[1].ifBlank { m.groupValues[2] } }
+            ?.takeIf { it.isNotBlank() }
+            ?: "id"
 
         val ptidRegex = Regex("""(?:ptid|tid)=(\d+)""", RegexOption.IGNORE_CASE)
         val pidRegex = Regex("""pid=(\d+)""", RegexOption.IGNORE_CASE)
@@ -2857,13 +2985,17 @@ class VefansHtmlParser(
                 .ifBlank { "在回帖 @ 了你" }
 
             val dismissUrl = rawAjaxPath?.let { path ->
-                val urlWithId = when {
-                    path.endsWith("=") -> "$path$noticeId"
-                    path.contains("id=", true) -> path
-                    path.contains("?") -> "$path&id=$noticeId"
-                    else -> "$path?id=$noticeId"
+                if (isPostMethod) {
+                    "POST|${resolveUrl(path)}|$postParamName=$noticeId"
+                } else {
+                    val urlWithId = when {
+                        path.endsWith("=") -> "$path$noticeId"
+                        path.contains("id=", true) -> path
+                        path.contains("?") -> "$path&$postParamName=$noticeId"
+                        else -> "$path?$postParamName=$noticeId"
+                    }
+                    resolveUrl(urlWithId)
                 }
-                resolveUrl(urlWithId)
             }
 
             results.add(

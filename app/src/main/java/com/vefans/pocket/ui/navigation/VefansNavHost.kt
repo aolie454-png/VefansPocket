@@ -13,10 +13,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -174,6 +176,9 @@ fun VefansAppShell(
     val snackbarHostState = remember { SnackbarHostState() }
 
     val session by repository.session.collectAsState()
+    val unreadPmCount by repository.unreadPmCount.collectAsState()
+    val unreadAtCount by repository.unreadAtCount.collectAsState()
+    val totalUnreadMessages = maxOf(unreadPmCount, session?.unreadPmCount ?: 0) + unreadAtCount
     val activeMirror by repository.mirrorManager.activeMirror.collectAsState()
     var portalCache by remember { mutableStateOf(repository.getCachedPortal()) }
     var pendingAutoUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
@@ -300,15 +305,28 @@ fun VefansAppShell(
                                         tint = tint,
                                         modifier = Modifier.size(21.dp)
                                     )
-                                    // Unread badge only shown when there actually are unread messages
-                                    if (tab == MainTab.MESSAGES && (session?.unreadPmCount ?: 0) > 0) {
+                                    // Numeric red unread badge on Messages tab when there are unread PMs or @mentions
+                                    if (tab == MainTab.MESSAGES && totalUnreadMessages > 0) {
+                                        val badgeLabel = if (totalUnreadMessages > 99) "99+" else totalUnreadMessages.toString()
                                         Box(
                                             modifier = Modifier
                                                 .align(Alignment.TopEnd)
-                                                .size(6.dp)
+                                                .offset(x = 8.dp, y = (-5).dp)
+                                                .defaultMinSize(minWidth = 16.dp, minHeight = 16.dp)
                                                 .clip(CircleShape)
                                                 .background(colors.danger)
-                                        )
+                                                .padding(horizontal = 4.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = badgeLabel,
+                                                fontSize = 9.5.sp,
+                                                lineHeight = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = androidx.compose.ui.graphics.Color.White,
+                                                maxLines = 1
+                                            )
+                                        }
                                     }
                                 }
                                 Spacer(Modifier.height(2.dp))

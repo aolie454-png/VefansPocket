@@ -21,6 +21,7 @@ import com.vefans.pocket.data.model.ForumPageData
 import com.vefans.pocket.data.model.ForumSmileyPack
 import com.vefans.pocket.data.model.LoginFormState
 import com.vefans.pocket.data.model.NewThreadFormMeta
+import com.vefans.pocket.data.model.PmConversation
 import com.vefans.pocket.data.model.PmItem
 import com.vefans.pocket.data.model.PortalData
 import com.vefans.pocket.data.model.PostContentBlock
@@ -85,10 +86,19 @@ class VefansRepository(
     private val inFlightAvatarLookups = ConcurrentHashMap.newKeySet<String>()
     private val _avatarCache = MutableStateFlow<Map<String, String>>(emptyMap())
     val avatarCache: StateFlow<Map<String, String>> = _avatarCache.asStateFlow()
+    private val _unreadPmCount = MutableStateFlow(0)
+    val unreadPmCount: StateFlow<Int> = _unreadPmCount.asStateFlow()
+    private val _unreadAtCount = MutableStateFlow(0)
+    val unreadAtCount: StateFlow<Int> = _unreadAtCount.asStateFlow()
+    private val dismissedAtIds = ConcurrentHashMap.newKeySet<String>()
     @Volatile
     private var lastProfileRefreshMs: Long = 0L
 
     init {
+        // Hydrate dismissed @mention notice IDs so cleared notices never reappear after restart
+        profilePrefs.getStringSet("dismissed_at_notice_ids", emptySet())
+            ?.filter { it.isNotBlank() }
+            ?.let { dismissedAtIds.addAll(it) }
         // Hydrate persisted username -> avatarUrl map immediately (0ms on startup)
         val initial = mutableMapOf<String, String>()
         avatarPrefs.all.forEach { (k, v) ->
@@ -470,7 +480,15 @@ class VefansRepository(
         }
         portalCache = TimedEntry(data)
         data.formHash?.let { _cachedFormHash.value = it }
+        // Sync unread @mention count and unread PM count directly from portal HTML (0 extra requests)
+        val portalAtCount = runCatching {
+            parser.parseAtMentions(html).count { it.noticeId !in dismissedAtIds }
+        }.getOrDefault(0)
+        _unreadAtCount.value = portalAtCount
         if (data.currentUser != null) {
+            if (data.currentUser.unreadPmCount > 0) {
+                _unreadPmCount.value = data.currentUser.unreadPmCount
+            }
             _session.value = _session.value?.let { old ->
                 old.copy(
                     username = data.currentUser.username.ifBlank { old.username },
@@ -663,11 +681,19 @@ class VefansRepository(
         httpClient.cookieJar.clearAll()
         clearPersistedProfile()
         _session.value = null
+        _unreadPmCount.value = 0
+        _unreadAtCount.value = 0
+        dismissedAtIds.clear()
+        profilePrefs.edit().remove("dismissed_at_notice_ids").apply()
         ActionResult.Success(Unit, "已退出登录")
     }.getOrElse {
         httpClient.cookieJar.clearAll()
         clearPersistedProfile()
         _session.value = null
+        _unreadPmCount.value = 0
+        _unreadAtCount.value = 0
+        dismissedAtIds.clear()
+        profilePrefs.edit().remove("dismissed_at_notice_ids").apply()
         ActionResult.Success(Unit, "已清除本地登录状态")
     }
 
@@ -882,7 +908,21 @@ class VefansRepository(
             fields["sendreasonpm"] = "on"
         }
 
-        val resp = postForm(form.actionUrl, fields)
+        // Strip inajax=1 from rate submit URL so Discuz! uses standard showmessage instead of fragile XML AJAX template
+        val submitUrl = form.actionUrl
+            .replace(Regex("""([?&])inajax=1&?"""), "$1")
+            .trimEnd('?', '&')
+
+        val resp = try {
+            postForm(submitUrl, fields)
+        } catch (e: IOException) {
+            // Known server quirk: bbs.vefans.com commits the rating to DB and occasionally returns HTTP 500 in post-commit PHP hook
+            if (e.message?.contains("HTTP 500") == true) {
+                invalidateThreadCache(form.tid)
+                return@runCatching ActionResult.Success("评分已提交")
+            }
+            throw e
+        }
         val unwrapped = Regex("""<!\[CDATA\[(.*?)]]>""", setOf(RegexOption.DOT_MATCHES_ALL))
             .find(resp)?.groupValues?.getOrNull(1) ?: resp
         val doc = Jsoup.parse(unwrapped)
@@ -1308,6 +1348,70 @@ class VefansRepository(
         }
     }
 
+    private val pmDetailCache = ConcurrentHashMap<String, String>()
+
+    suspend fun loadPmConversations(): ActionResult<List<PmConversation>> = runCatching {
+        val (inboxHtml, sentHtml) = coroutineScope {
+            val inboxDef = async(Dispatchers.IO) {
+                runCatching { getHtml("pm.php?folder=inbox") }
+                    .recoverCatching { getHtml("pm.php") }
+                    .recoverCatching { getHtml("box.php") }
+                    .getOrThrow()
+            }
+            val sentDef = async(Dispatchers.IO) {
+                runCatching { getHtml("pm.php?folder=track") }.getOrDefault("")
+            }
+            inboxDef.await() to sentDef.await()
+        }
+
+        val inboxItems = enrichPmAvatars(parser.parsePmList(inboxHtml, isSentFolder = false))
+        val sentItems = if (sentHtml.isNotBlank()) {
+            enrichPmAvatars(parser.parsePmList(sentHtml, isSentFolder = true))
+        } else {
+            emptyList()
+        }
+
+        _unreadPmCount.value = inboxItems.count { it.isUnread }
+        _unreadAtCount.value = parser.parseAtMentions(inboxHtml).size
+
+        val combined = (inboxItems + sentItems)
+        val grouped = combined
+            .groupBy { it.sender.trim().ifBlank { "系统通知" } }
+            .map { (peer, msgs) ->
+                val sorted = msgs.sortedWith(
+                    compareBy<PmItem>({ if (it.pmid > 0L) it.pmid else Long.MAX_VALUE }, { it.time })
+                )
+                val bestAvatar = sorted.firstNotNullOfOrNull { it.avatarUrl?.takeIf(String::isNotBlank) }
+                val bestFallbacks = sorted.firstOrNull { it.fallbackAvatarUrls.isNotEmpty() }?.fallbackAvatarUrls.orEmpty()
+                val bestUid = sorted.firstNotNullOfOrNull { it.senderUid?.takeIf(String::isNotBlank) }
+                PmConversation(
+                    peerName = peer,
+                    peerUid = bestUid,
+                    avatarUrl = bestAvatar,
+                    fallbackAvatarUrls = bestFallbacks,
+                    messages = sorted,
+                    unreadCount = sorted.count { !it.isFromMe && it.isUnread }
+                )
+            }
+            .sortedByDescending { conv ->
+                conv.latestMessage?.pmid ?: 0L
+            }
+
+        ActionResult.Success(grouped)
+    }.getOrElse { ActionResult.Error(it.message ?: "加载私信会话失败", it) }
+
+    suspend fun loadPmDetailBody(detailUrl: String): String? {
+        pmDetailCache[detailUrl]?.let { return it }
+        return runCatching {
+            val html = getHtml(detailUrl)
+            val body = parser.parsePmDetailBody(html)
+            if (body.isNotBlank()) {
+                pmDetailCache[detailUrl] = body
+                body
+            } else null
+        }.getOrNull()
+    }
+
     suspend fun loadPmInbox(): ActionResult<List<PmItem>> = runCatching {
         val html = runCatching { getHtml("pm.php?filter=privatepm") }
             .recoverCatching { getHtml("pm.php") }
@@ -1315,12 +1419,48 @@ class VefansRepository(
             .getOrThrow()
         val parsed = parser.parsePmList(html)
         val enriched = enrichPmAvatars(parsed)
+        _unreadPmCount.value = enriched.count { it.isUnread }
+        _unreadAtCount.value = parser.parseAtMentions(html).size
         ActionResult.Success(enriched)
     }.getOrElse { ActionResult.Error(it.message ?: "加载短消息失败", it) }
 
+    fun markPmReadLocally() {
+        _unreadPmCount.value = (_unreadPmCount.value - 1).coerceAtLeast(0)
+        _session.value = _session.value?.let { s ->
+            s.copy(unreadPmCount = (s.unreadPmCount - 1).coerceAtLeast(0))
+        }
+    }
+
+    private fun persistDismissedAtIds(ids: Collection<String>) {
+        if (ids.isEmpty()) return
+        dismissedAtIds.addAll(ids.filter { it.isNotBlank() })
+        val trimmed = if (dismissedAtIds.size > 500) {
+            dismissedAtIds.sortedByDescending { it.toLongOrNull() ?: 0L }.take(500).toSet()
+        } else {
+            dismissedAtIds.toSet()
+        }
+        profilePrefs.edit().putStringSet("dismissed_at_notice_ids", trimmed).apply()
+    }
+
+    private suspend fun sendAtDismissRequest(dismissSpec: String) {
+        if (dismissSpec.startsWith("POST|")) {
+            val parts = dismissSpec.split("|", limit = 3)
+            val url = parts.getOrNull(1).orEmpty()
+            val kv = parts.getOrNull(2).orEmpty().split("=", limit = 2)
+            if (url.isNotBlank() && kv.size == 2) {
+                runCatching {
+                    postForm(url, mapOf(kv[0] to kv[1]))
+                }
+            }
+        } else {
+            runCatching { getHtml(dismissSpec) }
+        }
+    }
+
     suspend fun loadAtMentions(): ActionResult<List<AtMentionItem>> = runCatching {
         val html = getHtml("pm.php?folder=inbox")
-        val parsed = parser.parseAtMentions(html)
+        val parsed = parser.parseAtMentions(html).filter { it.noticeId !in dismissedAtIds }
+        _unreadAtCount.value = parsed.size
         if (parsed.isNotEmpty()) {
             triggerBackgroundAvatarResolution(parsed.map { it.sender })
         }
@@ -1328,12 +1468,25 @@ class VefansRepository(
     }.getOrElse { ActionResult.Error(it.message ?: "加载 @我的 提醒失败", it) }
 
     suspend fun dismissAtMention(item: AtMentionItem): ActionResult<Unit> = runCatching {
-        val url = item.dismissUrl
-        if (!url.isNullOrBlank()) {
-            runCatching { getHtml(url) }
+        persistDismissedAtIds(listOf(item.noticeId))
+        _unreadAtCount.value = (_unreadAtCount.value - 1).coerceAtLeast(0)
+        val spec = item.dismissUrl
+        if (!spec.isNullOrBlank()) {
+            sendAtDismissRequest(spec)
         }
         ActionResult.Success(Unit)
     }.getOrElse { ActionResult.Error(it.message ?: "标记已读失败", it) }
+
+    suspend fun clearAllAtMentions(items: List<AtMentionItem>): ActionResult<Unit> = runCatching {
+        persistDismissedAtIds(items.map { it.noticeId })
+        _unreadAtCount.value = 0
+        coroutineScope {
+            items.mapNotNull { it.dismissUrl }.distinct().map { spec ->
+                async(Dispatchers.IO) { sendAtDismissRequest(spec) }
+            }.awaitAll()
+        }
+        ActionResult.Success(Unit)
+    }.getOrElse { ActionResult.Error(it.message ?: "清空失败", it) }
 
     private fun triggerBackgroundAvatarResolution(usernames: List<String>) {
         val missingNames = usernames
@@ -1389,27 +1542,68 @@ class VefansRepository(
         }
     }
 
-    suspend fun sendPm(recipient: String, subject: String, message: String): ActionResult<String> = runCatching {
-        val fh = _cachedFormHash.value ?: run {
-            val h = getHtml("pm.php?action=new")
-            parser.extractFormHash(Jsoup.parse(h)).orEmpty()
+    suspend fun sendPm(
+        recipient: String,
+        subject: String,
+        message: String,
+        recipientUid: String? = null
+    ): ActionResult<String> = runCatching {
+        var resolvedRecipient = recipient.trim()
+        var fh = _cachedFormHash.value.orEmpty()
+
+        // When UID is known (e.g. from thread floor), let Discuz pre-fill the exact DB username
+        // (avoids failures when display name includes a nickname suffix like `961308780(下江コハル)`).
+        if (!recipientUid.isNullOrBlank()) {
+            runCatching {
+                val formHtml = getHtml("pm.php?action=send&uid=$recipientUid")
+                val formDoc = Jsoup.parse(formHtml)
+                val serverMsgTo = formDoc.selectFirst("input[name=msgto]")?.attr("value")?.trim()
+                if (!serverMsgTo.isNullOrBlank()) {
+                    resolvedRecipient = serverMsgTo
+                }
+                val serverFh = parser.extractFormHash(formDoc)
+                if (!serverFh.isNullOrBlank()) {
+                    fh = serverFh
+                    _cachedFormHash.value = serverFh
+                }
+            }
+        }
+
+        if (fh.isBlank()) {
+            val h = getHtml("pm.php?action=send")
+            fh = parser.extractFormHash(Jsoup.parse(h)).orEmpty()
         }
         if (fh.isBlank()) return ActionResult.Error("请先登录后再发送私信")
-        val html = postForm(
-            "pm.php?action=send&pmsubmit=yes",
-            mapOf(
-                "formhash" to fh,
-                "msgto" to recipient.trim(),
-                "subject" to subject.trim().ifBlank { "站内私信" },
-                "message" to message.trim(),
-                "pmsubmit" to "true"
+
+        suspend fun submitTo(targetUser: String): String {
+            return postForm(
+                "pm.php?action=send&pmsubmit=yes",
+                mapOf(
+                    "formhash" to fh,
+                    "msgto" to targetUser,
+                    "subject" to subject.trim().ifBlank { "站内私信" },
+                    "message" to message.trim(),
+                    "pmsubmit" to "true"
+                )
             )
-        )
-        val msg = Jsoup.parse(html).selectFirst("div.box.message p, div.alert_error")?.text()?.trim()
-        if (msg != null && (msg.contains("失败") || msg.contains("不存在") || msg.contains("错误") || msg.contains("无权"))) {
+        }
+
+        var html = submitTo(resolvedRecipient)
+        var msg = Jsoup.parse(html).selectFirst("div.box.message p, div.alert_error")?.text()?.trim()
+
+        // Fallback: if display name has a nickname in parentheses like `foo(bar)` and server says not found, retry with `foo`
+        if (msg != null && msg.contains("不存在")) {
+            val stripped = Regex("""^(.+?)\s*[(\（][^)）]+[)\）]\s*$""").find(resolvedRecipient)?.groupValues?.getOrNull(1)?.trim()
+            if (!stripped.isNullOrBlank() && stripped != resolvedRecipient) {
+                html = submitTo(stripped)
+                msg = Jsoup.parse(html).selectFirst("div.box.message p, div.alert_error")?.text()?.trim()
+            }
+        }
+
+        if (msg != null && (msg.contains("失败") || msg.contains("失敗") || msg.contains("不存在") || msg.contains("错误") || msg.contains("錯誤") || msg.contains("无权") || msg.contains("無權"))) {
             ActionResult.Error(msg)
         } else {
-            ActionResult.Success("私信已发送给 $recipient")
+            ActionResult.Success("私信已发送给 $resolvedRecipient")
         }
     }.getOrElse { ActionResult.Error(it.message ?: "发送私信失败", it) }
 

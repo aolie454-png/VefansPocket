@@ -702,4 +702,53 @@ class VefansHtmlParserTest {
         assertEquals("991路75621", mentions[1].sender)
         assertEquals("255669", mentions[1].tid)
     }
+
+    @Test
+    fun parseChatRoomHtml_separatesQuoteAndResolvesQuotedImage() {
+        val html = """
+            <div style="position:relative; margin-bottom:12px; padding-right:70px; line-height:1.6;"><span style="display:inline-block; padding:3px 10px; border-radius:8px; background:#d1fae5; color:#065f46;">SELLPIAN</span><span style="font-size:14px; color:var(--linkcolor);"> <a href="./chat_images/1797178008_727.png" target="_blank"><img src="./chat_images/1797178008_727.png" style="width:160px; height:90px;"></a></span><span onclick="quoteMsg('SELLPIAN|220300: [img]./chat_images/1797178008_727.png[/img]')" style="cursor:pointer;">[引用]</span></div>
+            <div style="position:relative; margin-bottom:12px; padding-right:70px; line-height:1.6;"><span style="display:inline-block; padding:3px 10px; border-radius:8px; background:#d1fae5; color:#065f46;">李小泽ovo</span><span style="font-size:14px; color:var(--linkcolor);"> <div style="background:var(--quotebg); border-left:6px solid var(--quotesolid); padding:6px; margin:5px 0; font-size:12px; color:var(--quotecolor); border-radius:4px;">SELLPIAN: [图片]</div> 这啥啊哈哈哈哈哈哈哈哈</span><span onclick="quoteMsg('李小泽ovo|543171: [quote]SELLPIAN: [图片][/quote] 这啥啊哈哈哈哈哈哈哈哈')" style="cursor:pointer;">[引用]</span></div>
+            <div style="position:relative; margin-bottom:12px; padding-right:70px; line-height:1.6;"><span style="display:inline-block; padding:3px 10px; border-radius:8px; background:#d1fae5; color:#065f46;">李小泽ovo</span><span style="font-size:14px; color:var(--linkcolor);"> <div style="background:var(--quotebg); border-left:6px solid var(--quotesolid); padding:6px; margin:5px 0; font-size:12px; color:var(--quotecolor); border-radius:4px;">Better01|491317: 存了下载积分进去找不到咋取出来了：（</div> 小游戏</span><span onclick="quoteMsg('李小泽ovo|543171: [quote]Better01|491317: 存了下载积分进去找不到咋取出来了：（[/quote] 小游戏')" style="cursor:pointer;">[引用]</span></div>
+        """.trimIndent()
+
+        val state = parser.parseChatRoomHtml(html, "慕黑")
+        assertEquals(3, state.messages.size)
+
+        val imgMsg = state.messages[0]
+        assertEquals("SELLPIAN", imgMsg.author)
+        assertEquals("220300", imgMsg.uid)
+        assertEquals(listOf("https://bbs.kingto.info/./chat_images/1797178008_727.png"), imgMsg.imageUrls)
+
+        val quoteImgReply = state.messages[1]
+        assertEquals("李小泽ovo", quoteImgReply.author)
+        assertEquals("543171", quoteImgReply.uid)
+        assertEquals("SELLPIAN: [图片]", quoteImgReply.quoteText)
+        assertEquals("https://bbs.kingto.info/./chat_images/1797178008_727.png", quoteImgReply.quoteImageUrl)
+        assertEquals("这啥啊哈哈哈哈哈哈哈哈", quoteImgReply.content)
+
+        val quoteTextReply = state.messages[2]
+        assertEquals("Better01: 存了下载积分进去找不到咋取出来了：（", quoteTextReply.quoteText)
+        assertEquals(null, quoteTextReply.quoteImageUrl)
+        assertEquals("小游戏", quoteTextReply.content)
+    }
+
+    @Test
+    fun parsePmDetailBody_stripsDiscuzOriginalPmQuote() {
+        val html = """
+            <div class="pmmessage">
+                桂林市景物暂不开放授权，可使用中国通用景物包V2.5，之后会发布V3.0版本<br />
+                <strong>原始短消息：</strong>景物授权问题
+                <div class="quote"><h5>引用框:</h5><blockquote>您好，我方“南滨市”地图申请使用桂林市地图景物，望通过，谢谢！</blockquote></div>
+            </div>
+        """.trimIndent()
+        val body = parser.parsePmDetailBody(html)
+        assertEquals("桂林市景物暂不开放授权，可使用中国通用景物包V2.5，之后会发布V3.0版本", body)
+
+        val inlineNoSpace = """<div class="pmmessage">这个你们自己建模做吧<b>原始短消息:</b> 咨询</div>"""
+        assertEquals("这个你们自己建模做吧", parser.parsePmDetailBody(inlineNoSpace))
+
+        val b64Html = """<div class="pmmessage">NOTIF_B64:5bCK5pWs55qEIOaFlem7ke+8mjxiciAvPjxiciAvPuaCqOeahOS4u+mi</div>"""
+        val decoded = parser.parsePmDetailBody(b64Html)
+        assertTrue("Should decode NOTIF_B64 UTF-8 HTML, got: $decoded", decoded.contains("尊敬的") && decoded.contains("慕黑"))
+    }
 }

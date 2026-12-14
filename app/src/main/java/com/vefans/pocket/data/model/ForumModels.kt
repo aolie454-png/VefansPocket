@@ -345,8 +345,21 @@ data class PmItem(
     val preview: String = "",
     val time: String = "",
     val isUnread: Boolean = false,
-    val detailUrl: String? = null
+    val detailUrl: String? = null,
+    val pmid: Long = 0L,
+    val isFromMe: Boolean = false
 )
+
+data class PmConversation(
+    val peerName: String,
+    val peerUid: String? = null,
+    val avatarUrl: String? = null,
+    val fallbackAvatarUrls: List<String> = emptyList(),
+    val messages: List<PmItem> = emptyList(),
+    val unreadCount: Int = 0
+) {
+    val latestMessage: PmItem? get() = messages.lastOrNull()
+}
 
 data class ChatMessage(
     val id: String,
@@ -356,6 +369,7 @@ data class ChatMessage(
     val fallbackAvatarUrls: List<String> = emptyList(),
     val content: String,
     val quoteText: String? = null,
+    val quoteImageUrl: String? = null,
     val imageUrls: List<String> = emptyList(),
     val smileyUrls: List<String> = emptyList(),
     val timestamp: String,
