@@ -1317,7 +1317,7 @@ class VefansHtmlParser(
                 else -> null
             }
         }
-        val rgb = Regex("""rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)""").find(c)
+        val rgb = Regex("""rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*[\d.]+)?\s*\)""").find(c)
         if (rgb != null) {
             val r = rgb.groupValues[1].toIntOrNull()?.coerceIn(0, 255) ?: return null
             val g = rgb.groupValues[2].toIntOrNull()?.coerceIn(0, 255) ?: return null

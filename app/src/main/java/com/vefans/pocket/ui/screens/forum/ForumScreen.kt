@@ -51,6 +51,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -103,24 +104,48 @@ fun ForumScreen(
     val listState = rememberLazyListState()
     val avatarCache by repository.avatarCache.collectAsState()
 
-    // null = respect each board's own webpage default sort (no orderby param); non-null = user manually switched
-    var userSortOverride by remember(fid) { mutableStateOf<ForumSortOrder?>(null) }
+    // Saveable across back-stack navigation (e.g. opening a thread on page 3 and pressing Back restores page 3 & scroll position)
+    var userSortOverrideName by rememberSaveable(fid) { mutableStateOf<String?>(null) }
+    val userSortOverride = userSortOverrideName?.let { name -> ForumSortOrder.entries.firstOrNull { it.name == name } }
     // When a container board (e.g. OMSI 2 mod区) has 0 threads of its own, auto-open its first sub-forum in place
-    var activeSubFid by remember(fid) { mutableStateOf<String?>(null) }
-    var parentSubForums by remember(fid) { mutableStateOf<List<BoardItem>>(emptyList()) }
+    var activeSubFid by rememberSaveable(fid) { mutableStateOf<String?>(null) }
+    var parentSubForums by remember(fid) {
+        mutableStateOf(
+            if (activeSubFid != null) {
+                repository.getCachedForum(fid, 1, null, false, "")?.subForums.orEmpty()
+            } else {
+                emptyList()
+            }
+        )
+    }
     val effectiveFid = activeSubFid ?: fid
 
-    var data by remember(fid) { mutableStateOf(repository.getCachedForum(fid, 1, null, false, "")) }
+    var page by rememberSaveable(fid) { mutableIntStateOf(1) }
+    var selectedTypeId by rememberSaveable(fid) { mutableStateOf<String?>(null) }
+    var digestOnly by rememberSaveable(fid) { mutableStateOf(false) }
+    var stickyExpanded by rememberSaveable(fid) { mutableStateOf(false) }
+
+    var data by remember(fid) {
+        mutableStateOf(
+            repository.getCachedForum(
+                effectiveFid,
+                page,
+                selectedTypeId,
+                digestOnly,
+                userSortOverride?.apiValue.orEmpty()
+            )
+        )
+    }
     var isLoading by remember(fid) { mutableStateOf(data == null) }
     var isRefreshing by remember(fid) { mutableStateOf(false) }
     var errorMsg by remember(fid) { mutableStateOf<String?>(null) }
 
-    var page by remember(fid) { mutableIntStateOf(1) }
-    var selectedTypeId by remember(fid) { mutableStateOf<String?>(null) }
-    var digestOnly by remember(fid) { mutableStateOf(false) }
-    var stickyExpanded by remember(fid) { mutableStateOf(false) }
     // Keep full filter chip list per board so selecting a type (which Discuz! turns into non-link <strong>) never loses its chip
-    var cachedTypeFilters by remember(effectiveFid) { mutableStateOf<List<ThreadTypeFilter>>(emptyList()) }
+    var cachedTypeFilters by remember(effectiveFid) {
+        mutableStateOf(
+            repository.getCachedForum(effectiveFid, 1, null, false, "")?.typeFilters.orEmpty()
+        )
+    }
     LaunchedEffect(data?.fid, data?.typeFilters, selectedTypeId, digestOnly) {
         val incoming = data?.typeFilters.orEmpty()
         if (incoming.isNotEmpty() && (cachedTypeFilters.isEmpty() || (selectedTypeId == null && !digestOnly))) {
@@ -139,7 +164,8 @@ fun ForumScreen(
         digest: Boolean,
         order: ForumSortOrder? = userSortOverride,
         refresh: Boolean = false,
-        targetFid: String = effectiveFid
+        targetFid: String = effectiveFid,
+        scrollTop: Boolean = !refresh
     ) {
         val apiOrder = order?.apiValue.orEmpty()
         scope.launch {
@@ -170,7 +196,7 @@ fun ForumScreen(
                             is ActionResult.Success -> {
                                 data = subRes.data
                                 page = 1
-                                if (!refresh) listState.scrollToItem(0)
+                                if (scrollTop) listState.scrollToItem(0)
                             }
                             is ActionResult.Error -> {
                                 data = loaded
@@ -180,7 +206,7 @@ fun ForumScreen(
                     } else {
                         data = loaded
                         page = targetPage
-                        if (!refresh) listState.scrollToItem(0)
+                        if (scrollTop) listState.scrollToItem(0)
                     }
                 }
                 is ActionResult.Error -> errorMsg = res.message
@@ -191,7 +217,16 @@ fun ForumScreen(
     }
 
     LaunchedEffect(fid) {
-        load(1, null, false, null, refresh = false, targetFid = fid)
+        // Restore exact saved page/filter/sub-forum when returning from a thread (do not reset to page 1 or scroll top)
+        load(
+            targetPage = page,
+            typeId = selectedTypeId,
+            digest = digestOnly,
+            order = userSortOverride,
+            refresh = false,
+            targetFid = effectiveFid,
+            scrollTop = false
+        )
     }
 
     val title = if (activeSubFid != null && initialName.isNotBlank()) {
@@ -282,7 +317,7 @@ fun ForumScreen(
                                                                 activeSubFid = sub.fid
                                                                 selectedTypeId = null
                                                                 digestOnly = false
-                                                                userSortOverride = null
+                                                                userSortOverrideName = null
                                                                 stickyExpanded = false
                                                                 load(1, null, false, null, refresh = false, targetFid = sub.fid)
                                                             }
@@ -396,7 +431,7 @@ fun ForumScreen(
                                                 modifier = Modifier
                                                     .clickable {
                                                         if (effectiveSortOrder != order) {
-                                                            userSortOverride = order
+                                                            userSortOverrideName = order.name
                                                             load(1, selectedTypeId, digestOnly, order)
                                                         }
                                                     }
