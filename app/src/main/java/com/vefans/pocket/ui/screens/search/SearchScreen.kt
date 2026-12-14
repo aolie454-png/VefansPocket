@@ -97,14 +97,20 @@ fun SearchScreen(
         scope.launch {
             isSearching = true
             errorMsg = null
-            when (val res = repository.searchThreads(clean, page, nextUrl)) {
-                is ActionResult.Success -> {
-                    result = res.data
-                    listState.scrollToItem(0)
+            try {
+                when (val res = repository.searchThreads(clean, page, nextUrl)) {
+                    is ActionResult.Success -> result = res.data
+                    is ActionResult.Error -> errorMsg = res.message
                 }
-                is ActionResult.Error -> errorMsg = res.message
+            } finally {
+                isSearching = false
             }
-            isSearching = false
+        }
+    }
+
+    LaunchedEffect(result) {
+        if (result != null && !isSearching) {
+            runCatching { listState.scrollToItem(0) }
         }
     }
 

@@ -1,10 +1,15 @@
 package com.vefans.pocket.data.repository
 
 import android.app.DownloadManager
+import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
+import android.provider.MediaStore
 import android.util.LruCache
+import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
 import com.vefans.pocket.data.local.AppPreferences
 import com.vefans.pocket.data.model.AtMentionItem
 import com.vefans.pocket.data.model.AttachmentItem
@@ -34,6 +39,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -1170,6 +1176,137 @@ class VefansRepository(
         val downloadId = dm.enqueue(request)
         ActionResult.Success(downloadId, "已加入系统下载：${attachment.fileName}")
     }.getOrElse { ActionResult.Error(it.message ?: "启动下载失败", it) }
+
+    data class DownloadedAttachmentResult(
+        val fileName: String,
+        val displayPath: String,
+        val openUri: Uri,
+        val mimeType: String,
+        val sizeBytes: Long
+    )
+
+    suspend fun downloadAttachmentInApp(
+        attachment: AttachmentItem,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit
+    ): ActionResult<DownloadedAttachmentResult> = withContext(Dispatchers.IO) {
+        var pendingMediaUri: Uri? = null
+        var legacyFile: java.io.File? = null
+        try {
+            val url = mirrorManager.buildUrl(attachment.downloadUrl)
+            val req = Request.Builder()
+                .url(url)
+                .header("Referer", mirrorManager.buildUrl("portal.php"))
+                .get()
+                .build()
+
+            httpClient.okHttpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return@withContext ActionResult.Error("下载失败 (HTTP ${resp.code})")
+                }
+                val contentType = resp.header("Content-Type").orEmpty()
+                val body = resp.body ?: return@withContext ActionResult.Error("下载响应为空")
+                if (contentType.contains("text/html", ignoreCase = true)) {
+                    val errHtml = body.string()
+                    val forumMsg = Jsoup.parse(errHtml)
+                        .selectFirst("div.box.message p, div.alert_error, div.alert_info")
+                        ?.text()?.trim()?.take(120)
+                    return@withContext ActionResult.Error(
+                        forumMsg?.takeIf { it.isNotBlank() } ?: "无法下载该附件，请确认已登录且拥有下载权限"
+                    )
+                }
+
+                val safeName = attachment.fileName
+                    .replace(Regex("""[\\/:*?"<>|]"""), "_")
+                    .trim()
+                    .ifBlank { "attachment_${attachment.aid}" }
+                val ext = safeName.substringAfterLast('.', "").lowercase()
+                val mimeType = when (ext) {
+                    "apk" -> "application/vnd.android.package-archive"
+                    "zip" -> "application/zip"
+                    "7z" -> "application/x-7z-compressed"
+                    "rar" -> "application/x-rar-compressed"
+                    "pdf" -> "application/pdf"
+                    else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+                        ?: contentType.substringBefore(';').takeIf { it.isNotBlank() }
+                        ?: "application/octet-stream"
+                }
+
+                val total = body.contentLength()
+                var downloaded = 0L
+                val buffer = ByteArray(16 * 1024)
+
+                val outStream: java.io.OutputStream
+                val resultUri: Uri
+                val displayPath: String
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                        put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                        put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/VefansPocket")
+                        put(MediaStore.Downloads.IS_PENDING, 1)
+                    }
+                    val resolver = context.contentResolver
+                    val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: return@withContext ActionResult.Error("无法在下载目录创建文件")
+                    pendingMediaUri = uri
+                    outStream = resolver.openOutputStream(uri)
+                        ?: return@withContext ActionResult.Error("无法写入下载文件")
+                    resultUri = uri
+                    displayPath = "Download/VefansPocket/$safeName"
+                } else {
+                    @Suppress("DEPRECATION")
+                    val dir = java.io.File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "VefansPocket")
+                    dir.mkdirs()
+                    val file = java.io.File(dir, safeName)
+                    legacyFile = file
+                    outStream = file.outputStream()
+                    resultUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                    displayPath = "Download/VefansPocket/$safeName"
+                }
+
+                body.byteStream().use { input ->
+                    outStream.use { output ->
+                        while (true) {
+                            coroutineContext.ensureActive()
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            output.write(buffer, 0, read)
+                            downloaded += read
+                            onProgress(downloaded, total)
+                        }
+                        output.flush()
+                    }
+                }
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && pendingMediaUri != null) {
+                    val doneValues = ContentValues().apply {
+                        put(MediaStore.Downloads.IS_PENDING, 0)
+                    }
+                    context.contentResolver.update(pendingMediaUri!!, doneValues, null, null)
+                    pendingMediaUri = null
+                }
+
+                ActionResult.Success(
+                    DownloadedAttachmentResult(
+                        fileName = safeName,
+                        displayPath = displayPath,
+                        openUri = resultUri,
+                        mimeType = mimeType,
+                        sizeBytes = downloaded
+                    )
+                )
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            pendingMediaUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
+            legacyFile?.let { runCatching { it.delete() } }
+            throw e
+        } catch (e: Exception) {
+            pendingMediaUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
+            legacyFile?.let { runCatching { it.delete() } }
+            ActionResult.Error(e.message ?: "下载失败", e)
+        }
+    }
 
     suspend fun loadPmInbox(): ActionResult<List<PmItem>> = runCatching {
         val html = runCatching { getHtml("pm.php?filter=privatepm") }

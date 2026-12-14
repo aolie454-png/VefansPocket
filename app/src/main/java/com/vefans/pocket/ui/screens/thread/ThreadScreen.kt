@@ -97,6 +97,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -111,6 +112,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -137,6 +139,7 @@ import com.vefans.pocket.data.model.RateFormState
 import com.vefans.pocket.data.model.ThreadDetailData
 import com.vefans.pocket.data.repository.ActionResult
 import com.vefans.pocket.data.repository.VefansRepository
+import com.vefans.pocket.data.update.AppUpdateManager
 import com.vefans.pocket.ui.components.BilibiliPlayerDialog
 import com.vefans.pocket.ui.components.ErrorStateView
 import com.vefans.pocket.ui.components.ForumSmileyPicker
@@ -208,6 +211,7 @@ fun ThreadScreen(
     var isPurchasing by remember { mutableStateOf(false) }
     var ratingPost by remember(tid) { mutableStateOf<PostItem?>(null) }
     var editingPost by remember(tid) { mutableStateOf<PostItem?>(null) }
+    var downloadingAttachment by remember(tid) { mutableStateOf<AttachmentItem?>(null) }
     var activeBilibiliUrl by remember(tid) { mutableStateOf<String?>(null) }
     var showSharePoster by remember(tid) { mutableStateOf(false) }
 
@@ -734,10 +738,7 @@ fun ThreadScreen(
                                     }
                                 },
                                 onDownloadAttachment = { attach ->
-                                    when (val res = repository.enqueueAttachmentDownload(attach)) {
-                                        is ActionResult.Success -> Toast.makeText(context, res.message, Toast.LENGTH_SHORT).show()
-                                        is ActionResult.Error -> Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
-                                    }
+                                    downloadingAttachment = attach
                                 },
                                 onRate = {
                                     if (!isLoggedIn) {
@@ -871,6 +872,15 @@ fun ThreadScreen(
                 shareUrl = shareUrl
             ),
             onDismiss = { showSharePoster = false }
+        )
+    }
+
+    // In-app attachment download dialog (uses session cookies & shows live progress)
+    downloadingAttachment?.let { targetAttach ->
+        AttachmentDownloadDialog(
+            attachment = targetAttach,
+            repository = repository,
+            onDismiss = { downloadingAttachment = null }
         )
     }
 
@@ -2137,7 +2147,7 @@ private fun PostFloorCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(top = 6.dp),
-                horizontalArrangement = Arrangement.End,
+                horizontalArrangement = Arrangement.spacedBy(if (onEdit != null) 6.dp else 10.dp, Alignment.End),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (onEdit != null) {
@@ -2146,26 +2156,22 @@ private fun PostFloorCard(
                         label = "编辑",
                         onClick = onEdit
                     )
-                    Spacer(Modifier.width(12.dp))
                 }
                 FloorActionButton(
                     icon = Icons.Outlined.ThumbUp,
                     label = "评分",
                     onClick = onRate
                 )
-                Spacer(Modifier.width(12.dp))
                 FloorActionButton(
                     icon = Icons.Outlined.AlternateEmail,
                     label = "@TA",
                     onClick = onMentionAuthor
                 )
-                Spacer(Modifier.width(12.dp))
                 FloorActionButton(
                     icon = Icons.Outlined.FormatQuote,
                     label = "引用",
                     onClick = onQuote
                 )
-                Spacer(Modifier.width(12.dp))
                 FloorActionButton(
                     icon = Icons.AutoMirrored.Outlined.Reply,
                     label = "回复",
@@ -2189,20 +2195,22 @@ private fun FloorActionButton(
         modifier = Modifier
             .clip(RoundedCornerShape(4.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 6.dp, vertical = 4.dp),
+            .padding(horizontal = 4.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
+        horizontalArrangement = Arrangement.spacedBy(3.dp)
     ) {
         Icon(
             imageVector = icon,
             contentDescription = label,
             tint = colors.inkSecondary,
-            modifier = Modifier.size(15.dp)
+            modifier = Modifier.size(14.dp)
         )
         Text(
             text = label,
             style = MaterialTheme.typography.labelMedium,
-            color = colors.inkSecondary
+            color = colors.inkSecondary,
+            maxLines = 1,
+            softWrap = false
         )
     }
 }
@@ -2751,6 +2759,198 @@ private fun EditPostDialog(
             if (!submitting) {
                 TextButton(onClick = onDismiss) {
                     Text("取消", color = colors.inkSecondary)
+                }
+            }
+        }
+    )
+}
+
+@Composable
+private fun AttachmentDownloadDialog(
+    attachment: AttachmentItem,
+    repository: VefansRepository,
+    onDismiss: () -> Unit
+) {
+    val colors = VefansTheme.colors
+    val context = LocalContext.current
+
+    var retryKey by remember(attachment.aid) { mutableIntStateOf(0) }
+    var isDownloading by remember(attachment.aid) { mutableStateOf(true) }
+    var downloadedBytes by remember(attachment.aid) { mutableLongStateOf(0L) }
+    var totalBytes by remember(attachment.aid) { mutableLongStateOf(-1L) }
+    var completed by remember(attachment.aid) { mutableStateOf<VefansRepository.DownloadedAttachmentResult?>(null) }
+    var errorMsg by remember(attachment.aid) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(attachment.aid, retryKey) {
+        isDownloading = true
+        errorMsg = null
+        completed = null
+        downloadedBytes = 0L
+        totalBytes = -1L
+        when (
+            val res = repository.downloadAttachmentInApp(attachment) { dl, total ->
+                downloadedBytes = dl
+                if (total > 0L) totalBytes = total
+            }
+        ) {
+            is ActionResult.Success -> completed = res.data
+            is ActionResult.Error -> errorMsg = res.message
+        }
+        isDownloading = false
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.surface,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = when {
+                        completed != null -> "下载完成"
+                        errorMsg != null -> "下载失败"
+                        else -> "正在下载附件"
+                    },
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = colors.inkPrimary
+                )
+                Text(
+                    text = attachment.fileName,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.inkSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                when {
+                    isDownloading -> {
+                        if (totalBytes > 0L) {
+                            val progress = (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                MonoStatText(
+                                    text = "${AppUpdateManager.formatBytes(downloadedBytes)} / ${AppUpdateManager.formatBytes(totalBytes)}",
+                                    color = colors.inkSecondary
+                                )
+                                MonoStatText(
+                                    text = "${(progress * 100).toInt()}%",
+                                    color = colors.primary
+                                )
+                            }
+                            LinearProgressIndicator(
+                                progress = { progress },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(3.dp)),
+                                color = colors.primary,
+                                trackColor = colors.surfaceRaised
+                            )
+                        } else {
+                            MonoStatText(
+                                text = "已下载 ${AppUpdateManager.formatBytes(downloadedBytes)}",
+                                color = colors.inkSecondary
+                            )
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(3.dp)),
+                                color = colors.primary,
+                                trackColor = colors.surfaceRaised
+                            )
+                        }
+                    }
+                    completed != null -> {
+                        val done = completed!!
+                        Text(
+                            text = "已保存至 ${done.displayPath}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.inkSecondary
+                        )
+                        if (done.sizeBytes > 0L) {
+                            MonoStatText(
+                                text = "文件大小 ${AppUpdateManager.formatBytes(done.sizeBytes)}",
+                                color = colors.inkMuted
+                            )
+                        }
+                    }
+                    errorMsg != null -> {
+                        Text(
+                            text = errorMsg ?: "下载失败",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.danger
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            when {
+                isDownloading -> {
+                    VefansSecondaryButton(
+                        text = "取消下载",
+                        onClick = onDismiss,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                completed != null -> {
+                    val done = completed!!
+                    val isApk = done.fileName.endsWith(".apk", ignoreCase = true)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        VefansSecondaryButton(
+                            text = "关闭",
+                            onClick = onDismiss,
+                            modifier = Modifier.weight(1f)
+                        )
+                        VefansPrimaryButton(
+                            text = if (isApk) "立即安装" else "打开文件",
+                            onClick = {
+                                runCatching {
+                                    val openIntent = Intent(Intent.ACTION_VIEW).apply {
+                                        setDataAndType(done.openUri, done.mimeType)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                    context.startActivity(openIntent)
+                                    onDismiss()
+                                }.onFailure {
+                                    Toast.makeText(context, "未找到可打开此文件的应用，已保存在下载目录", Toast.LENGTH_LONG).show()
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                else -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        VefansSecondaryButton(
+                            text = "关闭",
+                            onClick = onDismiss,
+                            modifier = Modifier.weight(1f)
+                        )
+                        VefansPrimaryButton(
+                            text = "重试",
+                            onClick = { retryKey++ },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
             }
         }
