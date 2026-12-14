@@ -1,0 +1,1927 @@
+package com.vefans.pocket.ui.screens.thread
+
+import android.content.Intent
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.InlineTextContent
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.appendInlineContent
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.NavigateBefore
+import androidx.compose.material.icons.automirrored.outlined.NavigateNext
+import androidx.compose.material.icons.automirrored.outlined.Reply
+import androidx.compose.material.icons.automirrored.outlined.Send
+import androidx.compose.material.icons.outlined.AlternateEmail
+import androidx.compose.material.icons.outlined.AttachFile
+import androidx.compose.material.icons.outlined.BrokenImage
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Code
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.EmojiEmotions
+import androidx.compose.material.icons.outlined.FormatQuote
+import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.LockOpen
+import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material.icons.outlined.ShoppingCart
+import androidx.compose.material.icons.outlined.SwapVert
+import androidx.compose.material.icons.outlined.ThumbUp
+import androidx.compose.material.icons.outlined.Verified
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.Placeholder
+import androidx.compose.ui.text.PlaceholderVerticalAlign
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.withLink
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.sp
+import coil.Coil
+import coil.compose.SubcomposeAsyncImage
+import coil.request.ImageRequest
+import coil.size.Precision
+import com.vefans.pocket.data.model.RichSpan
+import com.vefans.pocket.data.model.TextAlignMode
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
+import com.vefans.pocket.data.model.AttachmentItem
+import com.vefans.pocket.data.model.PostContentBlock
+import com.vefans.pocket.data.model.PostItem
+import com.vefans.pocket.data.model.ThreadDetailData
+import com.vefans.pocket.data.repository.ActionResult
+import com.vefans.pocket.data.repository.VefansRepository
+import com.vefans.pocket.ui.components.ErrorStateView
+import com.vefans.pocket.ui.components.ForumSmileyPicker
+import com.vefans.pocket.ui.components.ImageLightboxDialog
+import com.vefans.pocket.ui.components.MonoStatText
+import com.vefans.pocket.ui.components.PostDetailSkeleton
+import com.vefans.pocket.ui.components.VefansAvatar
+import com.vefans.pocket.ui.components.VefansBadge
+import com.vefans.pocket.ui.components.VefansCard
+import com.vefans.pocket.ui.components.VefansHairline
+import com.vefans.pocket.ui.components.VefansPrimaryButton
+import com.vefans.pocket.ui.components.VefansTopBar
+import com.vefans.pocket.ui.theme.VefansTheme
+import com.vefans.pocket.ui.theme.boardTagColors
+import kotlinx.coroutines.launch
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun ThreadScreen(
+    tid: String,
+    initialTitle: String,
+    repository: VefansRepository,
+    isLoggedIn: Boolean,
+    onBack: () -> Unit,
+    onOpenLogin: () -> Unit,
+    onOpenThread: (tid: String, title: String) -> Unit,
+    onOpenBoard: (fid: String, name: String) -> Unit
+) {
+    val colors = VefansTheme.colors
+    val dimens = VefansTheme.dimens
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
+
+    var data by remember(tid) { mutableStateOf(repository.getCachedThread(tid, 1, null)) }
+    var isLoading by remember(tid) { mutableStateOf(data == null) }
+    var errorMsg by remember(tid) { mutableStateOf<String?>(null) }
+    var currentPage by remember(tid) { mutableIntStateOf(1) }
+    var authorOnly by remember(tid) { mutableStateOf(false) }
+
+    // Reply composer states
+    var replyText by remember(tid) { mutableStateOf("") }
+    var quotingPost by remember(tid) { mutableStateOf<PostItem?>(null) }
+    var replyingPost by remember(tid) { mutableStateOf<PostItem?>(null) }
+    val replyFocusRequester = remember { FocusRequester() }
+    var isSendingReply by remember { mutableStateOf(false) }
+    var showSmileyBar by remember { mutableStateOf(false) }
+    var isUploadingAttach by remember { mutableStateOf(false) }
+    val uploadedAttachIds = remember { mutableStateListOf<Pair<String, String>>() }
+
+    // Dialog states
+    var showJumpDialog by remember { mutableStateOf(false) }
+    var jumpInput by remember { mutableStateOf("") }
+    var lightboxState by remember { mutableStateOf<Pair<List<String>, Int>?>(null) }
+    var pendingPurchase by remember { mutableStateOf<Pair<String, String>?>(null) } // buyUrl to priceText
+    var isPurchasing by remember { mutableStateOf(false) }
+
+    fun load(targetPage: Int, onlyAuthor: Boolean, scrollTop: Boolean = true, forceRefresh: Boolean = false) {
+        scope.launch {
+            val authorUid = if (onlyAuthor) data?.authorUid else null
+            if (!forceRefresh) {
+                val cached = repository.getCachedThread(tid, targetPage, authorUid)
+                if (cached != null) data = cached else isLoading = true
+            } else {
+                isLoading = true
+            }
+            errorMsg = null
+            when (val res = repository.loadThread(tid, targetPage, authorUid, forceRefresh = forceRefresh)) {
+                is ActionResult.Success -> {
+                    data = res.data
+                    currentPage = targetPage
+                    if (scrollTop) listState.scrollToItem(0)
+                }
+                is ActionResult.Error -> errorMsg = res.message
+            }
+            isLoading = false
+        }
+    }
+
+    LaunchedEffect(tid) {
+        load(1, false, scrollTop = false)
+    }
+
+    // Image/file upload picker for reply
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val fid = data?.fid.orEmpty()
+        if (fid.isBlank()) {
+            Toast.makeText(context, "未识别所属板块，暂无法上传", Toast.LENGTH_SHORT).show()
+            return@rememberLauncherForActivityResult
+        }
+        scope.launch {
+            isUploadingAttach = true
+            val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
+            val name = queryDisplayName(context, uri) ?: "upload_${System.currentTimeMillis()}"
+            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            if (bytes != null) {
+                when (val res = repository.uploadAttachment(fid, name, mime, bytes)) {
+                    is ActionResult.Success -> {
+                        uploadedAttachIds.add(res.data to name)
+                        Toast.makeText(context, res.message ?: "上传成功", Toast.LENGTH_SHORT).show()
+                    }
+                    is ActionResult.Error -> {
+                        Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+            isUploadingAttach = false
+        }
+    }
+
+    val allThreadImagePairs = remember(data) {
+        data?.posts?.flatMap { post ->
+            val inlineImgs = post.blocks.filterIsInstance<PostContentBlock.Image>()
+                .map { it.url to (it.originalUrl ?: it.url) }
+            val attachImgs = post.attachments.filter { it.isImage && !it.needsPurchase }
+                .map { (it.previewImageUrl ?: it.downloadUrl) to it.downloadUrl }
+            inlineImgs + attachImgs
+        }.orEmpty().distinctBy { it.first }
+    }
+    val allThreadImages = remember(allThreadImagePairs) { allThreadImagePairs.map { it.first } }
+    val allThreadOriginalImages = remember(allThreadImagePairs) { allThreadImagePairs.map { it.second } }
+
+    // Proactively prefetch first 6 images in thread with downsampled size for snappy scrolling
+    LaunchedEffect(allThreadImages) {
+        val loader = Coil.imageLoader(context)
+        allThreadImages.take(6).forEach { url ->
+            loader.enqueue(
+                ImageRequest.Builder(context)
+                    .data(url)
+                    .size(960, 960)
+                    .precision(Precision.INEXACT)
+                    .build()
+            )
+        }
+    }
+
+    fun handleLinkClick(url: String) {
+        val targetTid = repository.parser.extractTid(url)
+        val targetFid = repository.parser.extractFid(url)
+        when {
+            targetTid != null && url.contains("viewthread", ignoreCase = true) -> {
+                onOpenThread(targetTid, "主题 #$targetTid")
+            }
+            targetFid != null && url.contains("forumdisplay", ignoreCase = true) -> {
+                onOpenBoard(targetFid, "板块 #$targetFid")
+            }
+            else -> {
+                runCatching {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                }
+            }
+        }
+    }
+
+    Scaffold(
+        containerColor = colors.canvas,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        topBar = {
+            VefansTopBar(
+                title = data?.title?.takeIf { it.isNotBlank() } ?: initialTitle.ifBlank { "主题 #$tid" },
+                subtitle = buildString {
+                    data?.forumName?.takeIf { it.isNotBlank() }?.let {
+                        append(it.removeSurrounding("「", "」"))
+                        append(" · ")
+                    }
+                    data?.let { append("P${it.currentPage}/${it.totalPages}") }
+                }.takeIf { it.isNotBlank() },
+                onBack = onBack,
+                actions = {
+                    Surface(
+                        shape = dimens.badgeShape,
+                        color = if (authorOnly) colors.primary else colors.surface,
+                        border = BorderStroke(dimens.borderWidth, colors.hairline),
+                        modifier = Modifier
+                            .padding(end = 2.dp)
+                            .clickable {
+                                authorOnly = !authorOnly
+                                load(1, authorOnly)
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Person,
+                                contentDescription = "只看楼主",
+                                tint = if (authorOnly) colors.onPrimary else colors.inkSecondary,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Spacer(Modifier.width(3.dp))
+                            Text(
+                                text = "只看楼主",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (authorOnly) colors.onPrimary else colors.inkSecondary
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = {
+                            jumpInput = currentPage.toString()
+                            showJumpDialog = true
+                        },
+                        modifier = Modifier.size(38.dp)
+                    ) {
+                        Icon(Icons.Outlined.SwapVert, "跳页", tint = colors.inkPrimary, modifier = Modifier.size(20.dp))
+                    }
+                }
+            )
+        },
+        bottomBar = {
+            if (data != null && data?.accessDeniedMessage == null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.surface)
+                        .imePadding()
+                        .navigationBarsPadding()
+                ) {
+                    VefansHairline()
+                    Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                        val activeTargetPost = quotingPost ?: replyingPost
+                        val isQuoteMode = quotingPost != null
+                        activeTargetPost?.let { tp ->
+                            val excerpt = remember(tp.pid) {
+                                tp.blocks.filterIsInstance<PostContentBlock.RichParagraph>()
+                                    .firstOrNull()?.plainText?.replace('\n', ' ')?.trim()?.take(60).orEmpty()
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(IntrinsicSize.Min)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(colors.surfaceRaised),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(2.5.dp)
+                                        .fillMaxHeight()
+                                        .background(if (isQuoteMode) colors.primary else colors.inkSecondary)
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = if (isQuoteMode) Icons.Outlined.FormatQuote else Icons.AutoMirrored.Outlined.Reply,
+                                        contentDescription = null,
+                                        tint = if (isQuoteMode) colors.primary else colors.inkSecondary,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = if (isQuoteMode) "引用 #${tp.floorNumber} ${tp.author}" else "回复 #${tp.floorNumber} ${tp.author}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = colors.inkPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (isQuoteMode && excerpt.isNotBlank()) {
+                                            Text(
+                                                text = excerpt,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = colors.inkMuted,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                    Icon(
+                                        imageVector = Icons.Outlined.Close,
+                                        contentDescription = "取消",
+                                        tint = colors.inkMuted,
+                                        modifier = Modifier
+                                            .size(18.dp)
+                                            .clickable {
+                                                quotingPost = null
+                                                replyingPost = null
+                                            }
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(6.dp))
+                        }
+
+                        if (uploadedAttachIds.isNotEmpty()) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.padding(bottom = 6.dp)
+                            ) {
+                                uploadedAttachIds.forEach { (_, fname) ->
+                                    Row(
+                                        modifier = Modifier
+                                            .clip(dimens.badgeShape)
+                                            .background(colors.surface)
+                                            .padding(horizontal = 7.dp, vertical = 3.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Icon(Icons.Outlined.AttachFile, null, tint = colors.inkSecondary, modifier = Modifier.size(12.dp))
+                                        Text(fname, style = MaterialTheme.typography.labelSmall, color = colors.inkSecondary)
+                                    }
+                                }
+                            }
+                        }
+
+                        // Real Forum Smiley Picker (本地表情 / QQ表情 / 皮揣子猫 / 悠嘻猴)
+                        if (showSmileyBar) {
+                            ForumSmileyPicker(
+                                repository = repository,
+                                onSelectSmiley = { code ->
+                                    replyText = if (replyText.isEmpty() || replyText.endsWith(" ")) {
+                                        "$replyText$code"
+                                    } else {
+                                        "$replyText $code"
+                                    }
+                                },
+                                modifier = Modifier.padding(bottom = 8.dp)
+                            )
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            IconButton(
+                                onClick = { showSmileyBar = !showSmileyBar },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(Icons.Outlined.EmojiEmotions, "表情", tint = colors.inkSecondary)
+                            }
+                            IconButton(
+                                enabled = !isUploadingAttach,
+                                onClick = {
+                                    if (!isLoggedIn) {
+                                        Toast.makeText(context, "请先登录后再上传图片或附件", Toast.LENGTH_SHORT).show()
+                                        onOpenLogin()
+                                    } else {
+                                        filePicker.launch("*/*")
+                                    }
+                                },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                if (isUploadingAttach) {
+                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                } else {
+                                    Icon(Icons.Outlined.Image, "插图或附件", tint = colors.inkSecondary)
+                                }
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 38.dp)
+                                    .clip(RoundedCornerShape(20.dp))
+                                    .background(colors.surfaceRaised)
+                                    .padding(horizontal = 14.dp, vertical = 9.dp),
+                                contentAlignment = Alignment.CenterStart
+                            ) {
+                                if (replyText.isEmpty()) {
+                                    Text(
+                                        text = when {
+                                            !isLoggedIn -> "登录后回复"
+                                            quotingPost != null -> "引用 ${quotingPost!!.author} 的内容并回复..."
+                                            replyingPost != null -> "回复 ${replyingPost!!.author}..."
+                                            else -> "写回复..."
+                                        },
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = colors.inkMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                BasicTextField(
+                                    value = replyText,
+                                    onValueChange = { replyText = it },
+                                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.inkPrimary),
+                                    cursorBrush = SolidColor(colors.primary),
+                                    maxLines = 3,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .focusRequester(replyFocusRequester)
+                                )
+                            }
+                            IconButton(
+                                enabled = replyText.isNotBlank() && !isSendingReply,
+                                onClick = {
+                                    if (!isLoggedIn) {
+                                        onOpenLogin()
+                                        return@IconButton
+                                    }
+                                    val fid = data?.fid.orEmpty()
+                                    scope.launch {
+                                        isSendingReply = true
+                                        val excerpt = quotingPost?.blocks
+                                            ?.filterIsInstance<PostContentBlock.RichParagraph>()
+                                            ?.firstOrNull()?.plainText
+                                        when (val res = repository.postReply(
+                                            fid = fid,
+                                            tid = tid,
+                                            message = replyText,
+                                            quotePid = quotingPost?.pid,
+                                            quoteAuthor = quotingPost?.author,
+                                            quoteTime = quotingPost?.postTime,
+                                            quoteExcerpt = excerpt,
+                                            replyTargetFloor = replyingPost?.floorNumber,
+                                            replyTargetAuthor = replyingPost?.author,
+                                            attachmentIds = uploadedAttachIds.map { it.first }
+                                        )) {
+                                            is ActionResult.Success -> {
+                                                replyText = ""
+                                                quotingPost = null
+                                                replyingPost = null
+                                                showSmileyBar = false
+                                                uploadedAttachIds.clear()
+                                                Toast.makeText(context, "回复成功，正在刷新帖子...", Toast.LENGTH_SHORT).show()
+                                                // Auto-refresh current page (unlocks 回复可见 on page 1!)
+                                                load(currentPage, authorOnly, scrollTop = false, forceRefresh = true)
+                                            }
+                                            is ActionResult.Error -> {
+                                                Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
+                                            }
+                                        }
+                                        isSendingReply = false
+                                    }
+                                }
+                            ) {
+                                if (isSendingReply) {
+                                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Outlined.Send,
+                                        contentDescription = "发送",
+                                        tint = if (replyText.isNotBlank()) colors.primary else colors.inkMuted
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            when {
+                isLoading && data == null -> PostDetailSkeleton()
+                errorMsg != null && data == null -> ErrorStateView(
+                    message = errorMsg ?: "加载失败",
+                    onRetry = { load(currentPage, authorOnly, forceRefresh = true) }
+                )
+                data?.accessDeniedMessage != null -> ErrorStateView(
+                    message = data!!.accessDeniedMessage!!,
+                    onRetry = { load(currentPage, authorOnly, forceRefresh = true) },
+                    secondaryActionText = if (!isLoggedIn) "去登录" else null,
+                    onSecondaryAction = if (!isLoggedIn) onOpenLogin else null
+                )
+                data != null -> {
+                    val thread = data!!
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(
+                            horizontal = dimens.screenHorizontalPadding,
+                            vertical = 10.dp
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        item(key = "thread_header") {
+                            val cleanForum = thread.forumName.removeSurrounding("「", "」")
+                            val (tagBg, tagInk) = boardTagColors(cleanForum, colors.isDark)
+                            VefansCard(modifier = Modifier.fillMaxWidth()) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(15.dp)
+                                ) {
+                                    Text(
+                                        text = thread.title,
+                                        style = MaterialTheme.typography.headlineSmall,
+                                        color = colors.inkPrimary
+                                    )
+                                    Spacer(Modifier.height(10.dp))
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        if (cleanForum.isNotBlank()) {
+                                            VefansBadge(
+                                                text = cleanForum,
+                                                backgroundColor = tagBg,
+                                                contentColor = tagInk
+                                            )
+                                        }
+                                        MonoStatText(text = "共 ${thread.totalPages} 页")
+                                    }
+                                }
+                            }
+                        }
+
+                        items(thread.posts, key = { it.pid }) { post ->
+                            PostFloorCard(
+                                post = post,
+                                onQuote = {
+                                    replyingPost = null
+                                    quotingPost = post
+                                    runCatching { replyFocusRequester.requestFocus() }
+                                },
+                                onReplyFloor = {
+                                    quotingPost = null
+                                    replyingPost = post
+                                    runCatching { replyFocusRequester.requestFocus() }
+                                },
+                                onMentionAuthor = {
+                                    val mention = "@${post.author} "
+                                    if (!replyText.contains(mention)) {
+                                        replyText = if (replyText.isBlank() || replyText.endsWith(" ")) {
+                                            replyText + mention
+                                        } else {
+                                            "$replyText $mention"
+                                        }
+                                    }
+                                    runCatching { replyFocusRequester.requestFocus() }
+                                },
+                                onImageClick = { imgUrl ->
+                                    val found = allThreadImages.indexOf(imgUrl)
+                                        .takeIf { it >= 0 }
+                                        ?: allThreadOriginalImages.indexOf(imgUrl).coerceAtLeast(0)
+                                    val imgs = if (allThreadImages.isNotEmpty()) allThreadImages else listOf(imgUrl)
+                                    lightboxState = imgs to found
+                                },
+                                onLinkClick = ::handleLinkClick,
+                                onFocusReply = { requiresLogin ->
+                                    if (!isLoggedIn || requiresLogin) {
+                                        Toast.makeText(context, "请先登录后查看隐藏内容", Toast.LENGTH_SHORT).show()
+                                        onOpenLogin()
+                                    } else {
+                                        runCatching { replyFocusRequester.requestFocus() }
+                                    }
+                                },
+                                onQuickFillThanks = {
+                                    if (!isLoggedIn) {
+                                        Toast.makeText(context, "请先登录后回复", Toast.LENGTH_SHORT).show()
+                                        onOpenLogin()
+                                    } else {
+                                        replyText = "感谢楼主分享"
+                                        runCatching { replyFocusRequester.requestFocus() }
+                                        Toast.makeText(context, "已填入“感谢楼主分享”，点击右侧发送即可解锁", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                onBuyPaid = { buyUrl, priceText ->
+                                    if (!isLoggedIn) {
+                                        Toast.makeText(context, "请先登录后再购买付费内容", Toast.LENGTH_SHORT).show()
+                                        onOpenLogin()
+                                    } else {
+                                        pendingPurchase = buyUrl to priceText
+                                    }
+                                },
+                                onDownloadAttachment = { attach ->
+                                    when (val res = repository.enqueueAttachmentDownload(attach)) {
+                                        is ActionResult.Success -> Toast.makeText(context, res.message, Toast.LENGTH_SHORT).show()
+                                        is ActionResult.Error -> Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
+                                    }
+                                }
+                            )
+                        }
+
+                        // Pagination Bar
+                        if (thread.totalPages > 1) {
+                            item(key = "thread_pagination") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(16.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Surface(
+                                        shape = dimens.buttonShape,
+                                        color = colors.canvas,
+                                        border = BorderStroke(dimens.borderWidth, colors.hairline),
+                                        modifier = Modifier.clickable(enabled = currentPage > 1) {
+                                            if (currentPage > 1) load(currentPage - 1, authorOnly)
+                                        }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Icon(Icons.AutoMirrored.Outlined.NavigateBefore, null, tint = colors.inkPrimary, modifier = Modifier.size(18.dp))
+                                            Text("上一页", style = MaterialTheme.typography.labelMedium, color = colors.inkPrimary)
+                                        }
+                                    }
+                                    Spacer(Modifier.width(12.dp))
+                                    Surface(
+                                        shape = dimens.buttonShape,
+                                        color = colors.canvas,
+                                        border = BorderStroke(dimens.borderWidth, colors.hairline),
+                                        modifier = Modifier.clickable {
+                                            jumpInput = currentPage.toString()
+                                            showJumpDialog = true
+                                        }
+                                    ) {
+                                        MonoStatText(
+                                            text = "${thread.currentPage} / ${thread.totalPages}",
+                                            color = colors.inkPrimary,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                        )
+                                    }
+                                    Spacer(Modifier.width(12.dp))
+                                    Surface(
+                                        shape = dimens.buttonShape,
+                                        color = colors.canvas,
+                                        border = BorderStroke(dimens.borderWidth, colors.hairline),
+                                        modifier = Modifier.clickable(enabled = currentPage < thread.totalPages) {
+                                            if (currentPage < thread.totalPages) load(currentPage + 1, authorOnly)
+                                        }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text("下一页", style = MaterialTheme.typography.labelMedium, color = colors.inkPrimary)
+                                            Icon(Icons.AutoMirrored.Outlined.NavigateNext, null, tint = colors.inkPrimary, modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Lightbox dialog
+    lightboxState?.let { (imgs, idx) ->
+        ImageLightboxDialog(
+            images = imgs,
+            initialIndex = idx,
+            originalUrls = if (imgs === allThreadImages) allThreadOriginalImages else null,
+            onDismiss = { lightboxState = null }
+        )
+    }
+
+    // Jump Page / Floor dialog
+    if (showJumpDialog) {
+        val totalPages = data?.totalPages ?: 1
+        AlertDialog(
+            onDismissRequest = { showJumpDialog = false },
+            title = { Text("快速跳页 / 跳楼") },
+            text = {
+                Column {
+                    Text(
+                        text = "当前第 $currentPage 页，共 $totalPages 页。输入目标页码（1 ~ $totalPages）：",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.inkSecondary
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = jumpInput,
+                        onValueChange = { jumpInput = it.filter(Char::isDigit) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val target = jumpInput.toIntOrNull()?.coerceIn(1, totalPages) ?: currentPage
+                    showJumpDialog = false
+                    load(target, authorOnly)
+                }) { Text("跳转") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showJumpDialog = false }) { Text("取消") }
+            }
+        )
+    }
+
+    // Purchase confirmation dialog
+    pendingPurchase?.let { (buyUrl, priceText) ->
+        AlertDialog(
+            onDismissRequest = { if (!isPurchasing) pendingPurchase = null },
+            title = { Text("购买付费内容 / 附件") },
+            text = {
+                Text("确认使用账户积分/模载币购买该资源（$priceText）吗？购买完成后将自动刷新当前页面解锁内容。")
+            },
+            confirmButton = {
+                VefansPrimaryButton(
+                    text = "确认购买",
+                    loading = isPurchasing,
+                    onClick = {
+                        scope.launch {
+                            isPurchasing = true
+                            when (val res = repository.purchasePaidContent(buyUrl, tid)) {
+                                is ActionResult.Success -> {
+                                    Toast.makeText(context, res.data, Toast.LENGTH_SHORT).show()
+                                    pendingPurchase = null
+                                    load(currentPage, authorOnly, scrollTop = false)
+                                }
+                                is ActionResult.Error -> {
+                                    Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
+                                }
+                            }
+                            isPurchasing = false
+                        }
+                    }
+                )
+            },
+            dismissButton = {
+                TextButton(enabled = !isPurchasing, onClick = { pendingPurchase = null }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PostFloorCard(
+    post: PostItem,
+    onQuote: () -> Unit,
+    onReplyFloor: () -> Unit,
+    onMentionAuthor: () -> Unit,
+    onImageClick: (String) -> Unit,
+    onLinkClick: (String) -> Unit,
+    onFocusReply: (requiresLogin: Boolean) -> Unit,
+    onQuickFillThanks: () -> Unit,
+    onBuyPaid: (buyUrl: String, priceText: String) -> Unit,
+    onDownloadAttachment: (AttachmentItem) -> Unit
+) {
+    val colors = VefansTheme.colors
+    val dimens = VefansTheme.dimens
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+
+    VefansCard(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 14.dp, end = 14.dp, top = 14.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                VefansAvatar(avatarUrl = post.avatarUrl, name = post.author, size = 38.dp)
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = post.author,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.inkPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (post.isAuthor) {
+                            VefansBadge(
+                                text = "楼主",
+                                backgroundColor = colors.stickyBg,
+                                contentColor = colors.stickyInk
+                            )
+                        }
+                        if (post.userGroup.isNotBlank()) {
+                            VefansBadge(
+                                text = post.userGroup,
+                                backgroundColor = colors.surfaceRaised,
+                                contentColor = colors.inkSecondary
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(2.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        MonoStatText(text = "#${post.floorNumber}", color = colors.primary)
+                        if (post.postTime.isNotBlank()) {
+                            Text(post.postTime, style = MaterialTheme.typography.labelSmall, color = colors.inkMuted)
+                        }
+                        post.lastEditTime?.takeIf { it.isNotBlank() }?.let { et ->
+                            Text("· 编辑于 $et", style = MaterialTheme.typography.labelSmall, color = colors.inkMuted)
+                        }
+                        post.locationTag?.takeIf { it.isNotBlank() }?.let {
+                            Text("· $it", style = MaterialTheme.typography.labelSmall, color = colors.inkMuted)
+                        }
+                    }
+                }
+            }
+
+            // Desktop Credits, Medals & Verified Mod Info (calm tonal inset strip, no border/shadow)
+            val hasDesktopMeta = post.authorStats.isNotEmpty() || post.medals.isNotEmpty() || post.verifiedBadges.isNotEmpty()
+            if (hasDesktopMeta) {
+                val ctx = LocalContext.current
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.surfaceRaised)
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                if (post.authorStats.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        post.authorStats.forEach { (label, value) ->
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Text(text = label, fontSize = 11.sp, color = colors.inkMuted)
+                                MonoStatText(text = value, color = colors.inkSecondary)
+                            }
+                        }
+                    }
+                }
+
+                if (post.medals.isNotEmpty()) {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        items(post.medals, key = { it.iconUrl }) { medal ->
+                            val req = remember(medal.iconUrl) {
+                                ImageRequest.Builder(ctx)
+                                    .data(medal.iconUrl)
+                                    .size(72, 72)
+                                    .precision(Precision.INEXACT)
+                                    .build()
+                            }
+                            AsyncImage(
+                                model = req,
+                                contentDescription = medal.title,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .height(20.dp)
+                                    .clickable {
+                                        Toast.makeText(ctx, medal.title, Toast.LENGTH_SHORT).show()
+                                    }
+                            )
+                        }
+                    }
+                }
+
+                if (post.verifiedBadges.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        post.verifiedBadges.forEach { vb ->
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                modifier = Modifier.clickable {
+                                    vb.url?.let(onLinkClick)
+                                        ?: Toast.makeText(ctx, vb.title, Toast.LENGTH_SHORT).show()
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Verified,
+                                    contentDescription = null,
+                                    tint = colors.inkSecondary,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = vb.title,
+                                    fontSize = 11.sp,
+                                    color = colors.inkSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Post Body Blocks (preserving full original rich formatting!)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = dimens.screenHorizontalPadding, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            post.blocks.forEach { block ->
+                when (block) {
+                    is PostContentBlock.RichParagraph -> {
+                        if (block.isBannerCard && !block.backgroundImageUrl.isNullOrBlank()) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .border(0.75.dp, colors.hairline, RoundedCornerShape(10.dp))
+                            ) {
+                                val ctx = LocalContext.current
+                                val bgReq = remember(block.backgroundImageUrl) {
+                                    ImageRequest.Builder(ctx)
+                                        .data(block.backgroundImageUrl)
+                                        .size(800, 600)
+                                        .precision(Precision.INEXACT)
+                                        .build()
+                                }
+                                AsyncImage(
+                                    model = bgReq,
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.matchParentSize()
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .matchParentSize()
+                                        .background(Color.Black.copy(alpha = 0.52f))
+                                )
+                                Box(modifier = Modifier.padding(14.dp)) {
+                                    RichSpansText(
+                                        spans = block.spans,
+                                        alignment = block.alignment,
+                                        defaultColor = Color.White,
+                                        preserveLightColorsOnDarkBg = true,
+                                        onLinkClick = onLinkClick
+                                    )
+                                }
+                            }
+                        } else {
+                            RichSpansText(
+                                spans = block.spans,
+                                alignment = block.alignment,
+                                defaultColor = colors.inkPrimary,
+                                preserveLightColorsOnDarkBg = false,
+                                onLinkClick = onLinkClick
+                            )
+                        }
+                    }
+
+                    is PostContentBlock.Quote -> {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(IntrinsicSize.Min)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.surfaceRaised)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(2.5.dp)
+                                    .fillMaxHeight()
+                                    .background(colors.quoteBar)
+                            )
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.FormatQuote,
+                                        contentDescription = null,
+                                        tint = colors.inkMuted,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(Modifier.width(5.dp))
+                                    Text(
+                                        text = block.title,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = colors.inkSecondary,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (block.preserveFormatting || block.content.contains('\n')) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                            modifier = Modifier
+                                                .clickable {
+                                                    clipboard.setText(AnnotatedString(block.content))
+                                                    Toast.makeText(context, "已复制引用内容", Toast.LENGTH_SHORT).show()
+                                                }
+                                                .padding(horizontal = 4.dp, vertical = 2.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.ContentCopy,
+                                                contentDescription = "复制",
+                                                tint = colors.inkMuted,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                            Text("复制", style = MaterialTheme.typography.labelSmall, color = colors.inkMuted)
+                                        }
+                                    }
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                if (block.preserveFormatting) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState())
+                                    ) {
+                                        Text(
+                                            text = block.content,
+                                            style = MaterialTheme.typography.bodySmall.copy(
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 12.5.sp,
+                                                lineHeight = 19.sp
+                                            ),
+                                            color = colors.inkPrimary
+                                        )
+                                    }
+                                } else {
+                                    RichSpansText(
+                                        spans = block.spans,
+                                        alignment = TextAlignMode.START,
+                                        defaultColor = colors.inkSecondary,
+                                        preserveLightColorsOnDarkBg = false,
+                                        onLinkClick = onLinkClick
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    is PostContentBlock.CodeBlock -> {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.surfaceRaised)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Code,
+                                    contentDescription = null,
+                                    tint = colors.inkSecondary,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = block.title,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = colors.inkSecondary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier
+                                        .clickable {
+                                            clipboard.setText(AnnotatedString(block.code))
+                                            Toast.makeText(context, "已复制代码", Toast.LENGTH_SHORT).show()
+                                        }
+                                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.ContentCopy,
+                                        contentDescription = "复制代码",
+                                        tint = colors.inkSecondary,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Text("复制", style = MaterialTheme.typography.labelSmall, color = colors.inkSecondary)
+                                }
+                            }
+                            VefansHairline()
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                            ) {
+                                Text(
+                                    text = block.code,
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 12.5.sp,
+                                        lineHeight = 19.sp
+                                    ),
+                                    color = colors.inkPrimary
+                                )
+                            }
+                        }
+                    }
+
+                    is PostContentBlock.Table -> {
+                        val colCount = block.rows.maxOfOrNull { it.size } ?: 0
+                        if (colCount > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .border(0.75.dp, colors.hairline, RoundedCornerShape(6.dp))
+                                    .horizontalScroll(rememberScrollState())
+                            ) {
+                                Column {
+                                    block.rows.forEachIndexed { rowIdx, row ->
+                                        Row(
+                                            modifier = Modifier
+                                                .background(if (rowIdx == 0) colors.surface else colors.canvas)
+                                        ) {
+                                            for (c in 0 until colCount) {
+                                                Text(
+                                                    text = row.getOrNull(c).orEmpty(),
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    fontWeight = if (rowIdx == 0) FontWeight.SemiBold else FontWeight.Normal,
+                                                    color = if (rowIdx == 0) colors.inkPrimary else colors.inkSecondary,
+                                                    modifier = Modifier
+                                                        .width(120.dp)
+                                                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                                                )
+                                            }
+                                        }
+                                        if (rowIdx < block.rows.lastIndex) {
+                                            VefansHairline()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    is PostContentBlock.Image -> {
+                        FastThreadImage(
+                            url = block.url,
+                            caption = block.caption,
+                            cornerRadius = 10.dp,
+                            onClick = { onImageClick(block.url) }
+                        )
+                    }
+
+                    is PostContentBlock.HiddenReplyRequired -> {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(IntrinsicSize.Min)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.surfaceRaised)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(2.5.dp)
+                                    .fillMaxHeight()
+                                    .background(colors.primary)
+                            )
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(12.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Lock,
+                                        contentDescription = null,
+                                        tint = colors.primary,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = if (block.requiresLogin) "登录后查看" else "回复可见",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = colors.inkPrimary
+                                    )
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    text = block.message,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = colors.inkSecondary
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    VefansPrimaryButton(
+                                        text = if (block.requiresLogin) "去登录" else "回复查看",
+                                        onClick = { onFocusReply(block.requiresLogin) }
+                                    )
+                                    if (!block.requiresLogin) {
+                                        Surface(
+                                            shape = dimens.buttonShape,
+                                            color = colors.canvas,
+                                            border = BorderStroke(0.75.dp, colors.hairline),
+                                            modifier = Modifier.clickable(onClick = onQuickFillThanks)
+                                        ) {
+                                            Text(
+                                                text = "填入感谢语",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = colors.inkPrimary,
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    is PostContentBlock.UnlockedNotice -> {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(IntrinsicSize.Min)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.surfaceRaised)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(2.5.dp)
+                                    .fillMaxHeight()
+                                    .background(colors.success)
+                            )
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(12.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.LockOpen,
+                                        contentDescription = null,
+                                        tint = colors.success,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = "已解锁隐藏内容",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = colors.inkPrimary
+                                    )
+                                }
+                                Spacer(Modifier.height(5.dp))
+                                Text(
+                                    text = block.message,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = colors.inkSecondary
+                                )
+                            }
+                        }
+                    }
+
+                    is PostContentBlock.PaidContent -> {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(0.75.dp, colors.warning.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
+                                .padding(12.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Outlined.ShoppingCart, null, tint = colors.warning, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("付费内容 · ${block.priceText}", style = MaterialTheme.typography.titleSmall, color = colors.warning)
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            Text(block.message, style = MaterialTheme.typography.bodyMedium, color = colors.inkPrimary)
+                            if (!block.buyUrl.isNullOrBlank()) {
+                                Spacer(Modifier.height(10.dp))
+                                VefansPrimaryButton(
+                                    text = "购买内容",
+                                    onClick = { onBuyPaid(block.buyUrl, block.priceText) }
+                                )
+                            }
+                        }
+                    }
+
+                    is PostContentBlock.Divider -> {
+                        if (block.label != null) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                HorizontalDivider(modifier = Modifier.weight(1f), color = colors.hairline)
+                                VefansBadge(block.label, colors.surface, colors.success)
+                                HorizontalDivider(modifier = Modifier.weight(1f), color = colors.hairline)
+                            }
+                        } else {
+                            VefansHairline()
+                        }
+                    }
+                }
+            }
+
+            // Last edit stamp (clean structured metadata line)
+            post.lastEditInfo?.takeIf { it.isNotBlank() }?.let { editText ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier.padding(top = 2.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Edit,
+                        contentDescription = null,
+                        tint = colors.inkMuted,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = editText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.inkMuted
+                    )
+                }
+            }
+
+            // Ratings / Score Awards Section (flat surface + hairline)
+            if (post.ratings.isNotEmpty()) {
+                var ratingsExpanded by remember(post.pid) { mutableStateOf(false) }
+                val visibleRatings = if (ratingsExpanded || post.ratings.size <= 5) {
+                    post.ratings
+                } else {
+                    post.ratings.take(5)
+                }
+                val scoreSummary = remember(post.ratings) {
+                    post.ratings
+                        .groupBy { it.creditName }
+                        .entries
+                        .mapNotNull { (name, list) ->
+                            val sum = list.sumOf { it.scoreDelta.toIntOrNull() ?: 0 }
+                            if (sum == 0) null else "$name ${if (sum > 0) "+$sum" else "$sum"}"
+                        }
+                        .joinToString(" · ")
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.surfaceRaised)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.ThumbUp,
+                            contentDescription = null,
+                            tint = colors.inkSecondary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "评分 (${post.ratings.size})",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.inkSecondary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (scoreSummary.isNotBlank()) {
+                            MonoStatText(text = scoreSummary, color = colors.warning)
+                        }
+                    }
+                    VefansHairline()
+                    visibleRatings.forEachIndexed { idx, rating ->
+                        val isNegative = rating.scoreDelta.startsWith("-")
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            VefansAvatar(
+                                avatarUrl = rating.avatarUrl,
+                                name = rating.rater,
+                                size = 22.dp
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = rating.rater,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        color = colors.inkPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    MonoStatText(
+                                        text = "${rating.creditName} ${rating.scoreDelta}",
+                                        color = if (isNegative) colors.danger else colors.warning
+                                    )
+                                }
+                                if (rating.reason.isNotBlank() || rating.time.isNotBlank()) {
+                                    Spacer(Modifier.height(2.dp))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = rating.reason,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.inkSecondary,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        if (rating.time.isNotBlank()) {
+                                            Spacer(Modifier.width(8.dp))
+                                            Text(
+                                                text = rating.time,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = colors.inkMuted
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (idx < visibleRatings.lastIndex) {
+                            VefansHairline(modifier = Modifier.padding(horizontal = 12.dp))
+                        }
+                    }
+                    if (post.ratings.size > 5) {
+                        VefansHairline()
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { ratingsExpanded = !ratingsExpanded }
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (ratingsExpanded) "收起评分" else "展开其余 ${post.ratings.size - 5} 条评分",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.inkMuted
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Flat Attachments Section (no nested boxes)
+            if (post.attachments.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    VefansHairline()
+                    Spacer(Modifier.height(6.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Outlined.AttachFile, null, tint = colors.inkMuted, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = "附件 (${post.attachments.size})",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.inkMuted
+                        )
+                    }
+                    post.attachments.forEach { attach ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    if (attach.needsPurchase && !attach.buyUrl.isNullOrBlank()) {
+                                        onBuyPaid(attach.buyUrl, attach.priceText ?: "付费附件")
+                                    } else if (attach.isImage) {
+                                        onImageClick(attach.downloadUrl)
+                                    } else {
+                                        onDownloadAttachment(attach)
+                                    }
+                                }
+                                .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = attach.fileName,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = colors.link,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (attach.sizeText.isNotBlank()) MonoStatText(attach.sizeText)
+                                    if (attach.downloadsText.isNotBlank()) MonoStatText(attach.downloadsText)
+                                    attach.priceText?.let {
+                                        Text("售价 $it", style = MaterialTheme.typography.labelSmall, color = colors.warning)
+                                    }
+                                }
+                            }
+                            Icon(
+                                imageVector = if (attach.needsPurchase) Icons.Outlined.ShoppingCart else Icons.Outlined.Download,
+                                contentDescription = if (attach.needsPurchase) "购买" else "下载",
+                                tint = if (attach.needsPurchase) colors.warning else colors.inkPrimary,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            post.deviceTag?.takeIf { it.isNotBlank() }?.let { dev ->
+                Text(
+                    text = dev,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.inkMuted
+                )
+            }
+
+            // Clear per-floor action bar: @TA / 引用 / 回复
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FloorActionButton(
+                    icon = Icons.Outlined.AlternateEmail,
+                    label = "@TA",
+                    onClick = onMentionAuthor
+                )
+                Spacer(Modifier.width(12.dp))
+                FloorActionButton(
+                    icon = Icons.Outlined.FormatQuote,
+                    label = "引用",
+                    onClick = onQuote
+                )
+                Spacer(Modifier.width(12.dp))
+                FloorActionButton(
+                    icon = Icons.AutoMirrored.Outlined.Reply,
+                    label = "回复",
+                    onClick = onReplyFloor
+                )
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        }
+    }
+}
+
+@Composable
+private fun FloorActionButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    onClick: () -> Unit
+) {
+    val colors = VefansTheme.colors
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(4.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = colors.inkSecondary,
+            modifier = Modifier.size(15.dp)
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = colors.inkSecondary
+        )
+    }
+}
+
+private fun queryDisplayName(context: android.content.Context, uri: Uri): String? {
+    return context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+        if (c.moveToFirst()) c.getString(0) else null
+    }
+}
+
+@Composable
+private fun RichSpansText(
+    spans: List<RichSpan>,
+    alignment: TextAlignMode,
+    defaultColor: Color,
+    preserveLightColorsOnDarkBg: Boolean,
+    onLinkClick: (String) -> Unit
+) {
+    val colors = VefansTheme.colors
+    val baseStyle = MaterialTheme.typography.bodyLarge
+    val baseFontSizeSp = baseStyle.fontSize.value
+    val context = LocalContext.current
+
+    val inlineContentMap = remember(spans) {
+        val map = mutableMapOf<String, InlineTextContent>()
+        spans.forEachIndexed { idx, s ->
+            if (!s.smileyUrl.isNullOrBlank()) {
+                val id = "smiley_$idx"
+                map[id] = InlineTextContent(
+                    placeholder = Placeholder(
+                        width = 22.sp,
+                        height = 22.sp,
+                        placeholderVerticalAlign = PlaceholderVerticalAlign.Center
+                    )
+                ) {
+                    val req = remember(s.smileyUrl) {
+                        ImageRequest.Builder(context)
+                            .data(s.smileyUrl)
+                            .size(64, 64)
+                            .precision(Precision.INEXACT)
+                            .build()
+                    }
+                    AsyncImage(
+                        model = req,
+                        contentDescription = "表情",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            }
+        }
+        map
+    }
+
+    val annotated: AnnotatedString = remember(spans, defaultColor, colors.isDark, baseFontSizeSp, preserveLightColorsOnDarkBg) {
+        buildAnnotatedString {
+            spans.forEachIndexed { idx, span ->
+                if (!span.smileyUrl.isNullOrBlank()) {
+                    appendInlineContent("smiley_$idx", "[表情]")
+                } else if (span.text.isNotEmpty()) {
+                    val resolvedColor = resolveReadableColor(
+                        hex = span.colorHex,
+                        fallback = if (span.linkUrl != null) colors.link else defaultColor,
+                        isDarkSurface = colors.isDark || preserveLightColorsOnDarkBg
+                    )
+                    val decorations = buildList {
+                        if (span.underline || span.linkUrl != null) add(TextDecoration.Underline)
+                        if (span.strikethrough) add(TextDecoration.LineThrough)
+                    }
+                    val decoration = when (decorations.size) {
+                        0 -> null
+                        1 -> decorations[0]
+                        else -> TextDecoration.combine(decorations)
+                    }
+                    val spanStyle = SpanStyle(
+                        color = resolvedColor,
+                        fontWeight = if (span.bold) FontWeight.Bold else null,
+                        fontStyle = if (span.italic) FontStyle.Italic else null,
+                        textDecoration = decoration,
+                        fontSize = if (span.fontScale != 1.0f) (baseFontSizeSp * span.fontScale).sp else baseStyle.fontSize
+                    )
+                    val url = span.linkUrl
+                    if (url != null) {
+                        withLink(
+                            LinkAnnotation.Clickable(
+                                tag = url,
+                                styles = TextLinkStyles(style = spanStyle),
+                                linkInteractionListener = { onLinkClick(url) }
+                            )
+                        ) {
+                            append(span.text)
+                        }
+                    } else {
+                        withStyle(spanStyle) {
+                            append(span.text)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val textAlign = when (alignment) {
+        TextAlignMode.START -> TextAlign.Start
+        TextAlignMode.CENTER -> TextAlign.Center
+        TextAlignMode.END -> TextAlign.End
+    }
+
+    Text(
+        text = annotated,
+        inlineContent = inlineContentMap,
+        style = baseStyle.copy(textAlign = textAlign),
+        color = defaultColor,
+        modifier = Modifier.fillMaxWidth()
+    )
+}
+
+private fun resolveReadableColor(hex: String?, fallback: Color, isDarkSurface: Boolean): Color {
+    if (hex.isNullOrBlank()) return fallback
+    val parsed = runCatching { Color(android.graphics.Color.parseColor(hex)) }.getOrNull() ?: return fallback
+    val lum = 0.299f * parsed.red + 0.587f * parsed.green + 0.114f * parsed.blue
+    return when {
+        !isDarkSurface && lum > 0.84f -> fallback
+        isDarkSurface && lum < 0.18f -> fallback
+        else -> parsed
+    }
+}
+
+@Composable
+private fun FastThreadImage(
+    url: String,
+    caption: String?,
+    cornerRadius: androidx.compose.ui.unit.Dp,
+    onClick: () -> Unit
+) {
+    val colors = VefansTheme.colors
+    val context = LocalContext.current
+    var retryKey by remember(url) { mutableIntStateOf(0) }
+
+    val request = remember(url, retryKey) {
+        ImageRequest.Builder(context)
+            .data(url)
+            .size(960, 960)
+            .precision(Precision.INEXACT)
+            .build()
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        SubcomposeAsyncImage(
+            model = request,
+            contentDescription = caption ?: "帖子图片",
+            contentScale = ContentScale.FillWidth,
+            loading = {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(170.dp)
+                        .clip(RoundedCornerShape(cornerRadius))
+                        .background(colors.surfaceRaised),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = colors.inkMuted
+                        )
+                        Text("图片加载中...", style = MaterialTheme.typography.labelMedium, color = colors.inkMuted)
+                    }
+                }
+            },
+            error = {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(92.dp)
+                        .clip(RoundedCornerShape(cornerRadius))
+                        .background(colors.surfaceRaised)
+                        .clickable { retryKey += 1 },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(Icons.Outlined.BrokenImage, null, tint = colors.danger, modifier = Modifier.size(18.dp))
+                        Text("图片加载失败，点击重试", style = MaterialTheme.typography.labelMedium, color = colors.inkMuted)
+                    }
+                }
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 100.dp, max = 460.dp)
+                .clip(RoundedCornerShape(cornerRadius))
+                .background(colors.surface)
+                .clickable(onClick = onClick)
+        )
+        if (!caption.isNullOrBlank()) {
+            Text(
+                text = caption,
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.inkMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}

@@ -1,0 +1,367 @@
+package com.vefans.pocket.ui.components
+
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.Bitmap
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.view.WindowManager
+import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Hd
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.graphics.drawable.toBitmap
+import coil.Coil
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import coil.request.SuccessResult
+import coil.size.Precision
+import coil.size.Size
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * Resolves the highest-resolution original URL for a Discuz! / Vefans image URL
+ * (strips `.thumb.jpg` suffix and ensures `nothumb=yes` on attachment.php links).
+ */
+fun resolveOriginalImageUrl(url: String): String {
+    var out = url.trim()
+    out = out.replace(Regex("""\.thumb\.(jpe?g|png|gif|webp)(\?.*)?$""", RegexOption.IGNORE_CASE)) { m ->
+        m.groupValues[2]
+    }
+    if ((out.contains("attachment.php", true) || out.contains("attachment.html", true)) && !out.contains("nothumb=", true)) {
+        out = out.replace(Regex("""[&?]thumb=(1|yes|true)""", RegexOption.IGNORE_CASE), "")
+        out = if (out.contains("?")) "$out&nothumb=yes" else "$out?nothumb=yes"
+    }
+    return out
+}
+
+@Composable
+fun ImageLightboxDialog(
+    images: List<String>,
+    initialIndex: Int,
+    originalUrls: List<String>? = null,
+    onDismiss: () -> Unit
+) {
+    if (images.isEmpty()) return
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val pagerState = rememberPagerState(
+        initialPage = initialIndex.coerceIn(0, images.lastIndex),
+        pageCount = { images.size }
+    )
+    var saving by remember { mutableStateOf(false) }
+
+    // Per-page original image state: true = user requested full lossless original
+    val originalRequested = remember(images) { mutableStateMapOf<Int, Boolean>() }
+    val originalLoading = remember(images) { mutableStateMapOf<Int, Boolean>() }
+    val originalResolution = remember(images) { mutableStateMapOf<Int, String>() }
+
+    fun getOriginalUrl(page: Int): String {
+        val explicit = originalUrls?.getOrNull(page)?.takeIf { it.isNotBlank() }
+        return resolveOriginalImageUrl(explicit ?: images[page])
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+        SideEffect {
+            dialogWindow?.setLayout(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT
+            )
+            dialogWindow?.setDimAmount(1f)
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+                .systemBarsPadding()
+        ) {
+            HorizontalPager(
+                state = pagerState,
+                modifier = Modifier.fillMaxSize()
+            ) { page ->
+                var scale by remember(page) { mutableFloatStateOf(1f) }
+                var offset by remember(page) { mutableStateOf(Offset.Zero) }
+                val useOriginal = originalRequested[page] == true
+                val targetUrl = if (useOriginal) getOriginalUrl(page) else images[page]
+
+                val request = remember(targetUrl, useOriginal) {
+                    ImageRequest.Builder(context)
+                        .data(targetUrl)
+                        .allowRgb565(false)
+                        .apply {
+                            if (useOriginal) {
+                                size(Size.ORIGINAL)
+                                precision(Precision.EXACT)
+                                memoryCacheKey("orig:$targetUrl")
+                            } else {
+                                size(2048, 2048)
+                                precision(Precision.INEXACT)
+                                memoryCacheKey("hd:$targetUrl")
+                            }
+                        }
+                        .build()
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(page) {
+                            detectTapGestures(
+                                onDoubleTap = {
+                                    if (scale > 1.1f) {
+                                        scale = 1f
+                                        offset = Offset.Zero
+                                    } else {
+                                        scale = 2.5f
+                                    }
+                                }
+                            )
+                        }
+                        .pointerInput(page) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val pointerCount = event.changes.count { it.pressed }
+                                    val zoom = event.calculateZoom()
+                                    val pan = event.calculatePan()
+                                    if (pointerCount >= 2 || scale > 1.02f) {
+                                        val newScale = (scale * zoom).coerceIn(1f, 6f)
+                                        scale = newScale
+                                        offset = if (newScale > 1.02f) {
+                                            offset + pan
+                                        } else {
+                                            Offset.Zero
+                                        }
+                                        event.changes.forEach { change ->
+                                            if (change.positionChanged()) change.consume()
+                                        }
+                                    }
+                                } while (event.changes.any { it.pressed })
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    AsyncImage(
+                        model = request,
+                        contentDescription = "图片 ${page + 1}",
+                        contentScale = ContentScale.Fit,
+                        onLoading = {
+                            if (useOriginal) originalLoading[page] = true
+                        },
+                        onSuccess = { state ->
+                            if (useOriginal) {
+                                originalLoading[page] = false
+                                val d = state.result.drawable
+                                if (d.intrinsicWidth > 0 && d.intrinsicHeight > 0) {
+                                    originalResolution[page] = "${d.intrinsicWidth}×${d.intrinsicHeight}"
+                                } else {
+                                    originalResolution[page] = "已加载"
+                                }
+                            }
+                        },
+                        onError = {
+                            if (useOriginal) {
+                                originalLoading[page] = false
+                                Toast.makeText(context, "原图加载失败，请重试", Toast.LENGTH_SHORT).show()
+                                originalRequested[page] = false
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer(
+                                scaleX = scale,
+                                scaleY = scale,
+                                translationX = offset.x,
+                                translationY = offset.y
+                            )
+                    )
+                }
+            }
+
+            // Top overlay bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.TopCenter)
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Outlined.Close, contentDescription = "关闭", tint = Color.White)
+                }
+                Text(
+                    text = "${pagerState.currentPage + 1} / ${images.size}",
+                    color = Color.White,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 14.sp
+                )
+                IconButton(
+                    enabled = !saving,
+                    onClick = {
+                        val url = getOriginalUrl(pagerState.currentPage)
+                        scope.launch {
+                            saving = true
+                            val ok = saveImageToGallery(context, url)
+                            Toast.makeText(
+                                context,
+                                if (ok) "原图已保存到相册 (Pictures/Vefans)" else "保存图片失败",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            saving = false
+                        }
+                    }
+                ) {
+                    Icon(Icons.Outlined.Download, contentDescription = "保存原图", tint = Color.White)
+                }
+            }
+
+            // Bottom overlay bar: View Original Image button
+            val curPage = pagerState.currentPage
+            val isOrigRequested = originalRequested[curPage] == true
+            val isOrigLoading = originalLoading[curPage] == true
+            val origRes = originalResolution[curPage]
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 16.dp, vertical = 22.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = Color.Black.copy(alpha = 0.72f),
+                    border = BorderStroke(0.75.dp, Color.White.copy(alpha = 0.32f)),
+                    modifier = Modifier.clickable(enabled = !isOrigRequested && !isOrigLoading) {
+                        originalLoading[curPage] = true
+                        originalRequested[curPage] = true
+                    }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (isOrigLoading) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 1.8.dp,
+                                color = Color.White
+                            )
+                            Spacer(Modifier.width(7.dp))
+                            Text("加载原图中...", color = Color.White, fontSize = 13.sp)
+                        } else if (isOrigRequested && origRes != null) {
+                            Icon(Icons.Outlined.Hd, null, tint = Color.White, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "原图 $origRes",
+                                color = Color.White.copy(alpha = 0.9f),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.5.sp
+                            )
+                        } else {
+                            Icon(Icons.Outlined.Hd, null, tint = Color.White, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("查看原图", color = Color.White, fontSize = 13.sp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private suspend fun saveImageToGallery(context: Context, imageUrl: String): Boolean = withContext(Dispatchers.IO) {
+    runCatching {
+        val loader = Coil.imageLoader(context)
+        val req = ImageRequest.Builder(context)
+            .data(imageUrl)
+            .size(Size.ORIGINAL)
+            .precision(Precision.EXACT)
+            .allowRgb565(false)
+            .allowHardware(false)
+            .build()
+        val result = loader.execute(req) as? SuccessResult ?: return@runCatching false
+        val bitmap = result.drawable.toBitmap()
+
+        val fileName = "vefans_${System.currentTimeMillis()}.jpg"
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Vefans")
+            }
+        }
+        val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: return@runCatching false
+        context.contentResolver.openOutputStream(uri)?.use { out ->
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)
+        }
+        true
+    }.getOrDefault(false)
+}

@@ -1,0 +1,2161 @@
+package com.vefans.pocket.data.parser
+
+import com.vefans.pocket.data.model.AttachmentItem
+import com.vefans.pocket.data.model.AuthSession
+import com.vefans.pocket.data.model.BoardCategory
+import com.vefans.pocket.data.model.BoardItem
+import com.vefans.pocket.data.model.ChatMessage
+import com.vefans.pocket.data.model.ChatRoomState
+import com.vefans.pocket.data.model.ForumPageData
+import com.vefans.pocket.data.model.ForumSmileyItem
+import com.vefans.pocket.data.model.InlineLink
+import com.vefans.pocket.data.model.LoginFormState
+import com.vefans.pocket.data.model.NewThreadFormMeta
+import com.vefans.pocket.data.model.PmItem
+import com.vefans.pocket.data.model.PortalData
+import com.vefans.pocket.data.model.PortalHighlightItem
+import com.vefans.pocket.data.model.PortalPushItem
+import com.vefans.pocket.data.model.PostContentBlock
+import com.vefans.pocket.data.model.PostItem
+import com.vefans.pocket.data.model.PostRatingItem
+import com.vefans.pocket.data.model.RichSpan
+import com.vefans.pocket.data.model.SearchPageData
+import com.vefans.pocket.data.model.SearchResultItem
+import com.vefans.pocket.data.model.SmiliesAjaxPage
+import com.vefans.pocket.data.model.TextAlignMode
+import com.vefans.pocket.data.model.ThreadDetailData
+import com.vefans.pocket.data.model.ThreadSummary
+import com.vefans.pocket.data.model.ThreadTypeFilter
+import com.vefans.pocket.data.model.UserMedal
+import com.vefans.pocket.data.model.UserThreadRecord
+import com.vefans.pocket.data.model.VerifiedModBadge
+import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
+import org.jsoup.nodes.TextNode
+
+class VefansHtmlParser(
+    private val resolveUrl: (String) -> String
+) {
+    private val tidRegex = Regex("""tid=(\d+)""")
+    private val fidRegex = Regex("""fid=(\d+)""")
+    private val gidRegex = Regex("""gid=(\d+)""")
+    private val uidRegex = Regex("""uid=(\d+)""")
+    private val aidRegex = Regex("""aid=([a-zA-Z0-9_%+=/]+)""")
+    private val typeIdRegex = Regex("""typeid=(\d+)""")
+    private val pageRegex = Regex("""page=(\d+)""")
+    private val formHashRegex = Regex("""formhash=([a-zA-Z0-9]+)""")
+    private val imageExtRegex = Regex("""\.(jpe?g|png|gif|webp|bmp)(\?.*)?$""", RegexOption.IGNORE_CASE)
+    private val stripHeavyBlocksRegex = Regex("""<(script|style)\b[^>]*>.*?</\1>|<!--.*?-->""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+
+    /**
+     * Strips bulky inline CSS/JS/comments (40-60% of Discuz! HTML) before Jsoup parsing
+     * so parsing 250KB+ threads finishes in ~15-30ms instead of 300ms+.
+     */
+    private fun parseCleanDoc(html: String): Document {
+        val slim = if (html.length > 40_000) stripHeavyBlocksRegex.replace(html, "") else html
+        return Jsoup.parse(slim)
+    }
+
+    fun extractTid(url: String?): String? = url?.let { tidRegex.find(it)?.groupValues?.getOrNull(1) }
+    fun extractFid(url: String?): String? = url?.let { fidRegex.find(it)?.groupValues?.getOrNull(1) }
+    fun extractUid(url: String?): String? = url?.let { uidRegex.find(it)?.groupValues?.getOrNull(1) }
+
+    fun extractFormHash(doc: Document): String? {
+        doc.selectFirst("input[name=formhash]")?.attr("value")?.takeIf { it.isNotBlank() }?.let { return it }
+        doc.select("a[href*=formhash=]").firstOrNull()?.attr("href")?.let { href ->
+            formHashRegex.find(href)?.groupValues?.getOrNull(1)?.let { return it }
+        }
+        return null
+    }
+
+    private fun isValidUsername(raw: String?): Boolean {
+        val t = raw?.trim().orEmpty()
+        if (t.isBlank() || t.length > 48) return false
+        val lower = t.lowercase()
+        if (lower.startsWith("http://") || lower.startsWith("https://") || lower.startsWith("www.")) return false
+        if (lower.contains("space.php") || lower.contains("space.html")) return false
+        val forbidden = setOf(
+            "空间首页", "空間首頁", "文集", "登录", "登錄", "退出", "游客", "遊客", "注册", "註冊",
+            "個人空間", "个人空间", "个人资料", "個人資料", "个人信息", "個人信息",
+            "控制面板", "个人中心", "個人中心", "基本资料", "基本資料", "编辑资料", "編輯資料",
+            "我的积分", "我的積分", "短消息", "好友列表", "我的话题", "我的話題"
+        )
+        if (t in forbidden) return false
+        return true
+    }
+
+    private fun extractSpaceAvatarUrl(doc: Document): String? {
+        fun isUsableAvatarSrc(src: String): Boolean {
+            val l = src.trim().lowercase()
+            if (l.isBlank()) return false
+            if (l.contains("mspace/") || l.contains("sendmail.gif") || l.contains("buddy.gif")) return false
+            if (l.contains("images/common/") || l.contains("images/smilies/") || l.contains("attachicons/")) return false
+            return true
+        }
+        val selectors = listOf(
+            "#module_userinfo .info img",
+            "#module_userinfo a[href*=viewpro] img",
+            "div.avatar img",
+            "td.postauthor img[src*=customavatars]",
+            "img[src*=customavatars]",
+            "img.pic",
+            "img[src*=avatar]"
+        )
+        for (sel in selectors) {
+            val match = doc.select(sel).firstOrNull { img ->
+                val src = img.attr("data-src").ifBlank { img.attr("src") }
+                isUsableAvatarSrc(src)
+            }
+            if (match != null) {
+                val raw = match.attr("data-src").ifBlank { match.attr("src") }.trim()
+                if (raw.isNotBlank()) return resolveUrl(raw)
+            }
+        }
+        return null
+    }
+
+    fun parseCurrentSession(doc: Document): AuthSession? {
+        // Logged-in Discuz! pages show logout link instead of guest login form
+        val hasLogout = doc.select("a[href*=action=logout]").isNotEmpty()
+        if (!hasLogout) return null
+
+        // Query in strict priority order so DOM-earlier spaceurl links never shadow the real user link
+        val priorityLinkSelectors = listOf(
+            "#menu cite a[href*=space]",
+            "#umenu cite a[href*=space]",
+            ".umenu cite a[href*=space]",
+            "#header cite a[href*=space]",
+            "#userinfo cite a[href*=space]",
+            "#userinfo a[href*=space]",
+            "#menu_top a[href*=space]"
+        )
+        var userLink: Element? = null
+        for (sel in priorityLinkSelectors) {
+            val candidate = doc.select(sel).firstOrNull { a ->
+                !a.hasClass("spaceurl") && a.closest(".headerurl") == null && isValidUsername(a.text())
+            }
+            if (candidate != null) {
+                userLink = candidate
+                break
+            }
+        }
+        if (userLink == null) {
+            userLink = doc.select("a[href*=space.php?uid=], a[href*=space.html?uid=]").firstOrNull { a ->
+                !a.hasClass("spaceurl") && a.closest(".headerurl") == null && isValidUsername(a.text())
+            }
+        }
+
+        val username = userLink?.text()?.trim()?.takeIf(::isValidUsername)
+            ?: doc.selectFirst("#menu cite, #umenu cite, #userinfo cite")?.text()?.trim()?.takeIf(::isValidUsername)
+            ?: doc.selectFirst("#module_userinfo .username, #module_userinfo div.username")?.text()?.trim()?.takeIf(::isValidUsername)
+            ?: return null
+
+        val uid = extractUid(userLink?.attr("href"))
+            ?: doc.selectFirst("#menu a[href*=uid=], #umenu a[href*=uid=], #userinfo a[href*=uid=], #menu_top a[href*=uid=]")
+                ?.attr("href")?.let(::extractUid)
+
+        val unreadPm = doc.select("a[href*=pm.php], a[href*=pm.html], a[href*=box.php]")
+            .firstOrNull { it.text().contains("新") || it.hasClass("new") }
+            ?.text()
+            ?.let { Regex("""\d+""").find(it)?.value?.toIntOrNull() }
+            ?: 0
+
+        return AuthSession(
+            username = username,
+            uid = uid,
+            unreadPmCount = unreadPm
+        )
+    }
+
+    fun parsePortal(html: String): PortalData {
+        val doc = parseCleanDoc(html)
+        val session = parseCurrentSession(doc)
+        val formHash = extractFormHash(doc)
+
+        // 0. Parse 版主即时推送 4 featured cards (`#plugin-view-1 .card-content`)
+        val moderatorPushes = doc.select("#plugin-view-1 .card-content, .card-item .card-content").mapNotNull { card ->
+            val link = card.selectFirst("a[href]") ?: return@mapNotNull null
+            val rawHref = link.attr("href").trim()
+            if (rawHref.isBlank()) return@mapNotNull null
+            val resolvedUrl = resolveUrl(rawHref)
+            val tid = extractTid(rawHref)
+            val title = card.selectFirst("p")?.text()?.trim()?.takeIf { it.isNotBlank() }
+                ?: link.text().trim()
+            if (title.isBlank()) return@mapNotNull null
+            val rawImg = card.selectFirst("img")?.let { img ->
+                img.attr("data-src").ifBlank { img.attr("src") }.trim()
+            }.orEmpty()
+            val imageUrl = if (rawImg.isNotBlank()) resolveUrl(rawImg) else ""
+            PortalPushItem(
+                tid = tid,
+                url = resolvedUrl,
+                title = title,
+                imageUrl = imageUrl
+            )
+        }.distinctBy { it.tid ?: it.url }
+
+        // 1. Parse #toplist 3 thread columns (最新文章, 最新评论, 热门)
+        val topRow = doc.selectFirst("#toplist tr#category_HS, #toplist tr[summary=categoryHS]")
+        val topCells = topRow?.select("> td") ?: emptyList()
+
+        fun parseTopColumn(cell: Element?): List<PortalHighlightItem> {
+            if (cell == null) return emptyList()
+            return cell.select("a[href*=viewthread]").mapNotNull { link ->
+                val tid = extractTid(link.attr("href")) ?: return@mapNotNull null
+                val tooltip = link.attr("title")
+                val fullTitle = Regex("""主题标题:\s*(.+)""").find(tooltip)?.groupValues?.getOrNull(1)?.trim()
+                    ?: link.text().trim()
+                if (fullTitle.isBlank()) return@mapNotNull null
+
+                val forumName = Regex("""所在论坛:\s*(.+)""").find(tooltip)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                val author = Regex("""主题作者:\s*(.+)""").find(tooltip)?.groupValues?.getOrNull(1)?.trim()
+                    ?: link.parent()?.selectFirst("span.fifthhome a")?.text()?.trim()?.removeSurrounding("[", "]").orEmpty()
+                val publishTime = Regex("""发表时间:\s*(.+)""").find(tooltip)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                val views = Regex("""浏览次数:\s*(\d+)""").find(tooltip)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                val replies = Regex("""回复次数:\s*(\d+)""").find(tooltip)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                val lastPostTime = Regex("""最后回复:\s*(.+)""").find(tooltip)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+
+                PortalHighlightItem(
+                    tid = tid,
+                    title = fullTitle,
+                    author = author,
+                    forumName = forumName,
+                    publishTime = publishTime,
+                    views = views,
+                    replies = replies,
+                    lastPostTime = lastPostTime
+                )
+            }.distinctBy { it.tid }
+        }
+
+        // Columns: [0] shopx iframe, [1] 最新文章, [2] 最新评论, [3] 热门
+        val latestThreads = parseTopColumn(topCells.getOrNull(1))
+        val latestReplies = parseTopColumn(topCells.getOrNull(2))
+        val hotThreads = parseTopColumn(topCells.getOrNull(3))
+
+        // 2. Parse forum categories & boards
+        val categories = mutableListOf<BoardCategory>()
+        val categoryBoxes = doc.select("div.mainbox.forumlist[id^=category_]")
+        for (box in categoryBoxes) {
+            if (box.id() == "toplist") continue
+            val headerLink = box.selectFirst("h3 a[href*=gid=], h3 a")
+            val gid = gidRegex.find(headerLink?.attr("href").orEmpty())?.groupValues?.getOrNull(1)
+                ?: box.id().removePrefix("category_")
+            val catName = headerLink?.text()?.trim()?.removePrefix("»")?.trim()
+                ?: box.selectFirst("h3")?.text()?.trim()?.removePrefix("»")?.trim()
+                ?: continue
+
+            val moderators = box.select("span.headactions a[href*=space]").map { it.text().trim() }.filter { it.isNotBlank() }
+
+            val boards = mutableListOf<BoardItem>()
+            // Vefans uses <th width="50%"> cells per board (sometimes malformed attribute `width="50%"}` which Jsoup repairs cleanly!)
+            val boardCells = box.select("table th").filter { th ->
+                th.selectFirst("a[href*=forumdisplay]") != null
+            }
+            for (cell in boardCells) {
+                val titleLink = cell.selectFirst("h2 a[href*=forumdisplay]")
+                    ?: cell.select("a[href*=forumdisplay]").firstOrNull { it.text().isNotBlank() }
+                    ?: continue
+                val fid = extractFid(titleLink.attr("href")) ?: continue
+                val boardName = titleLink.text().trim()
+                if (boardName.isBlank()) continue
+
+                val todayRaw = cell.selectFirst("h2 em")?.text()?.trim().orEmpty()
+                val todayCount = Regex("""\d+""").find(todayRaw)?.value.orEmpty()
+
+                val iconImg = cell.selectFirst("img.iconabre, img[data-src], img[src*=pic/]")
+                val rawIcon = iconImg?.attr("data-src")?.takeIf { it.isNotBlank() }
+                    ?: iconImg?.attr("src")?.takeIf { it.isNotBlank() }
+                val iconUrl = rawIcon?.let { resolveUrl(it) }
+
+                val paragraphs = cell.select("p")
+                var desc = ""
+                var lastTitle = ""
+                var lastTid: String? = null
+                var lastAuthor = ""
+                for (p in paragraphs) {
+                    val pText = p.text().trim()
+                    if (pText.startsWith("最後發表") || pText.startsWith("最后发表")) {
+                        val lastLink = p.select("a[href*=redirect], a[href*=viewthread]")
+                            .firstOrNull { it.text().isNotBlank() }
+                        lastTitle = lastLink?.text()?.trim().orEmpty()
+                        lastTid = extractTid(lastLink?.attr("href"))
+                        lastAuthor = p.selectFirst("a[href*=space]")?.text()?.trim().orEmpty()
+                    } else if (desc.isBlank() && pText.isNotBlank() && !pText.startsWith("版主")) {
+                        desc = pText
+                    }
+                }
+
+                boards.add(
+                    BoardItem(
+                        fid = fid,
+                        name = boardName,
+                        description = desc,
+                        todayPosts = todayCount,
+                        iconUrl = iconUrl,
+                        lastPostTitle = lastTitle,
+                        lastPostTid = lastTid,
+                        lastPostAuthor = lastAuthor
+                    )
+                )
+            }
+
+            if (boards.isNotEmpty()) {
+                categories.add(
+                    BoardCategory(
+                        gid = gid,
+                        name = catName,
+                        moderators = moderators,
+                        boards = boards.distinctBy { it.fid }
+                    )
+                )
+            }
+        }
+
+        return PortalData(
+            moderatorPushes = moderatorPushes,
+            latestThreads = latestThreads,
+            latestReplies = latestReplies,
+            hotThreads = hotThreads,
+            categories = categories,
+            currentUser = session,
+            formHash = formHash
+        )
+    }
+
+    fun parseForum(html: String, fid: String, currentPage: Int): ForumPageData {
+        val doc = parseCleanDoc(html)
+        val formHash = extractFormHash(doc)
+
+        // Check Discuz! error/permission message box
+        val msgBox = doc.selectFirst("div.box.message p, div.alert_info, div.alert_error")
+        val hasThreadsOrSub = doc.select("tbody[id^=normalthread_], tbody[id^=stickthread_], table[id^=subforum_]").isNotEmpty()
+        if (!hasThreadsOrSub && msgBox != null) {
+            val msg = msgBox.text().trim()
+            if (msg.isNotBlank()) {
+                return ForumPageData(
+                    fid = fid,
+                    forumName = doc.title().substringBefore(" - ").trim().ifBlank { "板块 #$fid" },
+                    accessDeniedMessage = msg,
+                    formHash = formHash
+                )
+            }
+        }
+
+        val forumName = doc.selectFirst("#foruminfo #nav")?.ownText()?.replace("»", "")?.trim()?.takeIf { it.isNotBlank() }
+            ?: doc.title().substringBefore(" - ").trim().ifBlank { "板块 #$fid" }
+
+        // 1. Sub-forums
+        val subForums = mutableListOf<BoardItem>()
+        for (row in doc.select("table[id^=subforum_] tbody tr")) {
+            val link = row.selectFirst("h2 a[href*=forumdisplay]") ?: continue
+            val subFid = extractFid(link.attr("href")) ?: continue
+            val iconImg = row.selectFirst("img[data-src], img[src*=pic/]")
+            val rawIcon = iconImg?.attr("data-src")?.takeIf { it.isNotBlank() } ?: iconImg?.attr("src")
+            val today = Regex("""\d+""").find(row.selectFirst("h2 em")?.text().orEmpty())?.value.orEmpty()
+            val lastLink = row.select("td.lastpost a[href*=redirect], td.lastpost a[href*=viewthread]")
+                .firstOrNull { it.text().isNotBlank() }
+            val lastAuthor = row.selectFirst("td.lastpost a[href*=space]")?.text()?.trim().orEmpty()
+            subForums.add(
+                BoardItem(
+                    fid = subFid,
+                    name = link.text().trim(),
+                    todayPosts = today,
+                    iconUrl = rawIcon?.let(resolveUrl),
+                    lastPostTitle = lastLink?.text()?.trim().orEmpty(),
+                    lastPostTid = extractTid(lastLink?.attr("href")),
+                    lastPostAuthor = lastAuthor
+                )
+            )
+        }
+
+        // 2. Type filters
+        val typeFilters = doc.select("a[href*=filter=type][href*=typeid=]")
+            .mapNotNull { a ->
+                val typeId = typeIdRegex.find(a.attr("href"))?.groupValues?.getOrNull(1) ?: return@mapNotNull null
+                val name = a.text().trim().removeSurrounding("[", "]")
+                if (name.isBlank()) null else ThreadTypeFilter(typeId = typeId, name = name)
+            }
+            .distinctBy { it.typeId }
+
+        // 3. Threads
+        val threads = mutableListOf<ThreadSummary>()
+        val threadBodies = doc.select("tbody[id^=stickthread_], tbody[id^=normalthread_]")
+        for (tbody in threadBodies) {
+            val idAttr = tbody.id()
+            val isSticky = idAttr.startsWith("stickthread_")
+            val tid = idAttr.substringAfter("_").takeIf { it.all(Char::isDigit) }
+                ?: extractTid(tbody.selectFirst("a[href*=viewthread]")?.attr("href"))
+                ?: continue
+
+            val titleSpan = tbody.selectFirst("span[id=thread_$tid]") ?: tbody.selectFirst("th")
+            val titleLink = titleSpan?.select("a[href*=viewthread]")
+                ?.firstOrNull { !it.attr("href").contains("page=") || it.text().length > 3 }
+                ?: tbody.selectFirst("a[href*=viewthread]")
+                ?: continue
+            val title = titleLink.text().trim()
+            if (title.isBlank()) continue
+
+            val typeName = titleSpan?.selectFirst("em a[href*=typeid=], div.titlem a")?.text()?.trim()
+                ?.removeSurrounding("[", "]")
+
+            // Author + publish date (Vefans puts publish date in `<td class="author"> cite p`, fallback `td.author em`)
+            val authorCiteLink = tbody.selectFirst("th cite a[href*=space], td.author cite a[href*=space]")
+            val rawAuthorText = authorCiteLink?.text()?.trim().orEmpty()
+            val authorParts = rawAuthorText.split("・", "·")
+            val author = authorParts.firstOrNull()?.trim().orEmpty().ifBlank {
+                tbody.selectFirst("td.author a[href*=space]")?.text()?.trim().orEmpty()
+            }
+            val postDate = authorParts.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() }
+                ?: tbody.selectFirst("td.author cite p, td.author p, td.author em")?.text()?.trim()?.takeIf { it.isNotBlank() }
+                ?: Regex("""\d{4}-\d{1,2}-\d{1,2}""").find(tbody.selectFirst("td.author")?.text().orEmpty())?.value.orEmpty()
+            val authorUid = extractUid(authorCiteLink?.attr("href"))
+
+            // Replies / views
+            val repliesSpan = tbody.selectFirst("span.threadreplies")?.text()?.trim()
+            val (replies, views) = if (!repliesSpan.isNullOrBlank() && repliesSpan.contains("/")) {
+                val p = repliesSpan.split("/")
+                p[0].trim() to p.getOrElse(1) { "0" }.trim()
+            } else {
+                val numsTd = tbody.selectFirst("td.nums")
+                val r = numsTd?.selectFirst("strong")?.text()?.trim() ?: "0"
+                val v = numsTd?.selectFirst("em")?.text()?.trim() ?: "0"
+                r to v
+            }
+
+            val lastPostTd = tbody.selectFirst("td.lastpost")
+            val lastPostTime = lastPostTd?.selectFirst("em a, em")?.text()?.trim().orEmpty()
+            val lastPoster = lastPostTd?.selectFirst("cite a, cite")?.text()?.trim()?.removePrefix("by")?.trim().orEmpty()
+
+            val thHtml = tbody.selectFirst("th")?.html().orEmpty()
+            val stickyLabel = if (isSticky) {
+                when {
+                    thHtml.contains("pin_3", ignoreCase = true) || thHtml.contains("全局置顶") || thHtml.contains("全局置頂") -> "全局置顶"
+                    thHtml.contains("pin_2", ignoreCase = true) || thHtml.contains("分类置顶") || thHtml.contains("分類置頂") -> "分类置顶"
+                    else -> "本版置顶"
+                }
+            } else null
+            val isDigest = thHtml.contains("digest", ignoreCase = true) || thHtml.contains("精华") || thHtml.contains("精華")
+            val hasAttach = thHtml.contains("attach", ignoreCase = true) || thHtml.contains("附件")
+            val hasImage = thHtml.contains("image_s", ignoreCase = true) || thHtml.contains("图片附件")
+            val priceMatch = Regex("""售价\s*(\d+)|售價\s*(\d+)|\[(\d+)\s*模""").find(tbody.text())
+            val price = priceMatch?.groupValues?.drop(1)?.firstOrNull { it.isNotBlank() }
+
+            threads.add(
+                ThreadSummary(
+                    tid = tid,
+                    title = title,
+                    typeName = typeName,
+                    author = author.ifBlank { "匿名" },
+                    authorUid = authorUid,
+                    postDate = postDate,
+                    replies = replies,
+                    views = views,
+                    lastPoster = lastPoster,
+                    lastPostTime = lastPostTime,
+                    isSticky = isSticky,
+                    stickyLabel = stickyLabel,
+                    isDigest = isDigest,
+                    hasAttachment = hasAttach,
+                    hasImage = hasImage,
+                    price = price
+                )
+            )
+        }
+
+        val totalPages = parseTotalPages(doc, currentPage)
+
+        return ForumPageData(
+            fid = fid,
+            forumName = forumName,
+            subForums = subForums,
+            typeFilters = typeFilters,
+            threads = threads.distinctBy { it.tid },
+            currentPage = currentPage,
+            totalPages = totalPages,
+            formHash = formHash
+        )
+    }
+
+    fun parseThread(html: String, tid: String, currentPage: Int): ThreadDetailData {
+        val doc = parseCleanDoc(html)
+        val formHash = extractFormHash(doc)
+
+        val postTables = doc.select("table[id^=pid]")
+        if (postTables.isEmpty()) {
+            val msg = doc.selectFirst("div.box.message p, div.alert_info, div.alert_error")?.text()?.trim()
+            return ThreadDetailData(
+                tid = tid,
+                title = doc.title().substringBefore(" - ").trim().ifBlank { "主题 #$tid" },
+                accessDeniedMessage = msg ?: "未能读取该主题内容，可能需要登录或该帖已删除。",
+                formHash = formHash
+            )
+        }
+
+        val navLinks = doc.select("#foruminfo #nav a[href*=forumdisplay]")
+        val lastBoardLink = navLinks.lastOrNull()
+        val fid = extractFid(lastBoardLink?.attr("href")).orEmpty()
+        val forumName = lastBoardLink?.text()?.trim().orEmpty()
+
+        val title = doc.selectFirst("div.postmessage h2, #nav h1, div.mainbox.viewthread h1")?.text()?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?: doc.title().substringBefore(" - ").trim()
+
+        var threadAuthorUid: String? = null
+        val posts = mutableListOf<PostItem>()
+
+        for ((index, table) in postTables.withIndex()) {
+            val pid = table.id().removePrefix("pid")
+            val authorCell = table.selectFirst("td.postauthor")
+            val contentCell = table.selectFirst("td.postcontent") ?: continue
+
+            val authorLink = authorCell?.selectFirst("cite a[href*=space], cite a")
+            val author = authorLink?.text()?.trim().orEmpty().ifBlank { "匿名" }
+            val uid = extractUid(authorLink?.attr("href"))
+            if (currentPage == 1 && index == 0) {
+                threadAuthorUid = uid
+            }
+
+            val avatarRaw = authorCell?.selectFirst("div.avatar img, img.pic")?.attr("src")
+            val avatarUrl = avatarRaw?.takeIf { it.isNotBlank() }?.let(resolveUrl)
+
+            // 1. Parse desktop medals (正版用户/周年纪念勋章 in div.scrolling)
+            val medals = authorCell?.select("div.scrolling img")?.mapNotNull { img ->
+                val rawSrc = img.attr("data-src").ifBlank { img.attr("src") }.trim()
+                if (rawSrc.isBlank()) null else {
+                    val title = img.attr("title").ifBlank { img.attr("alt") }.trim().ifBlank { "社区勋章" }
+                    UserMedal(iconUrl = resolveUrl(rawSrc), title = title)
+                }
+            }.orEmpty().distinctBy { it.iconUrl }
+
+            // 2. Parse verified Mod shop badges (div.shop-verified-badge)
+            val verifiedBadges = authorCell?.select("div.shop-verified-badge")?.mapNotNull { badge ->
+                val link = badge.selectFirst("a")
+                val badgeTitle = badge.selectFirst(".badge-title")?.text()?.trim()
+                    ?: link?.attr("title")?.trim()
+                    ?: return@mapNotNull null
+                val style = badge.attr("style")
+                val bgUrl = Regex("""url\(['"]?([^'")]+)['"]?\)""").find(style)?.groupValues?.getOrNull(1)
+                    ?.let(resolveUrl)
+                val href = link?.attr("href")?.takeIf { it.isNotBlank() }?.let(resolveUrl)
+                VerifiedModBadge(title = badgeTitle, imageUrl = bgUrl, url = href)
+            }.orEmpty()
+
+            // 3. Parse desktop dl.profile stats (會員編號 / 帖子總數 / 下载积分 / 模载通汇 / 註冊日期)
+            val profileDl = authorCell?.selectFirst("dl.profile")
+            val authorStats = mutableListOf<Pair<String, String>>()
+            if (profileDl != null) {
+                val dts = profileDl.select("dt")
+                val dds = profileDl.select("dd")
+                for (i in 0 until minOf(dts.size, dds.size)) {
+                    val k = dts[i].text().replace("\u00A0", "").trim()
+                    val v = dds[i].text().replace("\u00A0", "").trim()
+                    if (k.isNotBlank() && v.isNotBlank()) {
+                        authorStats.add(k to v)
+                    }
+                }
+            }
+
+            // 4. Parse user group badge (e.g., 模载管理委员会 inside dl.profile > span)
+            val userGroup = profileDl?.select("> span")?.firstOrNull { it.text().trim().length in 2..20 }
+                ?.text()?.trim()
+                ?: authorCell?.selectFirst("p em, p.customstatus")?.text()?.trim().orEmpty()
+            val credits = authorStats.joinToString(" · ") { "${it.first}:${it.second}" }
+
+            val locationTag = authorCell?.select("span[style*=sticker.png]")?.firstOrNull()?.text()?.trim()
+
+            // Post info header
+            val postInfo = contentCell.selectFirst("div.postinfo")
+            val floorStrong = postInfo?.selectFirst("strong")?.text()?.trim().orEmpty()
+            val floorNum = Regex("""(\d+)""").find(floorStrong)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                ?: ((currentPage - 1) * 15 + index + 1)
+            val floorLabel = floorStrong.ifBlank { "#$floorNum" }
+
+            val postInfoText = postInfo?.text().orEmpty()
+            val postTime = Regex("""\d{4}-\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2}""").find(postInfoText)?.value.orEmpty()
+            val quoteUrl = postInfo?.selectFirst("a[href*=repquote=]")?.attr("href")?.let(resolveUrl)
+            val pmUrl = postInfo?.selectFirst("a[href*=box.php], a[href*=pm.php]")?.attr("href")?.let(resolveUrl)
+
+            val deviceTag = contentCell.selectFirst("p.systemshow")?.text()?.trim()
+
+            // Extract last edit info (`[ 本帖最後由 xxx 於 2026-2-7 19:22 編輯 ]` or `i.pstatus`)
+            val editPair = extractLastEditInfo(contentCell)
+            val lastEditInfo = editPair?.first
+            val lastEditTime = editPair?.second
+
+            // Parse message blocks
+            val messageDiv = contentCell.selectFirst("div[id=postmessage_$pid], div.t_msgfont")
+            val blocks = mutableListOf<PostContentBlock>()
+            if (messageDiv != null) {
+                parseMessageElement(messageDiv, tid, blocks)
+            }
+
+            // Strip duplicated inline `[ 本帖最後由 ... 編輯 ]` trailer from parsed text blocks if already extracted
+            if (lastEditInfo != null) {
+                stripTrailingEditStampFromBlocks(blocks)
+            }
+
+            // Also detect notice / pay / locked boxes outside postmessage_div
+            val lockedBoxes = contentCell.select("div.notice, div.locked, div.showhide, div.pay_info")
+            for (locked in lockedBoxes) {
+                if (messageDiv != null && locked.parents().contains(messageDiv)) continue
+                parseSpecialBlock(locked, tid, blocks)
+            }
+
+            // Parse post ratings / score awards (`<fieldset><div class="newrank">...`)
+            val ratings = parsePostRatings(contentCell)
+
+            // Parse attachments
+            val allAttachments = parseAttachments(contentCell, tid)
+
+            // Auto-expand all free image attachments directly into post blocks so attached photos show inline
+            val existingImgUrls = blocks.filterIsInstance<PostContentBlock.Image>().map { it.url }.toMutableSet()
+
+            // 1. Any direct <img> inside postattachlist (not already in postmessage)
+            contentCell.select("div.postattachlist img, dl.t_attachlist img").forEach { img ->
+                val raw = img.attr("file").ifBlank { img.attr("data-src") }.ifBlank { img.attr("src") }.trim()
+                if (raw.isNotBlank() &&
+                    !raw.contains("attachicons", true) &&
+                    !raw.contains("attachimg.gif", true) &&
+                    !raw.contains("images/common/", true)
+                ) {
+                    val resolved = resolveUrl(raw)
+                    if (existingImgUrls.add(resolved)) {
+                        val cap = img.attr("title").ifBlank { img.attr("alt") }.takeIf { it.isNotBlank() }
+                        blocks.add(PostContentBlock.Image(url = resolved, caption = cap))
+                    }
+                }
+            }
+
+            // 2. Link-only image attachments (e.g., <a href="attachment.php?aid=...">shot.png</a>)
+            val remainingAttachments = mutableListOf<AttachmentItem>()
+            for (attach in allAttachments) {
+                if (attach.isImage && !attach.needsPurchase) {
+                    val imgUrl = attach.previewImageUrl ?: attach.downloadUrl
+                    if (existingImgUrls.add(imgUrl)) {
+                        val cap = buildString {
+                            append(attach.fileName)
+                            if (attach.sizeText.isNotBlank()) append(" (${attach.sizeText})")
+                        }
+                        blocks.add(PostContentBlock.Image(url = imgUrl, caption = cap))
+                    }
+                } else {
+                    remainingAttachments.add(attach)
+                }
+            }
+
+            posts.add(
+                PostItem(
+                    pid = pid,
+                    floorNumber = floorNum,
+                    floorLabel = floorLabel,
+                    author = author,
+                    authorUid = uid,
+                    avatarUrl = avatarUrl,
+                    userGroup = userGroup,
+                    credits = credits,
+                    authorStats = authorStats,
+                    medals = medals,
+                    verifiedBadges = verifiedBadges,
+                    locationTag = locationTag,
+                    deviceTag = deviceTag,
+                    postTime = postTime,
+                    lastEditInfo = lastEditInfo,
+                    lastEditTime = lastEditTime,
+                    isAuthor = (uid != null && uid == threadAuthorUid) || (currentPage == 1 && index == 0),
+                    blocks = blocks,
+                    ratings = ratings,
+                    attachments = remainingAttachments,
+                    quoteUrl = quoteUrl,
+                    pmUrl = pmUrl
+                )
+            )
+        }
+
+        val totalPages = parseTotalPages(doc, currentPage)
+        val totalReplies = doc.selectFirst("div.pages em")?.text()?.trim()?.toIntOrNull() ?: posts.size
+        val quickReplyForm = doc.selectFirst("form#postform, form[action*=action=reply]")
+        val quickReplyAction = quickReplyForm?.attr("action")?.takeIf { it.isNotBlank() }?.let(resolveUrl)
+
+        return ThreadDetailData(
+            tid = tid,
+            fid = fid,
+            forumName = forumName,
+            title = title,
+            currentPage = currentPage,
+            totalPages = totalPages,
+            totalReplies = totalReplies,
+            authorUid = threadAuthorUid,
+            posts = posts,
+            formHash = formHash,
+            quickReplyAction = quickReplyAction
+        )
+    }
+
+    private data class InlineStyleState(
+        val bold: Boolean = false,
+        val italic: Boolean = false,
+        val underline: Boolean = false,
+        val strikethrough: Boolean = false,
+        val colorHex: String? = null,
+        val fontScale: Float = 1.0f,
+        val linkUrl: String? = null
+    )
+
+    private fun parseMessageElement(root: Element, tid: String, out: MutableList<PostContentBlock>) {
+        val spanBuffer = mutableListOf<RichSpan>()
+        var currentAlign = TextAlignMode.START
+
+        fun flushRichParagraph(
+            align: TextAlignMode = currentAlign,
+            bgImage: String? = null,
+            isBanner: Boolean = false
+        ) {
+            val cleaned = trimRichSpans(spanBuffer)
+            if (cleaned.isNotEmpty()) {
+                out.add(
+                    PostContentBlock.RichParagraph(
+                        spans = cleaned,
+                        alignment = align,
+                        backgroundImageUrl = bgImage,
+                        isBannerCard = isBanner
+                    )
+                )
+            }
+            spanBuffer.clear()
+        }
+
+        fun appendNewlineIfNeeded() {
+            val last = spanBuffer.lastOrNull()
+            if (last != null && !last.text.endsWith("\n")) {
+                spanBuffer.add(RichSpan(text = "\n"))
+            }
+        }
+
+        fun isHiddenNode(el: Element): Boolean {
+            val style = el.attr("style").replace(" ", "").lowercase()
+            if (style.contains("display:none") || style.contains("visibility:hidden")) return true
+            if (el.hasClass("t_attach") || el.id().startsWith("attach_") && el.id().endsWith("_menu")) return true
+            if (el.tagName().equals("span", true) && el.id().startsWith("attach_")) return true
+            return false
+        }
+
+        fun extractInlineStyle(el: Element, parent: InlineStyleState): InlineStyleState {
+            var s = parent
+            val tag = el.tagName().lowercase()
+            when (tag) {
+                "b", "strong" -> s = s.copy(bold = true)
+                "i", "em" -> s = s.copy(italic = true)
+                "u", "ins" -> s = s.copy(underline = true)
+                "s", "strike", "del" -> s = s.copy(strikethrough = true)
+                "h1" -> s = s.copy(bold = true, fontScale = 1.38f)
+                "h2" -> s = s.copy(bold = true, fontScale = 1.26f)
+                "h3" -> s = s.copy(bold = true, fontScale = 1.15f)
+                "h4" -> s = s.copy(bold = true, fontScale = 1.08f)
+                "font" -> {
+                    el.attr("color").trim().takeIf { it.isNotBlank() }?.let { c ->
+                        parseCssColorToHex(c)?.let { s = s.copy(colorHex = it) }
+                    }
+                    el.attr("size").trim().toIntOrNull()?.let { sz ->
+                        val scale = when {
+                            sz <= 1 -> 0.85f
+                            sz == 2 -> 0.94f
+                            sz == 3 -> 1.02f
+                            sz == 4 -> 1.16f
+                            sz == 5 -> 1.30f
+                            else -> 1.42f
+                        }
+                        s = s.copy(fontScale = scale)
+                    }
+                }
+            }
+
+            val styleAttr = el.attr("style")
+            if (styleAttr.isNotBlank()) {
+                if (Regex("""font-weight\s*:\s*(bold|[6-9]00)""", RegexOption.IGNORE_CASE).containsMatchIn(styleAttr)) {
+                    s = s.copy(bold = true)
+                }
+                if (Regex("""font-style\s*:\s*italic""", RegexOption.IGNORE_CASE).containsMatchIn(styleAttr)) {
+                    s = s.copy(italic = true)
+                }
+                if (Regex("""text-decoration[^;]*underline""", RegexOption.IGNORE_CASE).containsMatchIn(styleAttr)) {
+                    s = s.copy(underline = true)
+                }
+                if (Regex("""text-decoration[^;]*line-through""", RegexOption.IGNORE_CASE).containsMatchIn(styleAttr)) {
+                    s = s.copy(strikethrough = true)
+                }
+                Regex("""(?:^|;)\s*color\s*:\s*([^;]+)""", RegexOption.IGNORE_CASE).find(styleAttr)
+                    ?.groupValues?.getOrNull(1)?.trim()?.let { rawColor ->
+                        parseCssColorToHex(rawColor)?.let { s = s.copy(colorHex = it) }
+                    }
+                Regex("""font-size\s*:\s*([^;]+)""", RegexOption.IGNORE_CASE).find(styleAttr)
+                    ?.groupValues?.getOrNull(1)?.trim()?.lowercase()?.let { rawSize ->
+                        val scale = when {
+                            rawSize.contains("xx-large") -> 1.40f
+                            rawSize.contains("x-large") -> 1.28f
+                            rawSize.contains("large") -> 1.16f
+                            rawSize.contains("small") -> 0.90f
+                            else -> Regex("""(\d+(?:\.\d+)?)px""").find(rawSize)?.groupValues?.getOrNull(1)?.toFloatOrNull()?.let { px ->
+                                (px / 15f).coerceIn(0.85f, 1.45f)
+                            }
+                        }
+                        if (scale != null) s = s.copy(fontScale = scale)
+                    }
+            }
+            return s
+        }
+
+        fun extractAlignment(el: Element, fallback: TextAlignMode): TextAlignMode {
+            if (el.tagName().equals("center", true)) return TextAlignMode.CENTER
+            val alignAttr = el.attr("align").lowercase()
+            if (alignAttr == "center") return TextAlignMode.CENTER
+            if (alignAttr == "right") return TextAlignMode.END
+            val style = el.attr("style").lowercase()
+            return when {
+                style.contains("text-align:center") || style.contains("text-align: center") -> TextAlignMode.CENTER
+                style.contains("text-align:right") || style.contains("text-align: right") -> TextAlignMode.END
+                else -> fallback
+            }
+        }
+
+        fun walk(node: org.jsoup.nodes.Node, style: InlineStyleState) {
+            when (node) {
+                is TextNode -> {
+                    val t = node.text().replace("\u00A0", " ")
+                    if (t.isNotEmpty()) {
+                        spanBuffer.add(
+                            RichSpan(
+                                text = t,
+                                bold = style.bold,
+                                italic = style.italic,
+                                underline = style.underline,
+                                strikethrough = style.strikethrough,
+                                colorHex = style.colorHex,
+                                fontScale = style.fontScale,
+                                linkUrl = style.linkUrl
+                            )
+                        )
+                    }
+                }
+                is Element -> {
+                    val tag = node.tagName().lowercase()
+                    if (tag in setOf("script", "style", "noscript", "iframe", "svg", "button")) return
+                    if (isHiddenNode(node)) return
+
+                    // Real Discuz! code container (<div class="blockcode"><h5>原始碼:</h5><code>...</code></div> or <pre>)
+                    if (node.hasClass("blockcode") || tag == "pre" || (tag == "code" && (node.selectFirst("br") != null || node.wholeText().contains('\n') || node.text().length > 24))) {
+                        flushRichParagraph()
+                        val rawTitle = node.selectFirst("h5")?.text()?.replace("\u00A0", " ")?.trim()
+                            ?.trimEnd(':', '：')?.takeIf { it.isNotBlank() } ?: "代码"
+                        val normalizedTitle = when (rawTitle) {
+                            "原始碼", "原始码", "代码", "代碼" -> "代码"
+                            else -> rawTitle
+                        }
+                        val codeText = extractCodeBlockText(node)
+                        if (codeText.isNotBlank()) {
+                            out.add(PostContentBlock.CodeBlock(title = normalizedTitle, code = codeText))
+                        }
+                        return
+                    }
+
+                    // Real Discuz! quote container (<div class="quote"><h5>...</h5><blockquote>...</blockquote></div>)
+                    if (node.hasClass("quote") || (tag == "blockquote" && node.parent()?.hasClass("quote") != true)) {
+                        flushRichParagraph()
+                        val rawTitle = node.selectFirst("h5")?.text()?.replace("\u00A0", " ")?.trim()
+                            ?.trimEnd(':', '：').orEmpty()
+                        val qTitle = when {
+                            rawTitle.isBlank() || rawTitle == "引用框" -> "引用"
+                            else -> rawTitle
+                        }
+                        val qContainer = node.selectFirst("blockquote") ?: node
+                        val rawQuoteText = extractPreservedText(qContainer)
+                        val isStructured = rawQuoteText.contains('\t') ||
+                            Regex("""[ ]{3,}""").containsMatchIn(rawQuoteText) ||
+                            Regex("""(?m)^\[[^\]]+\]""").containsMatchIn(rawQuoteText)
+                        val qSpans = collectInlineSpans(qContainer, InlineStyleState(), preserveSpaces = isStructured)
+                        if (qSpans.isNotEmpty() || rawQuoteText.isNotBlank()) {
+                            out.add(
+                                PostContentBlock.Quote(
+                                    title = qTitle,
+                                    spans = if (qSpans.isNotEmpty()) qSpans else listOf(RichSpan(text = rawQuoteText)),
+                                    content = if (isStructured) rawQuoteText else qSpans.joinToString("") { it.text },
+                                    preserveFormatting = isStructured
+                                )
+                            )
+                        }
+                        return
+                    }
+
+                    // Real Discuz! content table (<table class="t_table">)
+                    if (tag == "table" && (node.hasClass("t_table") || node.select("tr").size >= 2)) {
+                        val rows = node.select("tr").mapNotNull { tr ->
+                            val cells = tr.select("> th, > td").map { it.text().replace("\u00A0", " ").trim() }
+                            if (cells.any { it.isNotBlank() }) cells else null
+                        }
+                        if (rows.size >= 2 && rows.any { it.size >= 2 }) {
+                            flushRichParagraph()
+                            out.add(PostContentBlock.Table(rows = rows))
+                            return
+                        }
+                    }
+
+                    // Special hidden / notice / unlocked / paid blocks (Discuz! 6 uses div.notice + div.rankbg!)
+                    if (node.hasClass("notice") || node.hasClass("locked") || node.hasClass("showhide") || node.hasClass("pay_info")) {
+                        flushRichParagraph()
+                        parseSpecialBlock(node, tid, out)
+                        return
+                    }
+
+                    // Styled banner container (e.g., <div style="background: url('history/rr.jpg') ...">)
+                    val nodeStyle = node.attr("style")
+                    val bgImgMatch = Regex("""background[^;]*url\(\s*['"&]*([^'")&]+)['"&]*\s*\)""", RegexOption.IGNORE_CASE).find(nodeStyle)
+                    if (tag == "div" && bgImgMatch != null && node.select("img:not([smilieid])").isEmpty()) {
+                        flushRichParagraph()
+                        val rawBg = bgImgMatch.groupValues[1].replace("&quot;", "").trim()
+                        val resolvedBg = resolveUrl(rawBg)
+                        val bannerSpans = collectInlineSpans(node, extractInlineStyle(node, style))
+                        if (bannerSpans.isNotEmpty()) {
+                            out.add(
+                                PostContentBlock.RichParagraph(
+                                    spans = bannerSpans,
+                                    alignment = extractAlignment(node, TextAlignMode.START),
+                                    backgroundImageUrl = resolvedBg,
+                                    isBannerCard = true
+                                )
+                            )
+                        }
+                        return
+                    }
+
+                    if (tag == "img") {
+                        val rawSrc = node.attr("file").ifBlank { node.attr("data-src") }.ifBlank { node.attr("src") }.trim()
+                        if (rawSrc.isBlank()) return
+                        // Ignore UI icons & attach hover icons
+                        if (rawSrc.contains("attachimg.gif", true) || rawSrc.contains("images/attachicons/", true)) return
+
+                        val resolved = resolveUrl(rawSrc)
+                        val isSmiley = node.hasAttr("smilieid") ||
+                            rawSrc.contains("smilies", ignoreCase = true) ||
+                            rawSrc.contains("images/common/", ignoreCase = true)
+                        if (isSmiley) {
+                            spanBuffer.add(RichSpan(text = "", smileyUrl = resolved))
+                        } else {
+                            flushRichParagraph()
+                            val caption = node.attr("title").ifBlank { node.attr("alt") }.takeIf { it.isNotBlank() }
+                            val zoomSrc = Regex("""zoom\(\s*this\s*,\s*['"]([^'"]+)['"]""")
+                                .find(node.attr("onclick"))?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+                            val parentHref = node.parent()?.takeIf { it.tagName().equals("a", true) }
+                                ?.attr("href")?.trim()?.takeIf {
+                                    it.isNotBlank() && (imageExtRegex.containsMatchIn(it) || it.contains("attachment.php", true))
+                                }
+                            val rawOriginal = zoomSrc ?: parentHref
+                            val resolvedOriginal = rawOriginal?.let(resolveUrl)
+                                ?: resolved.replace(Regex("""\.thumb\.(jpe?g|png|gif|webp)$""", RegexOption.IGNORE_CASE), "")
+                                    .takeIf { it != resolved }
+                            out.add(
+                                PostContentBlock.Image(
+                                    url = resolved,
+                                    caption = caption,
+                                    originalUrl = resolvedOriginal
+                                )
+                            )
+                        }
+                        return
+                    }
+
+                    if (tag == "a") {
+                        val href = node.attr("href").trim()
+                        val imgInside = node.selectFirst("img")
+                        if (imgInside != null && node.text().isBlank()) {
+                            walk(imgInside, style)
+                            return
+                        }
+                        val validHref = if (href.isNotBlank() && !href.startsWith("javascript:") && href != "#" && href != "###") {
+                            resolveUrl(href)
+                        } else null
+                        val linkStyle = extractInlineStyle(node, style).copy(
+                            linkUrl = validHref ?: style.linkUrl,
+                            underline = if (validHref != null) true else style.underline
+                        )
+                        for (child in node.childNodes()) {
+                            walk(child, linkStyle)
+                        }
+                        return
+                    }
+
+                    if (tag == "br") {
+                        spanBuffer.add(RichSpan(text = "\n"))
+                        return
+                    }
+
+                    if (tag == "hr") {
+                        flushRichParagraph()
+                        out.add(PostContentBlock.Divider())
+                        return
+                    }
+
+                    val nextStyle = extractInlineStyle(node, style)
+                    val nextAlign = extractAlignment(node, currentAlign)
+                    val isBlock = tag in setOf("p", "div", "li", "tr", "blockquote", "center", "h1", "h2", "h3", "h4", "h5", "h6")
+
+                    if (isBlock && nextAlign != currentAlign) {
+                        flushRichParagraph()
+                        val prevAlign = currentAlign
+                        currentAlign = nextAlign
+                        for (child in node.childNodes()) walk(child, nextStyle)
+                        flushRichParagraph(align = nextAlign)
+                        currentAlign = prevAlign
+                        return
+                    }
+
+                    if (tag == "li") {
+                        appendNewlineIfNeeded()
+                        spanBuffer.add(RichSpan(text = "• ", bold = true))
+                    } else if (isBlock) {
+                        appendNewlineIfNeeded()
+                    }
+
+                    for (child in node.childNodes()) {
+                        walk(child, nextStyle)
+                    }
+
+                    if (isBlock) {
+                        appendNewlineIfNeeded()
+                    }
+                }
+            }
+        }
+
+        walk(root, InlineStyleState())
+        flushRichParagraph()
+    }
+
+    private fun extractCodeBlockText(container: Element): String {
+        val clone = container.clone()
+        clone.select("h5, .headactions, script, style, button").remove()
+        val listItems = clone.select("ol > li")
+        if (listItems.isNotEmpty()) {
+            return listItems.joinToString("\n") { li ->
+                extractPreservedText(li).trimEnd('\n', '\r')
+            }.trim('\n', '\r')
+        }
+        val codeEl = clone.selectFirst("code, pre") ?: clone
+        return extractPreservedText(codeEl).trim('\n', '\r')
+    }
+
+    private fun extractPreservedText(container: Element): String {
+        val sb = StringBuilder()
+        fun walkRaw(n: org.jsoup.nodes.Node) {
+            when (n) {
+                is TextNode -> {
+                    sb.append(n.wholeText.replace("\u00A0", " ").replace("\r\n", "\n").replace("\r", "\n"))
+                }
+                is Element -> {
+                    val t = n.tagName().lowercase()
+                    if (t in setOf("script", "style", "noscript", "button")) return
+                    if (t == "br") {
+                        sb.append('\n')
+                        return
+                    }
+                    val isBlock = t in setOf("p", "div", "li", "tr")
+                    if (isBlock && sb.isNotEmpty() && sb.last() != '\n') sb.append('\n')
+                    for (c in n.childNodes()) walkRaw(c)
+                    if (isBlock && sb.isNotEmpty() && sb.last() != '\n') sb.append('\n')
+                }
+            }
+        }
+        walkRaw(container)
+        return sb.toString()
+            .replace(Regex("""\n{3,}"""), "\n\n")
+            .trim('\n', '\r')
+    }
+
+    private fun collectInlineSpans(
+        container: Element,
+        initialStyle: InlineStyleState,
+        preserveSpaces: Boolean = false
+    ): List<RichSpan> {
+        val tempBlocks = mutableListOf<PostContentBlock>()
+        // Walk into a lightweight inline buffer
+        val spans = mutableListOf<RichSpan>()
+        fun walkInline(node: org.jsoup.nodes.Node, style: InlineStyleState) {
+            when (node) {
+                is TextNode -> {
+                    val rawText = if (preserveSpaces) node.wholeText else node.text()
+                    val t = rawText.replace("\u00A0", " ")
+                    if (t.isNotEmpty()) {
+                        spans.add(
+                            RichSpan(
+                                text = t,
+                                bold = style.bold,
+                                italic = style.italic,
+                                underline = style.underline,
+                                strikethrough = style.strikethrough,
+                                colorHex = style.colorHex,
+                                fontScale = style.fontScale,
+                                linkUrl = style.linkUrl
+                            )
+                        )
+                    }
+                }
+                is Element -> {
+                    val tag = node.tagName().lowercase()
+                    if (tag in setOf("script", "style", "noscript", "button")) return
+                    if (tag == "br") {
+                        spans.add(RichSpan(text = "\n"))
+                        return
+                    }
+                    if (tag == "img") {
+                        val raw = node.attr("file").ifBlank { node.attr("data-src") }.ifBlank { node.attr("src") }.trim()
+                        if (raw.isNotBlank() && (node.hasAttr("smilieid") || raw.contains("smilies", true))) {
+                            spans.add(RichSpan(text = "", smileyUrl = resolveUrl(raw)))
+                        }
+                        return
+                    }
+                    var next = style
+                    if (tag in setOf("b", "strong")) next = next.copy(bold = true)
+                    if (tag in setOf("i", "em")) next = next.copy(italic = true)
+                    if (tag in setOf("u", "ins")) next = next.copy(underline = true)
+                    if (tag == "font") {
+                        parseCssColorToHex(node.attr("color"))?.let { next = next.copy(colorHex = it) }
+                        node.attr("size").toIntOrNull()?.let { sz ->
+                            if (sz >= 4) next = next.copy(fontScale = 1.15f)
+                        }
+                    }
+                    val st = node.attr("style")
+                    if (st.isNotBlank()) {
+                        Regex("""(?:^|;)\s*color\s*:\s*([^;]+)""", RegexOption.IGNORE_CASE).find(st)
+                            ?.groupValues?.getOrNull(1)?.let { parseCssColorToHex(it) }?.let {
+                                next = next.copy(colorHex = it)
+                            }
+                        if (Regex("""font-weight\s*:\s*(bold|[6-9]00)""", RegexOption.IGNORE_CASE).containsMatchIn(st)) {
+                            next = next.copy(bold = true)
+                        }
+                    }
+                    if (tag == "a") {
+                        val href = node.attr("href").trim()
+                        if (href.isNotBlank() && !href.startsWith("javascript:") && href != "#") {
+                            next = next.copy(linkUrl = resolveUrl(href), underline = true)
+                        }
+                    }
+                    val isBlock = tag in setOf("p", "div", "blockquote", "li", "tr")
+                    if (isBlock && spans.isNotEmpty() && !spans.last().text.endsWith("\n")) {
+                        spans.add(RichSpan(text = "\n"))
+                    }
+                    for (c in node.childNodes()) walkInline(c, next)
+                    if (isBlock && spans.isNotEmpty() && !spans.last().text.endsWith("\n")) {
+                        spans.add(RichSpan(text = "\n"))
+                    }
+                }
+            }
+        }
+        walkInline(container, initialStyle)
+        tempBlocks.clear()
+        return trimRichSpans(spans, preserveSpaces = preserveSpaces)
+    }
+
+    private fun trimRichSpans(raw: List<RichSpan>, preserveSpaces: Boolean = false): List<RichSpan> {
+        if (raw.isEmpty()) return emptyList()
+        val collapsed = mutableListOf<RichSpan>()
+        var consecutiveNewlines = 0
+        for (span in raw) {
+            if (span.smileyUrl != null) {
+                consecutiveNewlines = 0
+                collapsed.add(span)
+                continue
+            }
+            val normalizedText = span.text.replace("\r\n", "\n").replace("\r", "\n").let {
+                if (preserveSpaces) it else it.replace(Regex("""[ \t]{2,}"""), " ")
+            }
+            if (normalizedText.isEmpty()) continue
+            if (normalizedText == "\n") {
+                if (collapsed.isEmpty() || consecutiveNewlines >= 2) continue
+                consecutiveNewlines++
+                collapsed.add(span.copy(text = "\n"))
+            } else {
+                val cleaned = normalizedText.replace(Regex("""\n{3,}"""), "\n\n")
+                consecutiveNewlines = if (cleaned.endsWith("\n")) 1 else 0
+                collapsed.add(span.copy(text = cleaned))
+            }
+        }
+        // Trim leading/trailing whitespace-only text spans
+        while (collapsed.isNotEmpty() && collapsed.first().smileyUrl == null && collapsed.first().text.isBlank()) {
+            collapsed.removeAt(0)
+        }
+        while (collapsed.isNotEmpty() && collapsed.last().smileyUrl == null && collapsed.last().text.isBlank()) {
+            collapsed.removeAt(collapsed.lastIndex)
+        }
+        if (collapsed.isNotEmpty() && collapsed.first().smileyUrl == null) {
+            collapsed[0] = collapsed[0].copy(
+                text = if (preserveSpaces) collapsed[0].text.trimStart('\n') else collapsed[0].text.trimStart('\n', ' ')
+            )
+        }
+        if (collapsed.isNotEmpty() && collapsed.last().smileyUrl == null) {
+            val lastIdx = collapsed.lastIndex
+            collapsed[lastIdx] = collapsed[lastIdx].copy(text = collapsed[lastIdx].text.trimEnd('\n', ' '))
+        }
+        return collapsed.filter { it.smileyUrl != null || it.text.isNotEmpty() }
+    }
+
+    private fun parseCssColorToHex(raw: String?): String? {
+        val c = raw?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
+        if (c.startsWith("#")) {
+            val hex = c.removePrefix("#")
+            return when (hex.length) {
+                3 -> "#${hex[0]}${hex[0]}${hex[1]}${hex[1]}${hex[2]}${hex[2]}"
+                6 -> "#$hex"
+                else -> null
+            }
+        }
+        val rgb = Regex("""rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)""").find(c)
+        if (rgb != null) {
+            val r = rgb.groupValues[1].toIntOrNull()?.coerceIn(0, 255) ?: return null
+            val g = rgb.groupValues[2].toIntOrNull()?.coerceIn(0, 255) ?: return null
+            val b = rgb.groupValues[3].toIntOrNull()?.coerceIn(0, 255) ?: return null
+            return String.format("#%02x%02x%02x", r, g, b)
+        }
+        return when (c) {
+            "red" -> "#e03131"
+            "darkred" -> "#b40339"
+            "blue" -> "#1971c2"
+            "deepskyblue" -> "#0ea5e9"
+            "green" -> "#2b8a3e"
+            "orange" -> "#e8590c"
+            "yellow" -> "#ffd43b"
+            "purple" -> "#7048e8"
+            "gray", "grey" -> "#868e96"
+            "white" -> "#ffffff"
+            "black" -> "#1a1a1a"
+            "wheat" -> "#f5deb3"
+            else -> null
+        }
+    }
+
+    private fun parseSpecialBlock(node: Element, tid: String, out: MutableList<PostContentBlock>) {
+        val text = extractPreservedText(node)
+            .lines()
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .joinToString("\n")
+        if (text.isBlank()) return
+        val buyLink = node.selectFirst("a[href*=misc.php][href*=action=pay], a[href*=misc.html][href*=action=pay], a[href*=buy]")
+        val isPaid = buyLink != null || text.contains("购买") || text.contains("購買") || text.contains("售价") || text.contains("售價")
+        val isUnlocked = text.contains("您已可查看") || text.contains("已可查看本帖隐藏") || text.contains("已可查看本帖隱藏")
+        val isLoginRequired = text.contains("不登陆无法") || text.contains("不登录无法") || text.contains("不登陸無法") || text.contains("请先登录") || text.contains("請先登錄")
+        val isReplyHide = text.contains("回帖后才可看到") || text.contains("回帖後才可看到") ||
+            text.contains("回复") || text.contains("回復") || text.contains("回覆") ||
+            text.contains("隐藏") || text.contains("隱藏")
+
+        when {
+            node.hasClass("showhide") -> {
+                out.add(PostContentBlock.UnlockedNotice(message = "本帖隐藏内容已解锁"))
+                parseMessageElement(node.clone().removeClass("showhide"), tid, out)
+            }
+            isUnlocked -> {
+                out.add(PostContentBlock.UnlockedNotice(message = text))
+            }
+            isPaid -> {
+                val priceText = Regex("""\d+\s*[\u4e00-\u9fa5A-Za-z]+""").find(text)?.value ?: "付费内容"
+                out.add(
+                    PostContentBlock.PaidContent(
+                        message = text,
+                        priceText = priceText,
+                        buyUrl = buyLink?.attr("href")?.let(resolveUrl) ?: resolveUrl("misc.php?action=pay&tid=$tid"),
+                        tid = tid
+                    )
+                )
+            }
+            isLoginRequired -> {
+                out.add(PostContentBlock.HiddenReplyRequired(message = text, requiresLogin = true))
+            }
+            isReplyHide -> {
+                out.add(PostContentBlock.HiddenReplyRequired(message = text, requiresLogin = false))
+            }
+            else -> {
+                out.add(PostContentBlock.Quote(title = "提示", spans = listOf(RichSpan(text = text))))
+            }
+        }
+    }
+
+    private val lastEditRegex = Regex(
+        """\[?\s*本帖最[後后]由\s+(.+?)\s+[於于]\s+(\d{4}-\d{1,2}-\d{1,2}(?:\s+\d{1,2}:\d{2})?)\s+[編编][輯辑]\s*\]?"""
+    )
+
+    private fun extractLastEditInfo(contentCell: Element): Pair<String, String>? {
+        val statusText = contentCell.selectFirst("i.pstatus, p.pstatus")?.text()?.trim()
+        val match = (statusText?.let { lastEditRegex.find(it) })
+            ?: lastEditRegex.find(contentCell.text())
+            ?: return null
+        val editor = match.groupValues[1].trim()
+        val time = match.groupValues[2].trim()
+        if (editor.isBlank() || time.isBlank()) return null
+        return "最后由 $editor 于 $time 编辑" to time
+    }
+
+    private fun stripTrailingEditStampFromBlocks(blocks: MutableList<PostContentBlock>) {
+        val iter = blocks.listIterator()
+        while (iter.hasNext()) {
+            val b = iter.next()
+            if (b is PostContentBlock.RichParagraph && lastEditRegex.containsMatchIn(b.plainText)) {
+                val combined = b.plainText
+                if (lastEditRegex.replace(combined, "").trim().isEmpty()) {
+                    iter.remove()
+                } else {
+                    // Clean inline trailer from individual spans while preserving preceding formatting
+                    val cleanedSpans = mutableListOf<RichSpan>()
+                    var i = 0
+                    while (i < b.spans.size) {
+                        val s = b.spans[i]
+                        // Pattern often spans 3 nodes: "[" + <i> 本帖最後由 ... 編輯 </i> + "]"
+                        val next1 = b.spans.getOrNull(i + 1)
+                        val next2 = b.spans.getOrNull(i + 2)
+                        if (s.text.trimEnd().endsWith("[") && next1 != null && lastEditRegex.containsMatchIn(next1.text)) {
+                            val prefix = s.text.trimEnd().removeSuffix("[").trimEnd('\n', ' ')
+                            if (prefix.isNotEmpty()) cleanedSpans.add(s.copy(text = prefix))
+                            i += if (next2 != null && next2.text.trimStart().startsWith("]")) 3 else 2
+                            if (next2 != null && next2.text.trimStart().startsWith("]")) {
+                                val rem = next2.text.trimStart().removePrefix("]").trimStart('\n', ' ')
+                                if (rem.isNotEmpty()) cleanedSpans.add(next2.copy(text = rem))
+                            }
+                            continue
+                        }
+                        if (lastEditRegex.containsMatchIn(s.text)) {
+                            val rem = lastEditRegex.replace(s.text, "").trimEnd('\n', ' ')
+                            if (rem.isNotEmpty()) cleanedSpans.add(s.copy(text = rem))
+                        } else {
+                            cleanedSpans.add(s)
+                        }
+                        i++
+                    }
+                    val trimmed = trimRichSpans(cleanedSpans)
+                    if (trimmed.isEmpty()) iter.remove() else iter.set(b.copy(spans = trimmed))
+                }
+            }
+        }
+    }
+
+    private fun parsePostRatings(contentCell: Element): List<PostRatingItem> {
+        val items = mutableListOf<PostRatingItem>()
+        val timeRegex = Regex("""\d{4}-\d{1,2}-\d{1,2}(?:\s+\d{1,2}:\d{2})?""")
+        val scoreRegex = Regex("""^([+-]\s*\d+(?:\.\d+)?)$""")
+
+        // 1. Vefans / Discuz! 6 standard `<fieldset><div class="newrank"><ul><li>...</li></ul></div></fieldset>`
+        val ratingRows = contentCell.select("fieldset div.newrank ul li, fieldset ul li, div.postratings ul li")
+        for (li in ratingRows) {
+            val raterLink = li.selectFirst("cite a")
+                ?: li.select("a[href*=space]").firstOrNull { it.text().isNotBlank() }
+                ?: continue
+            val rater = raterLink.text().trim()
+            if (rater.isBlank()) continue
+            val raterUid = extractUid(raterLink.attr("href"))
+
+            val rawAvatar = li.selectFirst("img")?.attr("src")?.trim()
+                ?.takeIf { it.isNotBlank() && !it.contains("noavatar", true) && !it.contains("images/common/", true) }
+            val avatarUrl = rawAvatar?.let(resolveUrl)
+                ?: raterUid?.let { resolveUrl("customavatars/$it.jpg") }
+
+            val ems = li.select("em")
+            var scoreDelta = ""
+            var reason = ""
+            for (em in ems) {
+                val t = em.text().trim()
+                if (t.isBlank()) continue
+                if (scoreDelta.isEmpty() && scoreRegex.matches(t)) {
+                    scoreDelta = t.replace(" ", "")
+                } else if (reason.isEmpty()) {
+                    reason = t
+                }
+            }
+
+            // Fallback score search if not inside <em>
+            val liText = li.text().replace("\u00A0", " ").trim()
+            if (scoreDelta.isEmpty()) {
+                scoreDelta = Regex("""([+-]\d+)""").find(liText)?.groupValues?.getOrNull(1).orEmpty()
+            }
+            if (scoreDelta.isEmpty()) continue
+
+            val time = timeRegex.find(liText)?.value.orEmpty()
+
+            // Extract credit name (text right before scoreDelta after removing rater name)
+            val withoutRater = liText.removePrefix(rater).trim()
+            val creditName = Regex("""^([^\d+\-\s]+)\s*${Regex.escape(scoreDelta)}""")
+                .find(withoutRater)?.groupValues?.getOrNull(1)?.trim()
+                ?.ifBlank { "积分" }
+                ?: "积分"
+
+            items.add(
+                PostRatingItem(
+                    rater = rater,
+                    raterUid = raterUid,
+                    avatarUrl = avatarUrl,
+                    creditName = creditName,
+                    scoreDelta = scoreDelta,
+                    time = time,
+                    reason = reason
+                )
+            )
+        }
+
+        // 2. Fallback: Discuz! table-based rating log (`table.ratl tbody tr`)
+        if (items.isEmpty()) {
+            contentCell.select("table.ratl tbody tr").forEach { tr ->
+                val tds = tr.select("td")
+                if (tds.size < 3) return@forEach
+                val raterLink = tr.selectFirst("a[href*=space]") ?: return@forEach
+                val rater = raterLink.text().trim()
+                if (rater.isBlank()) return@forEach
+                val raterUid = extractUid(raterLink.attr("href"))
+                val scoreCell = tds.getOrNull(1)?.text()?.trim().orEmpty()
+                val m = Regex("""([^\d+\-\s]*)\s*([+-]\d+)""").find(scoreCell) ?: return@forEach
+                val creditName = m.groupValues[1].trim().ifBlank { "积分" }
+                val scoreDelta = m.groupValues[2].trim()
+                val reason = tds.lastOrNull()?.text()?.trim().orEmpty()
+                items.add(
+                    PostRatingItem(
+                        rater = rater,
+                        raterUid = raterUid,
+                        avatarUrl = raterUid?.let { resolveUrl("customavatars/$it.jpg") },
+                        creditName = creditName,
+                        scoreDelta = scoreDelta,
+                        reason = reason
+                    )
+                )
+            }
+        }
+
+        return items
+    }
+
+    private fun parseAttachments(contentCell: Element, tid: String): List<AttachmentItem> {
+        val items = mutableListOf<AttachmentItem>()
+        val attachBlocks = contentCell.select("div.postattachlist dl.t_attachlist, div.t_attachlist, dl.t_attachlist, div.postattachlist div.t_attach")
+        for (block in attachBlocks) {
+            val link = block.selectFirst("a[href*=attachment.php], a[href*=attachment.html]") ?: continue
+            val href = link.attr("href")
+            val aid = aidRegex.find(href)?.groupValues?.getOrNull(1) ?: href.hashCode().toString()
+            val fileName = link.text().trim().ifBlank { "附件_$aid" }
+            val fullText = block.text()
+            val sizeText = Regex("""([\d.]+\s*[KMGTP]?B)\b""", RegexOption.IGNORE_CASE)
+                .find(fullText)?.groupValues?.getOrNull(1).orEmpty()
+            val dlText = Regex("""下载次数:\s*(\d+)|下載次數:\s*(\d+)""")
+                .find(fullText)?.groupValues?.drop(1)?.firstOrNull { it.isNotBlank() }?.let { "下载 $it 次" }.orEmpty()
+            val buyLink = block.selectFirst("a[href*=action=attachpay], a[href*=action=pay]")
+            val priceText = Regex("""售价:\s*([^,\s]+)|售價:\s*([^,\s]+)""")
+                .find(fullText)?.groupValues?.drop(1)?.firstOrNull { it.isNotBlank() }
+
+            // Check if block directly contains a preview/full <img> for this attachment
+            val directImg = block.select("img").firstOrNull { img ->
+                val s = (img.attr("file").ifBlank { img.attr("data-src") }.ifBlank { img.attr("src") }).lowercase()
+                s.isNotBlank() && !s.contains("attachicons") && !s.contains("attachimg.gif") && !s.contains("images/common/")
+            }
+            val directImgUrl = directImg?.let { img ->
+                val zoomSrc = Regex("""zoom\(\s*this\s*,\s*['"]([^'"]+)['"]""").find(img.attr("onclick"))?.groupValues?.getOrNull(1)
+                val raw = zoomSrc ?: img.attr("file").ifBlank { img.attr("data-src") }.ifBlank { img.attr("src") }
+                raw.takeIf { it.isNotBlank() }?.let(resolveUrl)
+            }
+
+            val isImage = directImgUrl != null || imageExtRegex.containsMatchIn(fileName)
+            val resolvedDownload = resolveUrl(href)
+            // For Discuz! attachment.php links without direct img, append &nothumb=yes if not present for crisp image display
+            val imageFallbackUrl = if (isImage && directImgUrl == null && !resolvedDownload.contains("nothumb=")) {
+                if (resolvedDownload.contains("?")) "$resolvedDownload&nothumb=yes" else "$resolvedDownload?nothumb=yes"
+            } else {
+                directImgUrl ?: resolvedDownload
+            }
+
+            items.add(
+                AttachmentItem(
+                    aid = aid,
+                    fileName = fileName,
+                    downloadUrl = resolvedDownload,
+                    previewImageUrl = if (isImage) imageFallbackUrl else null,
+                    sizeText = sizeText,
+                    downloadsText = dlText,
+                    priceText = priceText,
+                    isImage = isImage,
+                    needsPurchase = buyLink != null,
+                    buyUrl = buyLink?.attr("href")?.let(resolveUrl)
+                )
+            )
+        }
+        return items.distinctBy { it.aid }
+    }
+
+    fun parseSearchResults(html: String, keyword: String, currentPage: Int): SearchPageData {
+        val doc = Jsoup.parse(html)
+        val results = mutableListOf<SearchResultItem>()
+
+        for (row in doc.select("div.searchlist tbody tr, div.threadlist tbody tr, table.datatable tbody tr")) {
+            val link = row.selectFirst("a[href*=viewthread]") ?: continue
+            val tid = extractTid(link.attr("href")) ?: continue
+            val title = link.text().trim()
+            if (title.isBlank()) continue
+            val forumName = row.selectFirst("a[href*=forumdisplay]")?.text()?.trim().orEmpty()
+            val author = row.selectFirst("a[href*=space]")?.text()?.trim().orEmpty()
+            val nums = row.selectFirst("td.nums")?.text()?.trim().orEmpty()
+            val parts = nums.split("/")
+            val replies = parts.getOrNull(0)?.trim().orEmpty()
+            val views = parts.getOrNull(1)?.trim().orEmpty()
+            val lastTime = row.selectFirst("td.lastpost em")?.text()?.trim().orEmpty()
+
+            results.add(
+                SearchResultItem(
+                    tid = tid,
+                    title = title,
+                    forumName = forumName,
+                    author = author,
+                    replies = replies,
+                    views = views,
+                    lastPostTime = lastTime
+                )
+            )
+        }
+
+        // Fallback: collect any viewthread links if table layout differs
+        if (results.isEmpty()) {
+            doc.select("div.wrap a[href*=viewthread]").forEach { a ->
+                val tid = extractTid(a.attr("href")) ?: return@forEach
+                val title = a.text().trim()
+                if (title.length >= 2) {
+                    results.add(SearchResultItem(tid = tid, title = title))
+                }
+            }
+        }
+
+        val notice = if (results.isEmpty()) {
+            doc.selectFirst("div.box.message p, div.alert_info, div.alert_error")?.text()?.trim()
+        } else null
+
+        val nextUrl = doc.selectFirst("div.pages a.next")?.attr("href")?.let(resolveUrl)
+        return SearchPageData(
+            keyword = keyword,
+            results = results.distinctBy { it.tid },
+            currentPage = currentPage,
+            totalPages = parseTotalPages(doc, currentPage),
+            nextPageUrl = nextUrl,
+            noticeMessage = notice
+        )
+    }
+
+    fun parseLoginForm(html: String): LoginFormState {
+        val doc = Jsoup.parse(html)
+        val form = doc.selectFirst("form[name=login], form#loginform, form[action*=logging]")
+        val formHash = form?.selectFirst("input[name=formhash]")?.attr("value")
+            ?: extractFormHash(doc).orEmpty()
+        val action = form?.attr("action")?.takeIf { it.isNotBlank() }?.let(resolveUrl)
+            ?: resolveUrl("logging.php?action=login&loginsubmit=true")
+
+        val questions = doc.select("select[name=questionid] option").mapNotNull { opt ->
+            val v = opt.attr("value")
+            val t = opt.text().trim()
+            if (v.isNotBlank() && t.isNotBlank()) v to t else null
+        }.ifEmpty { LoginFormState.defaultSecurityQuestions }
+
+        val seccodeImg = doc.selectFirst("img[src*=seccode]")?.attr("src")?.let(resolveUrl)
+        val secqaa = doc.selectFirst("span#secqaa, div#secqaa")?.text()?.trim()?.takeIf { it.isNotBlank() }
+
+        return LoginFormState(
+            formHash = formHash,
+            actionUrl = action,
+            securityQuestions = questions,
+            seccodeImageUrl = seccodeImg,
+            secqaaQuestion = secqaa
+        )
+    }
+
+    fun parseUserProfile(html: String, fallbackSession: AuthSession? = null): AuthSession? {
+        val doc = Jsoup.parse(html)
+        val base = parseCurrentSession(doc) ?: fallbackSession
+        val spaceUsername = doc.selectFirst("#module_userinfo .username, #module_userinfo div.username")
+            ?.text()?.trim()?.takeIf(::isValidUsername)
+        val headingUsername = listOf("div#profile h1", "h1.mt", "div.side h2", "#profile h2")
+            .firstNotNullOfOrNull { sel -> doc.selectFirst(sel)?.text()?.trim()?.takeIf(::isValidUsername) }
+
+        val username = spaceUsername
+            ?: fallbackSession?.username?.takeIf(::isValidUsername)
+            ?: base?.username?.takeIf(::isValidUsername)
+            ?: headingUsername
+            ?: return null
+
+        val uid = base?.uid?.takeIf { it.isNotBlank() }
+            ?: fallbackSession?.uid?.takeIf { it.isNotBlank() }
+            ?: doc.selectFirst("a[href*=space][href*=uid=]")?.attr("href")?.let(::extractUid)
+
+        val avatar = extractSpaceAvatarUrl(doc)
+        val onlineStatus = doc.selectFirst("#module_userinfo .status span")?.text()?.trim().orEmpty()
+
+        // Collect structured key-value rows from desktop Discuz! viewpro / memcp tables & <dl> lists
+        val rawPairs = mutableListOf<Pair<String, String>>()
+        doc.select("table tr").forEach { tr ->
+            val ths = tr.select("> th")
+            val tds = tr.select("> td")
+            if (ths.isNotEmpty() && tds.isNotEmpty()) {
+                for (i in 0 until minOf(ths.size, tds.size)) {
+                    val k = ths[i].text().replace("\u00A0", " ").trim().trimEnd(':', '：')
+                    val v = tds[i].text().replace("\u00A0", " ").trim()
+                    if (k.isNotBlank() && k.length <= 16 && v.isNotBlank() && v.length <= 120) {
+                        rawPairs.add(k to v)
+                    }
+                }
+            }
+        }
+        doc.select("dl").forEach { dl ->
+            val dts = dl.select("> dt")
+            val dds = dl.select("> dd")
+            for (i in 0 until minOf(dts.size, dds.size)) {
+                val k = dts[i].text().replace("\u00A0", " ").trim().trimEnd(':', '：')
+                val v = dds[i].text().replace("\u00A0", " ").trim()
+                if (k.isNotBlank() && k.length <= 16 && v.isNotBlank() && v.length <= 120) {
+                    rawPairs.add(k to v)
+                }
+            }
+        }
+
+        fun isValidGroupValue(v: String): Boolean {
+            val t = v.trim()
+            if (t.isBlank() || t.length > 18) return false
+            val bad = listOf("收费", "收費", "先令", "购买", "購買", "加入", "切换", "切換", "升级", "升級", "权限", "權限", "模载", "模載")
+            if (bad.any { t.contains(it) }) return false
+            if (Regex("""^\d+\s""").containsMatchIn(t)) return false
+            return true
+        }
+
+        val exactGroupKeys = setOf("用户组", "用戶組", "当前用户组", "當前用戶組", "会员级别", "會員級別", "级别", "級別", "头衔", "頭銜")
+        var group = rawPairs.firstOrNull { (k, v) ->
+            k in exactGroupKeys && isValidGroupValue(v)
+        }?.second.orEmpty()
+        if (group.isBlank()) {
+            group = doc.select("li, p")
+                .firstNotNullOfOrNull { el ->
+                    val t = el.text().replace("\u00A0", " ").trim()
+                    val m = Regex("""^(?:当前|當前|会员|會員)?(?:用户组|用戶組|级别|級別)\s*[:：]\s*([^\s,;，；]{1,18})""").find(t)
+                    m?.groupValues?.getOrNull(1)?.trim()?.takeIf(::isValidGroupValue)
+                }
+                .orEmpty()
+        }
+
+        val customTitle = rawPairs.firstOrNull { (k, v) ->
+            (k.contains("自定义头衔") || k.contains("自定義頭銜") || k.contains("管理头衔") || k.contains("管理頭銜")) && isValidGroupValue(v)
+        }?.second.orEmpty()
+
+        fun canonicalCreditLabel(raw: String): String = when (raw.trim().trimEnd(':', '：')) {
+            "積分", "积分" -> "积分"
+            "下載積分", "下载积分" -> "下载积分"
+            "模載通匯", "模载通汇" -> "模载通汇"
+            "模匯", "模汇" -> "模汇"
+            "模載幣", "模载币" -> "模载币"
+            "威望" -> "威望"
+            "金錢", "金钱" -> "金钱"
+            "貢獻", "贡献" -> "贡献"
+            "主題", "主题", "主题数", "主題數" -> "主题"
+            "帖子", "帖數", "帖数", "帖子總數", "帖子总数", "发帖数", "發帖數" -> "帖子"
+            "精華", "精华", "精华帖", "精華帖" -> "精华"
+            "閱讀權限", "阅读权限" -> "阅读权限"
+            else -> raw.trim().trimEnd(':', '：')
+        }
+
+        // Longest labels first so `下载积分` matches before `积分`
+        val creditLabels = listOf(
+            "下载积分", "下載積分", "模载通汇", "模載通匯", "帖子总数", "帖子總數", "阅读权限", "閱讀權限",
+            "模载币", "模載幣", "模汇", "模匯", "威望", "金钱", "金錢", "贡献", "貢獻",
+            "积分", "積分", "主题", "主題", "帖子", "精华", "精華"
+        )
+        val credits = mutableListOf<Pair<String, String>>()
+        fun addCredit(label: String, value: String) {
+            val normLabel = canonicalCreditLabel(label)
+            val cleanVal = value.trim()
+            if (normLabel.isBlank() || cleanVal.isBlank()) return
+            if (credits.none { it.first == normLabel }) {
+                credits.add(normLabel to cleanVal)
+            }
+        }
+        // Prefer structured table/<dl> pairs first
+        rawPairs.forEach { (k, v) ->
+            val matchedKey = creditLabels.firstOrNull { k == it }
+            if (matchedKey != null && Regex("""[+-]?\d""").containsMatchIn(v)) {
+                addCredit(matchedKey, v.take(24))
+            }
+        }
+        // Fallback regex scan across <li>, <tr>, <dd> with negative lookbehind so `下载积分` never triggers `积分`
+        doc.select("li, tr, dd").forEach { el ->
+            val text = el.text().replace("\u00A0", " ").trim()
+            if (text.length > 140) return@forEach
+            for (k in creditLabels) {
+                val m = Regex("""(?<![\u4e00-\u9fa5])$k\s*[:：]?\s*([+-]?\d[\d.,]*(?:\s*(?:分|先令|个|個|次|篇))?)""").find(text)
+                if (m != null) {
+                    addCredit(k, m.groupValues[1].trim())
+                }
+            }
+        }
+
+        // Desktop profile details (registration date, last visit, online time, bio fields, etc.)
+        val detailKeywords = listOf(
+            "UID", "会员编号", "會員編號", "注册日期", "註冊日期", "上次访问", "上次訪問",
+            "最后登录", "最後登錄", "最后发表", "最後發表", "在线时间", "在線時間",
+            "页面访问量", "空間訪問量", "空间访问量", "平均每日发帖", "平均每日發帖",
+            "性别", "性別", "生日", "来自", "來自", "个人主页", "個人主頁", "QQ", "昵称", "暱稱"
+        )
+        val profileDetails = mutableListOf<Pair<String, String>>()
+        fun canonicalDetailLabel(raw: String): String = when (raw.trim().trimEnd(':', '：')) {
+            "會員編號", "会员编号", "UID" -> "会员编号"
+            "註冊日期", "注册日期" -> "注册日期"
+            "上次訪問", "上次访问" -> "上次访问"
+            "最後登錄", "最后登录" -> "最后登录"
+            "最後發表", "最后发表" -> "最后发表"
+            "在線時間", "在线时间" -> "在线时间"
+            "空間訪問量", "空间访问量", "页面访问量" -> "空间访问量"
+            "性別", "性别" -> "性别"
+            "來自", "来自" -> "来自"
+            "個人主頁", "个人主页" -> "个人主页"
+            else -> raw.trim().trimEnd(':', '：')
+        }
+        fun addDetail(k: String, v: String) {
+            val ck = canonicalDetailLabel(k)
+            val cv = v.trim()
+            if (ck.isBlank() || cv.isBlank() || cv == "-" || cv == "保密") return
+            if (profileDetails.none { it.first == ck }) {
+                profileDetails.add(ck to cv)
+            }
+        }
+        rawPairs.forEach { (k, v) ->
+            if (detailKeywords.any { k.equals(it, true) || k.contains(it) }) {
+                addDetail(k, v)
+            }
+        }
+        // Fallback scan for inline `注册日期: 2021-5-12` in <li>/<p>/<td>
+        doc.select("li, p, td").forEach { el ->
+            val text = el.text().replace("\u00A0", " ").trim()
+            if (text.length > 100) return@forEach
+            val m = Regex("""(注册日期|註冊日期|上次访问|上次訪問|最后发表|最後發表|在线时间|在線時間)\s*[:：]\s*([^\s,;，；]+(?:\s+\d{1,2}:\d{2}|\s*小[时時])?)""").find(text)
+            if (m != null) {
+                addDetail(m.groupValues[1], m.groupValues[2])
+            }
+        }
+        if (uid != null && profileDetails.none { it.first == "会员编号" }) {
+            profileDetails.add(0, "会员编号" to uid)
+        }
+
+        // Medals on desktop viewpro / memcp
+        val medals = mutableListOf<UserMedal>()
+        doc.select("img[src*=medal], div.scrolling img, td img[src*=images/common/]").forEach { img ->
+            val src = img.attr("data-src").ifBlank { img.attr("src") }.trim()
+            if (src.isBlank() || src.contains("star_level") || src.contains("online_") || src.contains("sendmail")) return@forEach
+            if (!src.contains("medal", true) && img.closest("div.scrolling") == null) return@forEach
+            val resolved = resolveUrl(src)
+            val title = img.attr("alt").ifBlank { img.attr("title") }.trim().ifBlank { "勋章" }
+            if (medals.none { it.iconUrl == resolved }) {
+                medals.add(UserMedal(iconUrl = resolved, title = title))
+            }
+        }
+
+        // Signature / self-introduction
+        val signature = rawPairs.firstOrNull { (k, _) ->
+            k.contains("签名") || k.contains("簽名") || k.contains("自我介绍") || k.contains("自我介紹")
+        }?.second?.takeIf { it.isNotBlank() }
+            ?: doc.selectFirst("div.sign, div#signature")?.text()?.trim().orEmpty()
+
+        // Recent threads / blogs on personal space (`#module_myblogs`)
+        val recentPosts = mutableListOf<UserThreadRecord>()
+        val blogContainer = doc.selectFirst("#module_myblogs")
+        if (blogContainer != null) {
+            val subjects = blogContainer.select("div.center_subject")
+            val metas = blogContainer.select("div.center_lastpost")
+            for (i in subjects.indices) {
+                val link = subjects[i].selectFirst("a[href*=tid=]") ?: continue
+                val tid = extractTid(link.attr("href")) ?: continue
+                val title = link.text().trim()
+                if (title.isBlank()) continue
+                val meta = metas.getOrNull(i)
+                val forumName = meta?.selectFirst("a[href*=forumdisplay]")?.text()?.trim().orEmpty()
+                val time = Regex("""\d{4}-\d{1,2}-\d{1,2}""").find(meta?.text().orEmpty())?.value.orEmpty()
+                recentPosts.add(UserThreadRecord(tid = tid, title = title, forumName = forumName, postTime = time))
+            }
+        }
+
+        return AuthSession(
+            username = username,
+            uid = uid,
+            avatarUrl = avatar ?: base?.avatarUrl ?: fallbackSession?.avatarUrl,
+            userGroup = group.ifBlank { base?.userGroup.orEmpty().ifBlank { fallbackSession?.userGroup.orEmpty() } },
+            customTitle = customTitle.ifBlank { fallbackSession?.customTitle.orEmpty() },
+            onlineStatus = onlineStatus.ifBlank { fallbackSession?.onlineStatus.orEmpty() },
+            creditsSummary = credits.take(10).ifEmpty { fallbackSession?.creditsSummary.orEmpty() },
+            profileDetails = profileDetails.take(12).ifEmpty { fallbackSession?.profileDetails.orEmpty() },
+            medals = medals.ifEmpty { fallbackSession?.medals.orEmpty() },
+            signature = signature.ifBlank { fallbackSession?.signature.orEmpty() },
+            recentPosts = recentPosts.distinctBy { it.tid }.take(8).ifEmpty { fallbackSession?.recentPosts.orEmpty() },
+            unreadPmCount = base?.unreadPmCount ?: fallbackSession?.unreadPmCount ?: 0
+        )
+    }
+
+    fun parseUserThreadRecords(html: String): List<UserThreadRecord> {
+        val doc = Jsoup.parse(html)
+        return doc.select("table tr").mapNotNull { row ->
+            val link = row.selectFirst("a[href*=viewthread]") ?: return@mapNotNull null
+            val tid = extractTid(link.attr("href")) ?: return@mapNotNull null
+            val title = link.text().trim()
+            if (title.isBlank()) return@mapNotNull null
+            val forum = row.selectFirst("a[href*=forumdisplay]")?.text()?.trim().orEmpty()
+            val time = Regex("""\d{4}-\d{1,2}-\d{1,2}(?:\s+\d{1,2}:\d{2})?""").find(row.text())?.value.orEmpty()
+            UserThreadRecord(tid = tid, title = title, forumName = forum, postTime = time)
+        }.distinctBy { it.tid }
+    }
+
+    fun parsePmList(html: String): List<PmItem> {
+        val doc = Jsoup.parse(html)
+        val items = mutableListOf<PmItem>()
+        for (row in doc.select("table tr, ul.pm_list li, div.pm_list li")) {
+            val link = row.selectFirst("a[href*=action=view], a[href*=pmid=], a[href*=uid=]") ?: continue
+            val subject = link.text().trim()
+            if (subject.isBlank() || subject in setOf("发私信", "发送", "删除", "返回")) continue
+            val senderLink = row.selectFirst("a[href*=space], td.user a, cite a[href*=uid=]")
+            val sender = senderLink?.text()?.trim().orEmpty().ifBlank { "系统通知" }
+            val senderUid = extractUid(senderLink?.attr("href")) ?: extractUid(link.attr("href"))
+
+            // 1. Prefer explicit avatar <img> inside the row (excluding small status icons)
+            val rawRowAvatar = row.select("img").firstOrNull { img ->
+                val src = (img.attr("data-src").ifBlank { img.attr("src") }).lowercase()
+                src.contains("customavatars") || src.contains("avatar") || src.contains("attachments/")
+            }?.let { img ->
+                img.attr("data-src").ifBlank { img.attr("src") }
+            }?.takeIf { it.isNotBlank() }?.let(resolveUrl)
+
+            // 2. Fallback to Vefans standard customavatars/{uid}.png -> .jpg -> .gif
+            val uidCandidates = if (!senderUid.isNullOrBlank()) {
+                listOf(
+                    resolveUrl("customavatars/$senderUid.png"),
+                    resolveUrl("customavatars/$senderUid.jpg"),
+                    resolveUrl("customavatars/$senderUid.gif")
+                )
+            } else {
+                emptyList()
+            }
+            val primaryAvatar = rawRowAvatar ?: uidCandidates.firstOrNull()
+            val fallbacks = if (rawRowAvatar != null) uidCandidates else uidCandidates.drop(1)
+
+            val time = Regex("""\d{4}-\d{1,2}-\d{1,2}(?:\s+\d{1,2}:\d{2})?""").find(row.text())?.value.orEmpty()
+            val isUnread = row.hasClass("new") || row.selectFirst("img[src*=new], strong") != null
+            items.add(
+                PmItem(
+                    id = link.attr("href").hashCode().toString(),
+                    sender = sender,
+                    senderUid = senderUid,
+                    avatarUrl = primaryAvatar,
+                    fallbackAvatarUrls = fallbacks,
+                    subject = subject,
+                    preview = row.text().trim().take(120),
+                    time = time,
+                    isUnread = isUnread,
+                    detailUrl = resolveUrl(link.attr("href"))
+                )
+            )
+        }
+        return items.distinctBy { it.id }
+    }
+
+    fun parseAvatarFromSpaceHtml(html: String): String? {
+        val doc = Jsoup.parse(html)
+        return extractSpaceAvatarUrl(doc)
+    }
+
+    fun parseNewThreadFormMeta(html: String, fid: String): NewThreadFormMeta {
+        val doc = Jsoup.parse(html)
+        val form = doc.selectFirst("form#postform, form[action*=post]")
+        val formHash = form?.selectFirst("input[name=formhash]")?.attr("value") ?: extractFormHash(doc).orEmpty()
+        val action = form?.attr("action")?.takeIf { it.isNotBlank() }?.let(resolveUrl)
+            ?: resolveUrl("post.php?action=newthread&fid=$fid&topicsubmit=yes")
+        val forumName = doc.select("#nav a[href*=forumdisplay]").lastOrNull()?.text()?.trim() ?: "板块 #$fid"
+        val types = doc.select("select[name=typeid] option").mapNotNull { opt ->
+            val v = opt.attr("value").trim()
+            val t = opt.text().trim()
+            if (v.isNotBlank() && v != "0" && t.isNotBlank()) ThreadTypeFilter(v, t) else null
+        }
+        val postTime = form?.selectFirst("input[name=posttime]")?.attr("value").orEmpty()
+        val uid = form?.selectFirst("input[name=uid]")?.attr("value").orEmpty()
+        val hash = form?.selectFirst("input[name=hash]")?.attr("value").orEmpty()
+
+        return NewThreadFormMeta(
+            fid = fid,
+            forumName = forumName,
+            formHash = formHash,
+            actionUrl = action,
+            typeOptions = types,
+            postTime = postTime,
+            uid = uid,
+            hash = hash
+        )
+    }
+
+    fun parseChatRoomHtml(html: String, currentUsername: String?): ChatRoomState {
+        val trimmed = html.trim()
+        if (trimmed.isEmpty()) {
+            return ChatRoomState(
+                messages = emptyList(),
+                statusNote = "聊天室暂时很安静，发一条消息打个招呼吧",
+                requiresLogin = currentUsername.isNullOrBlank(),
+                requiresLoginToSend = currentUsername.isNullOrBlank()
+            )
+        }
+
+        // Exact live response from chat_ajax.php when unauthenticated: "请先登录"
+        if (trimmed.length < 80 && (trimmed.contains("请先登录") || trimmed.contains("請先登錄") || trimmed.contains("未登录"))) {
+            return ChatRoomState(
+                messages = emptyList(),
+                statusNote = "原站在线聊天室需要先登录模载账号才能查看实时消息与发言。",
+                requiresLogin = true,
+                requiresLoginToSend = true
+            )
+        }
+
+        val doc = Jsoup.parseBodyFragment(trimmed)
+        val body = doc.body()
+        val formHash = extractFormHash(doc)
+        val messages = mutableListOf<ChatMessage>()
+
+        // Candidate message containers returned by chat_ajax.php
+        val blockElements: List<Element> = run {
+            val direct = body.children().filter { el ->
+                el.tagName().lowercase() in setOf("div", "p", "li", "tr") &&
+                    (el.text().isNotBlank() || el.select("img").isNotEmpty())
+            }
+            if (direct.isNotEmpty()) {
+                direct
+            } else {
+                // Fallback: split <br>-delimited HTML lines into synthetic <div> elements
+                trimmed.split(Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE))
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .map { Jsoup.parseBodyFragment(it).body() }
+            }
+        }
+
+        val timeRegex = Regex("""(?:\d{4}-\d{1,2}-\d{1,2}\s+)?\d{1,2}:\d{2}(?::\d{2})?""")
+
+        for ((idx, rawEl) in blockElements.withIndex()) {
+            val el = rawEl.clone()
+
+            // Remove interactive action buttons like quoteMsg / deleteMsg controls
+            el.select("button, a[onclick*=quoteMsg], a[onclick*=deleteMsg], span[onclick*=quoteMsg], span[onclick*=deleteMsg]").remove()
+
+            // Extract images vs smilies
+            val imageUrls = mutableListOf<String>()
+            val smileyUrls = mutableListOf<String>()
+            var explicitAvatar: String? = null
+
+            el.select("img").forEach { img ->
+                val rawSrc = img.attr("data-src").ifBlank { img.attr("src") }.trim()
+                if (rawSrc.isNotBlank()) {
+                    val resolved = resolveUrl(rawSrc)
+                    when {
+                        rawSrc.contains("customavatars", ignoreCase = true) || rawSrc.contains("avatar", ignoreCase = true) -> {
+                            if (explicitAvatar == null) explicitAvatar = resolved
+                        }
+                        rawSrc.contains("smilies", ignoreCase = true) -> {
+                            smileyUrls.add(resolved)
+                        }
+                        else -> {
+                            imageUrls.add(resolved)
+                        }
+                    }
+                }
+                img.remove()
+            }
+
+            // Extract quote block
+            var quoteText: String? = null
+            val quoteEl = el.selectFirst(".quote, blockquote, .chat-quote")
+            if (quoteEl != null) {
+                quoteText = quoteEl.text().trim().takeIf { it.isNotBlank() }
+                quoteEl.remove()
+            }
+
+            // Extract author & uid (handles <a>, <strong>/<b>, styled <span>/<font>, `Name: msg`, `Name msg`, or solo name before image/smiley)
+            val userAnchor = el.selectFirst("a[href*=space], a[href*=uid=]")
+            val explicitUserTag = userAnchor ?: el.selectFirst(".author, .user, .username, strong, b")
+            val uid = extractUid(userAnchor?.attr("href"))
+            var author = explicitUserTag?.text()?.trim()?.removeSuffix(":")?.removeSuffix("：").orEmpty()
+            if (explicitUserTag != null && author.isNotBlank()) {
+                explicitUserTag.remove()
+            }
+
+            // If no explicit tag, inspect leading child <span>/<font> elements (skipping pure timestamps/controls)
+            if (author.isBlank()) {
+                val candidateSpan = el.select("span, font").firstOrNull { sp ->
+                    val t = sp.text().trim()
+                    t.length in 1..28 &&
+                        !timeRegex.matches(t.removeSurrounding("[", "]").removeSurrounding("(", ")")) &&
+                        t !in setOf("引用", "删除", "×", "[引用]", "[删除]") &&
+                        !sp.hasClass("quote") &&
+                        sp.select("img").isEmpty()
+                }
+                if (candidateSpan != null) {
+                    val spanText = candidateSpan.text().trim().removeSuffix(":").removeSuffix("：")
+                    // Only treat as author if it's a compact username-like token (not a full long sentence)
+                    if (spanText.isNotBlank() && !spanText.contains("\n") && spanText.length <= 24) {
+                        author = spanText
+                        candidateSpan.remove()
+                    }
+                }
+            }
+
+            var remaining = el.text().trim()
+
+            // Extract timestamp
+            val timeMatch = timeRegex.find(remaining)
+            val timestamp = timeMatch?.value.orEmpty()
+            if (timestamp.isNotBlank()) {
+                remaining = remaining.replaceFirst(timestamp, "").trim()
+                    .removePrefix("[").removePrefix("]").removePrefix("(").removePrefix(")").trim()
+            }
+
+            // Fallback text-based author extraction when chat_ajax.php outputs plain `username message` or `username` + image
+            if (author.isBlank() && remaining.isNotBlank()) {
+                val colonMatch = Regex("""^([^\s:：\[\]()]{1,24})\s*[:：]\s*(.*)$""").find(remaining)
+                if (colonMatch != null) {
+                    author = colonMatch.groupValues[1].trim()
+                    remaining = colonMatch.groupValues[2].trim()
+                } else if (!remaining.contains(" ") && remaining.length <= 24 && (imageUrls.isNotEmpty() || smileyUrls.isNotEmpty())) {
+                    // Image-only or smiley-only message where only the username precedes the media (e.g. `buctsxk` + <img>)
+                    author = remaining
+                    remaining = ""
+                } else {
+                    val spaceMatch = Regex("""^([^\s:：\[\]()]{1,24})\s+(.+)$""").find(remaining)
+                    if (spaceMatch != null) {
+                        author = spaceMatch.groupValues[1].trim()
+                        remaining = spaceMatch.groupValues[2].trim()
+                    }
+                }
+            }
+
+            // Clean leading colons / brackets left after removing author/time
+            remaining = remaining.trimStart(':', '：', '-', ' ', ']', ')').trim()
+
+            // Parse inline [quote]...[/quote] if server didn't render HTML quote
+            val inlineQuote = Regex("""\[quote](.*?)\[/quote]""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(remaining)
+            if (inlineQuote != null && quoteText == null) {
+                quoteText = inlineQuote.groupValues[1].trim()
+                remaining = remaining.replace(inlineQuote.value, "").trim()
+            }
+
+            if (remaining.isBlank() && imageUrls.isEmpty() && smileyUrls.isEmpty() && quoteText.isNullOrBlank()) {
+                continue
+            }
+
+            val uidCandidates = if (!uid.isNullOrBlank()) {
+                listOf(
+                    resolveUrl("customavatars/$uid.png"),
+                    resolveUrl("customavatars/$uid.jpg"),
+                    resolveUrl("customavatars/$uid.gif")
+                )
+            } else {
+                emptyList()
+            }
+            val primaryAvatar = explicitAvatar ?: uidCandidates.firstOrNull()
+            val fallbacks = if (explicitAvatar != null) uidCandidates else uidCandidates.drop(1)
+
+            val finalAuthor = author.ifBlank { "车友" }
+            messages.add(
+                ChatMessage(
+                    id = "chat_${idx}_${finalAuthor.hashCode()}_${timestamp}_${remaining.hashCode()}_${imageUrls.size}",
+                    author = finalAuthor,
+                    uid = uid,
+                    avatarUrl = primaryAvatar,
+                    fallbackAvatarUrls = fallbacks,
+                    content = remaining,
+                    quoteText = quoteText,
+                    imageUrls = imageUrls,
+                    smileyUrls = smileyUrls,
+                    timestamp = timestamp,
+                    isSelf = !currentUsername.isNullOrBlank() && finalAuthor.equals(currentUsername, ignoreCase = true)
+                )
+            )
+        }
+
+        val onlineCount = Regex("""在线\s*[:：]?\s*(\d+)""").find(doc.text())?.groupValues?.getOrNull(1)?.toIntOrNull()
+        return ChatRoomState(
+            messages = messages,
+            onlineCount = onlineCount,
+            sendEndpoint = "chat_ajax.php",
+            formHash = formHash,
+            statusNote = if (messages.isEmpty()) "聊天室暂时没有消息，发一条打个招呼吧" else null,
+            requiresLogin = false,
+            requiresLoginToSend = currentUsername.isNullOrBlank()
+        )
+    }
+
+    fun parseJavascriptModFeed(jsBody: String, defaultForumName: String): List<PortalHighlightItem> {
+        val raw = jsBody.trim()
+        if (raw.isEmpty()) return emptyList()
+        val unwrapped = Regex("""document\.write\(\s*"([\s\S]*)"\s*\)\s*;?""")
+            .find(raw)?.groupValues?.getOrNull(1)
+            ?.replace("\\\"", "\"")
+            ?.replace("\\'", "'")
+            ?.replace("\\/", "/")
+            ?.replace("\\&nbsp;", "'")
+            ?: raw
+        val doc = Jsoup.parseBodyFragment(unwrapped)
+        return doc.select("a[href*=viewthread]").mapNotNull { a ->
+            val tid = extractTid(a.attr("href")) ?: return@mapNotNull null
+            val fullTitle = a.attr("title").ifBlank { a.text() }
+                .replace("\u00A0", " ")
+                .replace("\\&nbsp;", "'")
+                .trim()
+            if (fullTitle.isBlank()) return@mapNotNull null
+            PortalHighlightItem(
+                tid = tid,
+                title = fullTitle,
+                author = "",
+                forumName = defaultForumName
+            )
+        }.distinctBy { it.tid }
+    }
+
+    fun parseSmiliesAjaxPage(rawXmlOrHtml: String, requestedTypeId: String): SmiliesAjaxPage {
+        val cdata = Regex("""<!\[CDATA\[([\s\S]*?)]]>""").find(rawXmlOrHtml)?.groupValues?.getOrNull(1)
+            ?: rawXmlOrHtml
+        val doc = Jsoup.parse(cdata)
+        val packName = doc.selectFirst("#_popup_smileytypes, h4 span")?.text()?.trim()
+            ?.takeIf { it.isNotBlank() } ?: "本地表情"
+        val items = doc.select("table[summary=smilies] img, td img[src*=smilies]").mapNotNull { img ->
+            val src = img.attr("src").trim()
+            val code = img.attr("alt").trim()
+            if (src.isBlank() || code.isBlank()) return@mapNotNull null
+            ForumSmileyItem(code = code, imageUrl = resolveUrl(src))
+        }.distinctBy { it.code }
+
+        val stypeRegex = Regex("""stypeid=(\d+)""")
+        val otherPacks = doc.select("#_popup_smileytypes_menu a[href*=stypeid=]").mapNotNull { a ->
+            val id = stypeRegex.find(a.attr("href"))?.groupValues?.getOrNull(1) ?: return@mapNotNull null
+            val name = a.text().trim()
+            if (name.isBlank()) null else id to name
+        }
+        val totalPages = parseTotalPages(doc, 1)
+        return SmiliesAjaxPage(
+            stypeId = requestedTypeId,
+            packName = packName,
+            items = items,
+            totalPages = totalPages,
+            otherPacks = otherPacks
+        )
+    }
+
+    private fun parseTotalPages(doc: Document, currentPage: Int): Int {
+        val pagesDiv = doc.selectFirst("div.pages") ?: return currentPage
+        var maxPage = currentPage
+        pagesDiv.select("a.last").firstOrNull()?.let { last ->
+            Regex("""(\d+)""").find(last.text())?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
+                if (it > maxPage) maxPage = it
+            }
+            pageRegex.find(last.attr("href"))?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
+                if (it > maxPage) maxPage = it
+            }
+        }
+        pagesDiv.select("a[href*=page=]").forEach { a ->
+            pageRegex.find(a.attr("href"))?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
+                if (it > maxPage) maxPage = it
+            }
+        }
+        return maxPage
+    }
+}

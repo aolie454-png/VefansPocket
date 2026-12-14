@@ -1,0 +1,387 @@
+package com.vefans.pocket.data.model
+
+enum class StyleMode(val label: String, val subtitle: String) {
+    MODERN("现代简约风", "参考 Threads / Notion · 内容优先、柔和留白"),
+    FORUM("经典论坛风", "参考 GitHub / HF · 高信息密度、等宽计数")
+}
+
+enum class ThemeMode(val label: String) {
+    SYSTEM("跟随系统"),
+    LIGHT("浅色模式"),
+    DARK("深色模式")
+}
+
+data class MirrorNode(
+    val url: String,
+    val label: String,
+    val isBuiltIn: Boolean = true,
+    val latencyMs: Long? = null,
+    val status: MirrorStatus = MirrorStatus.UNKNOWN
+) {
+    val host: String
+        get() = url.removePrefix("https://").removePrefix("http://").substringBefore("/")
+}
+
+enum class MirrorStatus {
+    UNKNOWN, CHECKING, ONLINE, FAILED
+}
+
+data class PortalPushItem(
+    val tid: String?,
+    val url: String,
+    val title: String,
+    val imageUrl: String
+)
+
+data class PortalData(
+    val moderatorPushes: List<PortalPushItem> = emptyList(),
+    val latestThreads: List<PortalHighlightItem> = emptyList(),
+    val latestReplies: List<PortalHighlightItem> = emptyList(),
+    val hotThreads: List<PortalHighlightItem> = emptyList(),
+    val omsiLatestMods: List<PortalHighlightItem> = emptyList(),
+    val ets2LatestMods: List<PortalHighlightItem> = emptyList(),
+    val categories: List<BoardCategory> = emptyList(),
+    val currentUser: AuthSession? = null,
+    val formHash: String? = null
+)
+
+data class PortalHighlightItem(
+    val tid: String,
+    val title: String,
+    val author: String,
+    val forumName: String = "",
+    val publishTime: String = "",
+    val views: String = "",
+    val replies: String = "",
+    val lastPostTime: String = ""
+)
+
+data class BoardCategory(
+    val gid: String,
+    val name: String,
+    val moderators: List<String> = emptyList(),
+    val boards: List<BoardItem> = emptyList()
+)
+
+data class BoardItem(
+    val fid: String,
+    val name: String,
+    val description: String = "",
+    val todayPosts: String = "",
+    val iconUrl: String? = null,
+    val lastPostTitle: String = "",
+    val lastPostTid: String? = null,
+    val lastPostAuthor: String = ""
+)
+
+data class ThreadTypeFilter(
+    val typeId: String,
+    val name: String
+)
+
+data class ForumPageData(
+    val fid: String,
+    val forumName: String,
+    val subForums: List<BoardItem> = emptyList(),
+    val typeFilters: List<ThreadTypeFilter> = emptyList(),
+    val threads: List<ThreadSummary> = emptyList(),
+    val currentPage: Int = 1,
+    val totalPages: Int = 1,
+    val formHash: String? = null,
+    val canPost: Boolean = true,
+    val accessDeniedMessage: String? = null
+)
+
+data class ThreadSummary(
+    val tid: String,
+    val title: String,
+    val typeName: String? = null,
+    val author: String,
+    val authorUid: String? = null,
+    val postDate: String = "",
+    val replies: String = "0",
+    val views: String = "0",
+    val lastPoster: String = "",
+    val lastPostTime: String = "",
+    val isSticky: Boolean = false,
+    val stickyLabel: String? = null,
+    val isDigest: Boolean = false,
+    val hasAttachment: Boolean = false,
+    val hasImage: Boolean = false,
+    val price: String? = null
+)
+
+data class ThreadDetailData(
+    val tid: String,
+    val fid: String = "",
+    val forumName: String = "",
+    val title: String,
+    val currentPage: Int = 1,
+    val totalPages: Int = 1,
+    val totalReplies: Int = 0,
+    val authorUid: String? = null,
+    val posts: List<PostItem> = emptyList(),
+    val formHash: String? = null,
+    val quickReplyAction: String? = null,
+    val replyNotice: String? = null,
+    val accessDeniedMessage: String? = null
+)
+
+data class UserMedal(
+    val iconUrl: String,
+    val title: String
+)
+
+data class VerifiedModBadge(
+    val title: String,
+    val imageUrl: String? = null,
+    val url: String? = null
+)
+
+data class PostRatingItem(
+    val rater: String,
+    val raterUid: String? = null,
+    val avatarUrl: String? = null,
+    val creditName: String,
+    val scoreDelta: String,
+    val time: String = "",
+    val reason: String = ""
+)
+
+data class PostItem(
+    val pid: String,
+    val floorNumber: Int,
+    val floorLabel: String,
+    val author: String,
+    val authorUid: String? = null,
+    val avatarUrl: String? = null,
+    val userGroup: String = "",
+    val credits: String = "",
+    val authorStats: List<Pair<String, String>> = emptyList(),
+    val medals: List<UserMedal> = emptyList(),
+    val verifiedBadges: List<VerifiedModBadge> = emptyList(),
+    val locationTag: String? = null,
+    val deviceTag: String? = null,
+    val postTime: String = "",
+    val lastEditInfo: String? = null,
+    val lastEditTime: String? = null,
+    val isAuthor: Boolean = false,
+    val blocks: List<PostContentBlock> = emptyList(),
+    val ratings: List<PostRatingItem> = emptyList(),
+    val attachments: List<AttachmentItem> = emptyList(),
+    val quoteUrl: String? = null,
+    val pmUrl: String? = null
+)
+
+enum class TextAlignMode {
+    START, CENTER, END
+}
+
+data class RichSpan(
+    val text: String = "",
+    val bold: Boolean = false,
+    val italic: Boolean = false,
+    val underline: Boolean = false,
+    val strikethrough: Boolean = false,
+    val colorHex: String? = null,
+    val fontScale: Float = 1.0f,
+    val linkUrl: String? = null,
+    val smileyUrl: String? = null
+)
+
+sealed interface PostContentBlock {
+    data class RichParagraph(
+        val spans: List<RichSpan>,
+        val alignment: TextAlignMode = TextAlignMode.START,
+        val backgroundImageUrl: String? = null,
+        val isBannerCard: Boolean = false
+    ) : PostContentBlock {
+        val plainText: String
+            get() = spans.joinToString("") { it.text }
+    }
+
+    data class Quote(
+        val title: String,
+        val spans: List<RichSpan>,
+        val content: String = spans.joinToString("") { it.text },
+        val preserveFormatting: Boolean = false
+    ) : PostContentBlock
+
+    data class CodeBlock(
+        val title: String = "代码",
+        val code: String
+    ) : PostContentBlock
+
+    data class Table(
+        val rows: List<List<String>>
+    ) : PostContentBlock
+
+    data class Image(
+        val url: String,
+        val caption: String? = null,
+        val originalUrl: String? = null
+    ) : PostContentBlock
+    data class HiddenReplyRequired(
+        val message: String,
+        val requiresLogin: Boolean = false
+    ) : PostContentBlock
+    data class UnlockedNotice(val message: String) : PostContentBlock
+    data class PaidContent(
+        val message: String,
+        val priceText: String,
+        val buyUrl: String? = null,
+        val tid: String? = null,
+        val aid: String? = null
+    ) : PostContentBlock
+    data class Divider(val label: String? = null) : PostContentBlock
+}
+
+data class InlineLink(
+    val label: String,
+    val url: String
+)
+
+data class AttachmentItem(
+    val aid: String,
+    val fileName: String,
+    val downloadUrl: String,
+    val previewImageUrl: String? = null,
+    val sizeText: String = "",
+    val downloadsText: String = "",
+    val priceText: String? = null,
+    val isImage: Boolean = false,
+    val needsPurchase: Boolean = false,
+    val buyUrl: String? = null
+)
+
+data class SearchPageData(
+    val keyword: String,
+    val results: List<SearchResultItem> = emptyList(),
+    val currentPage: Int = 1,
+    val totalPages: Int = 1,
+    val nextPageUrl: String? = null,
+    val noticeMessage: String? = null
+)
+
+data class SearchResultItem(
+    val tid: String,
+    val title: String,
+    val forumName: String = "",
+    val author: String = "",
+    val replies: String = "",
+    val views: String = "",
+    val lastPostTime: String = ""
+)
+
+data class AuthSession(
+    val username: String,
+    val uid: String? = null,
+    val avatarUrl: String? = null,
+    val userGroup: String = "",
+    val customTitle: String = "",
+    val onlineStatus: String = "",
+    val creditsSummary: List<Pair<String, String>> = emptyList(),
+    val profileDetails: List<Pair<String, String>> = emptyList(),
+    val medals: List<UserMedal> = emptyList(),
+    val signature: String = "",
+    val recentPosts: List<UserThreadRecord> = emptyList(),
+    val unreadPmCount: Int = 0
+)
+
+data class LoginFormState(
+    val formHash: String,
+    val actionUrl: String,
+    val securityQuestions: List<Pair<String, String>> = defaultSecurityQuestions,
+    val seccodeImageUrl: String? = null,
+    val secqaaQuestion: String? = null
+) {
+    companion object {
+        val defaultSecurityQuestions = listOf(
+            "0" to "无安全提问",
+            "1" to "母亲的名字",
+            "2" to "爷爷的名字",
+            "3" to "父亲出生的城市",
+            "4" to "您其中一位老师的名字",
+            "5" to "您个人计算机的型号",
+            "6" to "您最喜欢的餐馆名称",
+            "7" to "证件的最后四位数字"
+        )
+    }
+}
+
+data class UserThreadRecord(
+    val tid: String,
+    val title: String,
+    val forumName: String = "",
+    val postTime: String = "",
+    val statusText: String = ""
+)
+
+data class PmItem(
+    val id: String,
+    val sender: String,
+    val senderUid: String? = null,
+    val avatarUrl: String? = null,
+    val fallbackAvatarUrls: List<String> = emptyList(),
+    val subject: String,
+    val preview: String = "",
+    val time: String = "",
+    val isUnread: Boolean = false,
+    val detailUrl: String? = null
+)
+
+data class ChatMessage(
+    val id: String,
+    val author: String,
+    val uid: String? = null,
+    val avatarUrl: String? = null,
+    val fallbackAvatarUrls: List<String> = emptyList(),
+    val content: String,
+    val quoteText: String? = null,
+    val imageUrls: List<String> = emptyList(),
+    val smileyUrls: List<String> = emptyList(),
+    val timestamp: String,
+    val isSelf: Boolean = false,
+    val isSystem: Boolean = false
+)
+
+data class ChatRoomState(
+    val messages: List<ChatMessage> = emptyList(),
+    val onlineCount: Int? = null,
+    val sendEndpoint: String? = "chat_ajax.php",
+    val formHash: String? = null,
+    val statusNote: String? = null,
+    val requiresLogin: Boolean = false,
+    val requiresLoginToSend: Boolean = true
+)
+
+data class NewThreadFormMeta(
+    val fid: String,
+    val forumName: String,
+    val formHash: String,
+    val actionUrl: String,
+    val typeOptions: List<ThreadTypeFilter> = emptyList(),
+    val canUploadAttach: Boolean = true,
+    val postTime: String = "",
+    val uid: String = "",
+    val hash: String = ""
+)
+
+data class ForumSmileyItem(
+    val code: String,
+    val imageUrl: String
+)
+
+data class ForumSmileyPack(
+    val stypeId: String,
+    val name: String,
+    val items: List<ForumSmileyItem>
+)
+
+data class SmiliesAjaxPage(
+    val stypeId: String,
+    val packName: String,
+    val items: List<ForumSmileyItem>,
+    val totalPages: Int,
+    val otherPacks: List<Pair<String, String>>
+)

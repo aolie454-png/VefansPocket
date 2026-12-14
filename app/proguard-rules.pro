@@ -1,0 +1,9 @@
+-keep class com.vefans.pocket.data.model.** { *; }
+-keep class org.jsoup.** { *; }
+-dontwarn org.jsoup.**
+-dontwarn okhttp3.**
+-dontwarn okio.**
+-dontwarn javax.annotation.**
+-dontwarn org.conscrypt.**
+-dontwarn org.openjsse.**
+-dontwarn org.bouncycastle.**
