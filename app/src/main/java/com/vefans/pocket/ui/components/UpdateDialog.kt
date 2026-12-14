@@ -22,7 +22,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -30,6 +29,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -164,59 +164,55 @@ fun AppUpdateDialog(
                     }
                 }
             } else {
-                VefansPrimaryButton(
-                    text = if (info.apkDownloadUrl != null) "立即更新" else "前往下载",
-                    onClick = {
-                        if (info.apkDownloadUrl == null) {
-                            openInBrowser(info.releasePageUrl)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    VefansSecondaryButton(
+                        text = if (showIgnoreOption && onIgnoreVersion != null) "忽略此版本" else "暂不更新",
+                        onClick = {
+                            if (showIgnoreOption && onIgnoreVersion != null) {
+                                onIgnoreVersion(info.versionName)
+                            }
                             onDismiss()
-                        } else {
-                            scope.launch {
-                                isDownloading = true
-                                downloadError = null
-                                downloadedBytes = 0L
-                                val result = AppUpdateManager.downloadApk(context, info) { dl, total ->
-                                    scope.launch(Dispatchers.Main) {
-                                        downloadedBytes = dl
-                                        if (total > 0L) totalBytes = total
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                    VefansPrimaryButton(
+                        text = if (info.apkDownloadUrl != null) "立即更新" else "前往下载",
+                        onClick = {
+                            if (info.apkDownloadUrl == null) {
+                                openInBrowser(info.releasePageUrl)
+                                onDismiss()
+                            } else {
+                                scope.launch {
+                                    isDownloading = true
+                                    downloadError = null
+                                    downloadedBytes = 0L
+                                    val result = AppUpdateManager.downloadApk(context, info) { dl, total ->
+                                        scope.launch(Dispatchers.Main) {
+                                            downloadedBytes = dl
+                                            if (total > 0L) totalBytes = total
+                                        }
                                     }
-                                }
-                                isDownloading = false
-                                result.onSuccess { file ->
-                                    withContext(Dispatchers.Main) {
-                                        AppUpdateManager.installApk(context, file)
-                                            .onSuccess { onDismiss() }
-                                            .onFailure {
-                                                downloadError = "拉起安装器失败，请尝试浏览器下载"
-                                            }
+                                    isDownloading = false
+                                    result.onSuccess { file ->
+                                        withContext(Dispatchers.Main) {
+                                            AppUpdateManager.installApk(context, file)
+                                                .onSuccess { onDismiss() }
+                                                .onFailure {
+                                                    downloadError = "拉起安装器失败，请稍后重试"
+                                                }
+                                        }
+                                    }.onFailure { err ->
+                                        downloadError = err.message ?: "下载失败，请稍后重试"
                                     }
-                                }.onFailure { err ->
-                                    downloadError = err.message ?: "下载失败，可点击浏览器下载"
                                 }
                             }
-                        }
-                    }
-                )
-            }
-        },
-        dismissButton = {
-            Row {
-                if (!isDownloading) {
-                    TextButton(onClick = { openInBrowser(info.releasePageUrl) }) {
-                        Text("浏览器打开", color = colors.inkSecondary)
-                    }
-                    if (showIgnoreOption && onIgnoreVersion != null) {
-                        TextButton(onClick = {
-                            onIgnoreVersion(info.versionName)
-                            onDismiss()
-                        }) {
-                            Text("忽略此版本", color = colors.inkMuted)
-                        }
-                    } else {
-                        TextButton(onClick = onDismiss) {
-                            Text("暂不更新", color = colors.inkMuted)
-                        }
-                    }
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
                 }
             }
         }
