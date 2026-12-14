@@ -1611,35 +1611,30 @@ class VefansHtmlParser(
 
     private fun parseAttachments(contentCell: Element, tid: String): List<AttachmentItem> {
         val items = mutableListOf<AttachmentItem>()
-        val attachBlocks = contentCell.select("div.postattachlist dl.t_attachlist, div.t_attachlist, dl.t_attachlist, div.postattachlist div.t_attach")
-        for (block in attachBlocks) {
-            val link = block.selectFirst("a[href*=attachment.php], a[href*=attachment.html]") ?: continue
+        val seenAids = mutableSetOf<String>()
+
+        fun extractAttachmentFrom(
+            link: Element,
+            fullText: String,
+            buyLink: Element?,
+            directImgUrl: String?
+        ) {
             val href = link.attr("href")
+            if (href.contains("action=attachpay", true) || href.contains("action=pay", true)) return
             val aid = aidRegex.find(href)?.groupValues?.getOrNull(1) ?: href.hashCode().toString()
+            if (!seenAids.add(aid)) return
+
             val fileName = link.text().trim().ifBlank { "附件_$aid" }
-            val fullText = block.text()
             val sizeText = Regex("""([\d.]+\s*[KMGTP]?B)\b""", RegexOption.IGNORE_CASE)
                 .find(fullText)?.groupValues?.getOrNull(1).orEmpty()
             val dlText = Regex("""下载次数:\s*(\d+)|下載次數:\s*(\d+)""")
                 .find(fullText)?.groupValues?.drop(1)?.firstOrNull { it.isNotBlank() }?.let { "下载 $it 次" }.orEmpty()
-            val buyLink = block.selectFirst("a[href*=action=attachpay], a[href*=action=pay]")
             val priceText = Regex("""(?:售价|售價)\s*[:：]\s*([^,，|\[\(\n]+)""")
                 .find(fullText)?.groupValues?.getOrNull(1)?.trim()
                 ?.replace(Regex("""\s*(?:购买|購買|查看记录|查看記錄|记录|記錄|下载|下載).*$"""), "")
                 ?.trim()
                 ?.takeIf { it.isNotBlank() }
                 ?.let(::toSimplifiedUiText)
-
-            // Check if block directly contains a preview/full <img> for this attachment
-            val directImg = block.select("img").firstOrNull { img ->
-                val s = (img.attr("file").ifBlank { img.attr("data-src") }.ifBlank { img.attr("src") }).lowercase()
-                s.isNotBlank() && !s.contains("attachicons") && !s.contains("attachimg.gif") && !s.contains("images/common/")
-            }
-            val directImgUrl = directImg?.let { img ->
-                val zoomSrc = Regex("""zoom\(\s*this\s*,\s*['"]([^'"]+)['"]""").find(img.attr("onclick"))?.groupValues?.getOrNull(1)
-                val raw = zoomSrc ?: img.attr("file").ifBlank { img.attr("data-src") }.ifBlank { img.attr("src") }
-                raw.takeIf { it.isNotBlank() }?.let(resolveUrl)
-            }
 
             val isImage = directImgUrl != null || imageExtRegex.containsMatchIn(fileName)
             val resolvedDownload = resolveUrl(href)
@@ -1665,7 +1660,53 @@ class VefansHtmlParser(
                 )
             )
         }
-        return items.distinctBy { it.aid }
+
+        // 1. Standard bottom attachment list blocks
+        val attachBlocks = contentCell.select("div.postattachlist dl.t_attachlist, div.t_attachlist, dl.t_attachlist, div.postattachlist div.t_attach")
+        for (block in attachBlocks) {
+            val link = block.selectFirst("a[href*=attachment.php], a[href*=attachment.html]") ?: continue
+            val buyLink = block.selectFirst("a[href*=action=attachpay], a[href*=action=pay]")
+            val directImg = block.select("img").firstOrNull { img ->
+                val s = (img.attr("file").ifBlank { img.attr("data-src") }.ifBlank { img.attr("src") }).lowercase()
+                s.isNotBlank() && !s.contains("attachicons") && !s.contains("attachimg.gif") && !s.contains("images/common/")
+            }
+            val directImgUrl = directImg?.let { img ->
+                val zoomSrc = Regex("""zoom\(\s*this\s*,\s*['"]([^'"]+)['"]""").find(img.attr("onclick"))?.groupValues?.getOrNull(1)
+                val raw = zoomSrc ?: img.attr("file").ifBlank { img.attr("data-src") }.ifBlank { img.attr("src") }
+                raw.takeIf { it.isNotBlank() }?.let(resolveUrl)
+            }
+            extractAttachmentFrom(link, block.text(), buyLink, directImgUrl)
+        }
+
+        // 2. Inline [attach] file attachments embedded inside post body (<span id="attach_123"> + companion #attach_123_menu)
+        for (span in contentCell.select("span[id^=attach_]")) {
+            val spanId = span.id()
+            if (spanId.endsWith("_menu")) continue
+            val link = span.selectFirst("a[href*=attachment.php], a[href*=attachment.html]") ?: continue
+            val menu = contentCell.selectFirst("#${spanId}_menu")
+            val combinedText = buildString {
+                append(span.text())
+                if (menu != null) {
+                    append(' ')
+                    append(menu.text())
+                }
+            }
+            val buyLink = span.selectFirst("a[href*=action=attachpay], a[href*=action=pay]")
+                ?: menu?.selectFirst("a[href*=action=attachpay], a[href*=action=pay]")
+            extractAttachmentFrom(link, combinedText, buyLink, directImgUrl = null)
+        }
+
+        // 3. Fallback: any remaining direct attachment.php links inside post body (e.g. non-standard inline attachment markup)
+        for (link in contentCell.select("a[href*=attachment.php], a[href*=attachment.html]")) {
+            if (link.parents().any { it.hasClass("t_attach") || it.id().endsWith("_menu") }) continue
+            val label = link.text().trim()
+            if (label.isBlank() || label == "下载" || label == "下載") continue
+            val containerText = link.parent()?.text().orEmpty()
+            val buyLink = link.parent()?.selectFirst("a[href*=action=attachpay], a[href*=action=pay]")
+            extractAttachmentFrom(link, containerText, buyLink, directImgUrl = null)
+        }
+
+        return items
     }
 
     fun parseSearchResults(html: String, keyword: String, currentPage: Int): SearchPageData {

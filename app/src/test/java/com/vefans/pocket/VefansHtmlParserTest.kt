@@ -624,4 +624,45 @@ class VefansHtmlParserTest {
             assertTrue("Login form should have security questions", form.securityQuestions.size >= 5)
         }
     }
+
+    @Test
+    fun parseThread_extractsInlineAttachFileIntoAttachments() {
+        val html = """
+            <html><body>
+            <div id="nav"><a href="forumdisplay.php?fid=14">生活心情分享</a></div>
+            <h1>【原】掌上Vefans v1.0.2</h1>
+            <table id="pid999001" class="plhin">
+              <tr>
+                <td class="postauthor"><cite><a href="space.php?uid=350756">慕黑</a></cite></td>
+                <td class="postcontent">
+                  <div class="postinfo"><strong>1#</strong> 发表于 2026-12-14 13:16</div>
+                  <div class="t_msgfont" id="postmessage_999001">
+                    站内下载链接：<br />
+                    <span style="white-space: nowrap" id="attach_888123" onmouseover="showMenu(this.id, false, 2)">
+                      <img src="images/attachicons/rar.gif" border="0" class="absmiddle" alt="" />
+                      <a href="attachment.php?aid=888123&amp;k=abc123&amp;t=1700000000" target="_blank"><strong>VefansPocket-v1.0.2-release.apk</strong></a> (2.05 MB)
+                    </span>
+                    <div class="t_attach" id="attach_888123_menu" style="position: absolute; display: none">
+                      <a href="attachment.php?aid=888123&amp;k=abc123&amp;t=1700000000" target="_blank"><strong>下载</strong></a> (2.05 MB)<br />
+                      2026-12-14 13:16, 下载次数: 12<br />
+                    </div>
+                  </div>
+                </td>
+              </tr>
+            </table>
+            </body></html>
+        """.trimIndent()
+
+        val detail = parser.parseThread(html, "256600", 1)
+        assertEquals(1, detail.posts.size)
+        val post = detail.posts[0]
+        assertEquals(1, post.attachments.size)
+        val attach = post.attachments[0]
+        assertEquals("888123", attach.aid)
+        assertEquals("VefansPocket-v1.0.2-release.apk", attach.fileName)
+        assertEquals("2.05 MB", attach.sizeText)
+        assertEquals("下载 12 次", attach.downloadsText)
+        assertEquals(false, attach.isImage)
+        assertTrue(attach.downloadUrl.contains("attachment.php?aid=888123"))
+    }
 }

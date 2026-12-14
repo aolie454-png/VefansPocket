@@ -151,6 +151,7 @@ import com.vefans.pocket.ui.components.VefansHairline
 import com.vefans.pocket.ui.components.VefansJumpPageDialog
 import com.vefans.pocket.ui.components.VefansPaginationBar
 import com.vefans.pocket.ui.components.VefansPrimaryButton
+import com.vefans.pocket.ui.components.VefansSecondaryButton
 import com.vefans.pocket.ui.components.VefansTopBar
 import com.vefans.pocket.ui.theme.VefansTheme
 import com.vefans.pocket.ui.theme.boardTagColors
@@ -1808,25 +1809,19 @@ private fun PostFloorCard(
                                     color = colors.inkSecondary
                                 )
                                 Spacer(Modifier.height(10.dp))
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
                                     VefansPrimaryButton(
                                         text = if (block.requiresLogin) "去登录" else "回复查看",
                                         onClick = { onFocusReply(block.requiresLogin) }
                                     )
                                     if (!block.requiresLogin) {
-                                        Surface(
-                                            shape = dimens.buttonShape,
-                                            color = colors.canvas,
-                                            border = BorderStroke(0.75.dp, colors.hairline),
-                                            modifier = Modifier.clickable(onClick = onQuickFillThanks)
-                                        ) {
-                                            Text(
-                                                text = "填入感谢语",
-                                                style = MaterialTheme.typography.labelLarge,
-                                                color = colors.inkPrimary,
-                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
-                                            )
-                                        }
+                                        VefansSecondaryButton(
+                                            text = "填入感谢语",
+                                            onClick = onQuickFillThanks
+                                        )
                                     }
                                 }
                             }

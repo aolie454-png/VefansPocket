@@ -45,6 +45,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -58,6 +59,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
@@ -275,7 +277,7 @@ fun VefansPrimaryButton(
             contentColor = colors.onPrimary
         ),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 9.dp),
-        modifier = modifier
+        modifier = modifier.height(40.dp)
     ) {
         if (loading) {
             CircularProgressIndicator(
@@ -284,6 +286,41 @@ fun VefansPrimaryButton(
                 color = colors.onPrimary
             )
             Spacer(Modifier.width(8.dp))
+        }
+        Text(text = text, style = MaterialTheme.typography.titleSmall)
+    }
+}
+
+@Composable
+fun VefansSecondaryButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    leadingIcon: ImageVector? = null,
+    enabled: Boolean = true
+) {
+    val colors = VefansTheme.colors
+    val dimens = VefansTheme.dimens
+    OutlinedButton(
+        onClick = onClick,
+        enabled = enabled,
+        shape = dimens.buttonShape,
+        border = BorderStroke(0.75.dp, colors.hairline),
+        colors = ButtonDefaults.outlinedButtonColors(
+            containerColor = colors.canvas,
+            contentColor = colors.inkPrimary
+        ),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 9.dp),
+        modifier = modifier.height(40.dp)
+    ) {
+        if (leadingIcon != null) {
+            Icon(
+                imageVector = leadingIcon,
+                contentDescription = null,
+                tint = colors.inkPrimary,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(Modifier.width(6.dp))
         }
         Text(text = text, style = MaterialTheme.typography.titleSmall)
     }
@@ -396,33 +433,17 @@ fun ErrorStateView(
                 textAlign = TextAlign.Center
             )
             Spacer(Modifier.height(16.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 VefansPrimaryButton(text = "重试", onClick = onRetry)
                 if (secondaryActionText != null && onSecondaryAction != null) {
-                    Surface(
-                        shape = VefansTheme.dimens.buttonShape,
-                        color = colors.canvas,
-                        border = BorderStroke(0.75.dp, colors.hairline),
-                        modifier = Modifier.clickable(onClick = onSecondaryAction)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Refresh,
-                                contentDescription = null,
-                                tint = colors.inkPrimary,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = secondaryActionText,
-                                style = MaterialTheme.typography.titleSmall,
-                                color = colors.inkPrimary
-                            )
-                        }
-                    }
+                    VefansSecondaryButton(
+                        text = secondaryActionText,
+                        leadingIcon = Icons.Outlined.Refresh,
+                        onClick = onSecondaryAction
+                    )
                 }
             }
         }
