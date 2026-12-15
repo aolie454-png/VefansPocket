@@ -67,7 +67,9 @@ class MirrorFailoverInterceptor(
 
                 val isSafeMethod = original.method.equals("GET", ignoreCase = true) ||
                     original.method.equals("HEAD", ignoreCase = true)
-                if (response.code in 500..599 && isSafeMethod && index < candidates.lastIndex) {
+                val isKnownPartial500 = origUrl.encodedPath.endsWith("space.php", ignoreCase = true) &&
+                    origUrl.query?.contains("viewpro", ignoreCase = true) == true
+                if (response.code in 500..599 && isSafeMethod && !isKnownPartial500 && index < candidates.lastIndex) {
                     mirrorManager.markMirrorResult(mirrorBase, online = false)
                     lastResponse = response
                     continue

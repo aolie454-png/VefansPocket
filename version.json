@@ -1,14 +1,14 @@
 {
-    "tag_name": "v1.0.7",
-    "name": "v1.0.7",
-    "published_at": "2026-12-15T00:10:00Z",
-    "html_url": "https://github.com/aolie454-png/VefansPocket/releases/tag/v1.0.7",
-    "body": "## 掌上Vefans v1.0.7 热修更新说明\n\n### 关键修复\n- **修复回帖显示「回复成功」但实际未发出的问题**：\n  - 统一 `POST post.php` 与全站一致的桌面 `User-Agent`，并携带正确的当前帖子页 `Referer`，避免触发原站移动端分流或会话校验拦截。\n  - 补全回帖 `posttime` 与缺失 `fid` 自动解析；遇到过期 `formhash` / 来路校验失败时自动刷新凭证重试一次。\n  - 严格校验服务端回执：不再将「字数不足 / 灌水间隔 / 验证串不符 / 退回表单」等服务端报错误判为回帖成功；触发版主审核时会明确提示「回复已提交，等待版主审核」。\n- **发新帖同步加固**：采用同样的严格回执校验与正确 `Referer`，防止静默失败。",
+    "tag_name": "v1.0.8",
+    "name": "v1.0.8",
+    "published_at": "2026-12-15T01:34:00Z",
+    "html_url": "https://github.com/aolie454-png/VefansPocket/releases/tag/v1.0.8",
+    "body": "- 修复查看他人个人空间时资料不显示的问题\n- 他人资料页新增「个人帖子搜索」，可查看 TA 发的全部帖子\n- 站内搜索与个人帖子搜索底部改为数字翻页栏，支持跳页",
     "assets": [
         {
-            "name": "VefansPocket-v1.0.7-release.apk",
+            "name": "VefansPocket-v1.0.8-release.apk",
             "size": 15219061,
-            "browser_download_url": "https://github.com/aolie454-png/VefansPocket/releases/download/v1.0.7/VefansPocket-v1.0.7-release.apk"
+            "browser_download_url": "https://github.com/aolie454-png/VefansPocket/releases/download/v1.0.8/VefansPocket-v1.0.8-release.apk"
         }
     ]
 }

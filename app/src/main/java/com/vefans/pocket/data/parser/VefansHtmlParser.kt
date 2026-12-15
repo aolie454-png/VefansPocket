@@ -1788,12 +1788,23 @@ class VefansHtmlParser(
         } else null
 
         val nextUrl = doc.selectFirst("div.pages a.next")?.attr("href")?.let(resolveUrl)
+        val samplePageHref = doc.selectFirst("div.pages a[href*=page=]")?.attr("href")?.let(resolveUrl)
+            ?: nextUrl
+        val pageUrlTemplate = samplePageHref?.let { href ->
+            when {
+                Regex("""([?&])page=\d+""", RegexOption.IGNORE_CASE).containsMatchIn(href) ->
+                    href.replace(Regex("""([?&])page=\d+""", RegexOption.IGNORE_CASE), "$1page={page}")
+                href.contains("?") -> "$href&page={page}"
+                else -> "$href?page={page}"
+            }
+        }
         return SearchPageData(
             keyword = keyword,
             results = results.distinctBy { it.tid },
             currentPage = currentPage,
             totalPages = parseTotalPages(doc, currentPage),
             nextPageUrl = nextUrl,
+            pageUrlTemplate = pageUrlTemplate,
             noticeMessage = notice
         )
     }

@@ -62,6 +62,7 @@ import com.vefans.pocket.ui.components.VefansAvatar
 import com.vefans.pocket.ui.components.VefansBadge
 import com.vefans.pocket.ui.components.VefansCard
 import com.vefans.pocket.ui.components.VefansHairline
+import com.vefans.pocket.ui.components.VefansPaginationBar
 import com.vefans.pocket.ui.components.VefansPrimaryButton
 import com.vefans.pocket.ui.components.VefansTopBar
 import com.vefans.pocket.ui.theme.VefansTheme
@@ -256,7 +257,7 @@ fun SearchScreen(
                     ) {
                         item {
                             Text(
-                                text = "找到 ${data.results.size} 条结果 · 第 ${data.currentPage} 页",
+                                text = "找到 ${data.results.size} 条结果 · 第 ${data.currentPage}/${data.totalPages} 页",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = colors.inkMuted,
                                 modifier = Modifier.padding(
@@ -273,19 +274,20 @@ fun SearchScreen(
                                 onClick = { onOpenThread(item.tid, item.title) }
                             )
                         }
-                        if (!data.nextPageUrl.isNullOrBlank()) {
-                            item {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(16.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    VefansPrimaryButton(
-                                        text = "加载下一页",
-                                        onClick = { executeSearch(data.keyword, data.currentPage + 1, data.nextPageUrl) }
+                        if (data.totalPages > 1) {
+                            item(key = "search_pagination") {
+                                VefansPaginationBar(
+                                    currentPage = data.currentPage,
+                                    totalPages = data.totalPages,
+                                    onSelectPage = { target ->
+                                        val targetUrl = data.urlForPage(target)
+                                        executeSearch(data.keyword, target, targetUrl)
+                                    },
+                                    modifier = Modifier.padding(
+                                        horizontal = dimens.screenHorizontalPadding,
+                                        vertical = 8.dp
                                     )
-                                }
+                                )
                             }
                         }
                     }

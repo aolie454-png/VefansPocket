@@ -751,4 +751,41 @@ class VefansHtmlParserTest {
         val decoded = parser.parsePmDetailBody(b64Html)
         assertTrue("Should decode NOTIF_B64 UTF-8 HTML, got: $decoded", decoded.contains("尊敬的") && decoded.contains("慕黑"))
     }
+
+    @Test
+    fun parseUserProfile_parsesTruncatedHttp500ViewproHtml() {
+        val truncatedHtml = """
+            <html><head><title>某泽的小窝 - Powered by Discuz!</title></head><body>
+            <div id="module_userinfo">
+              <div class="status">狀態: <span>當前離線</span></div>
+              <div class="info"><table><tr><td><img src="https://bbs.vefans.com/attachments/month_2608/avatar.jpg" width="160" height="160"></td></tr></table></div>
+              <div class="username">李小泽ovo</div>
+            </div>
+            <div id="module_userdetails">
+              <table class="info">
+                <tr><th>UID:</th><td>543171</td></tr>
+                <tr><th>註冊日期:</th><td>2024-9-9</td></tr>
+                <tr><th>上次訪問:</th><td>2026-12-14 16:23</td></tr>
+                <tr><th>最後發表:</th><td>2026-12-14 22:35</td></tr>
+                <tr><th>頁面訪問量:</th><td>7382</td></tr>
+                <tr><th>勳章:</th><td><img src="images/common/12.gif" alt="特殊貢獻勋章"></td></tr>
+                <tr><th>用戶組:</th><td><font color="ivory">超级贵宾 (SVIP)</font><span class="smalltxt">有效期至 2029-4-1</span></td></tr>
+                <tr><th>發帖數級別:</th><td>業餘灌水員</td></tr>
+                <tr><th>阅读权限:</th><td>150</td></tr>
+                <tr><th>積分:</th><td>4822</td></tr>
+                <tr><th>下载积分:</th><td>
+        """.trimIndent()
+
+        val parsed = parser.parseUserProfile(
+            truncatedHtml,
+            com.vefans.pocket.data.model.AuthSession(username = "李小泽ovo", uid = "543171"),
+            isViewingOtherUser = true
+        )
+        assertNotNull(parsed)
+        assertEquals("543171", parsed!!.uid)
+        assertTrue("Expected SVIP userGroup, got: ${parsed.userGroup}", parsed.userGroup.contains("SVIP"))
+        assertTrue("Expected medals parsed", parsed.medals.isNotEmpty())
+        assertTrue("Expected creditsSummary non-empty", parsed.creditsSummary.any { it.second == "4822" || it.second == "150" })
+        assertTrue("Expected profileDetails non-empty", parsed.profileDetails.any { it.second.contains("2024-9-9") })
+    }
 }

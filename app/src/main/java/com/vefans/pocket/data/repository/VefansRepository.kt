@@ -375,6 +375,24 @@ class VefansRepository(
         }
     }
 
+    /**
+     * Reads HTML even when the server returns HTTP 500 after flushing partial content
+     * (e.g. `space.php?action=viewpro` crashes mid-template on `下载积分:` after outputting
+     * `#module_userinfo` and most of `#module_userdetails > table.info`).
+     */
+    private suspend fun getHtmlAllowServerError(pathOrUrl: String): String = withContext(Dispatchers.IO) {
+        val url = mirrorManager.buildUrl(pathOrUrl)
+        val req = Request.Builder().url(url).get().build()
+        httpClient.okHttpClient.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (resp.isSuccessful) return@use body
+            if (resp.code in 500..599 && body.contains("<html", ignoreCase = true) || body.contains("module_userdetails", ignoreCase = true)) {
+                return@use body
+            }
+            throw IOException("HTTP ${resp.code}: ${resp.message}")
+        }
+    }
+
     private suspend fun postForm(
         pathOrUrl: String,
         fields: Map<String, String>,
@@ -583,7 +601,7 @@ class VefansRepository(
 
     suspend fun searchThreads(keyword: String, page: Int = 1, nextPageUrl: String? = null): ActionResult<SearchPageData> =
         runCatching {
-            var html = if (!nextPageUrl.isNullOrBlank() && page > 1) {
+            var html = if (!nextPageUrl.isNullOrBlank()) {
                 getHtml(nextPageUrl)
             } else {
                 val formHash = _cachedFormHash.value?.takeIf { it.isNotBlank() } ?: run {
@@ -724,7 +742,7 @@ class VefansRepository(
             // Fetch personal space & desktop full profile in parallel for 2x faster refresh
             val (spaceHtml, viewproHtml) = coroutineScope {
                 val spaceDef = async(Dispatchers.IO) { runCatching { getHtml("space.php?uid=$uid") }.getOrNull() }
-                val viewproDef = async(Dispatchers.IO) { runCatching { getHtml("space.php?action=viewpro&uid=$uid") }.getOrNull() }
+                val viewproDef = async(Dispatchers.IO) { runCatching { getHtmlAllowServerError("space.php?action=viewpro&uid=$uid") }.getOrNull() }
                 spaceDef.await() to viewproDef.await()
             }
             if (!spaceHtml.isNullOrBlank()) {
@@ -740,7 +758,7 @@ class VefansRepository(
             if (resolvedUid != null) {
                 val (spaceHtml, viewproHtml) = coroutineScope {
                     val spaceDef = async(Dispatchers.IO) { runCatching { getHtml("space.php?uid=$resolvedUid") }.getOrNull() }
-                    val viewproDef = async(Dispatchers.IO) { runCatching { getHtml("space.php?action=viewpro&uid=$resolvedUid") }.getOrNull() }
+                    val viewproDef = async(Dispatchers.IO) { runCatching { getHtmlAllowServerError("space.php?action=viewpro&uid=$resolvedUid") }.getOrNull() }
                     spaceDef.await() to viewproDef.await()
                 }
                 if (!spaceHtml.isNullOrBlank()) {
@@ -800,7 +818,7 @@ class VefansRepository(
         if (cleanUid != null) {
             val (spaceHtml, viewproHtml, threadsHtml) = coroutineScope {
                 val spaceDef = async(Dispatchers.IO) { runCatching { getHtml("space.php?uid=$cleanUid") }.getOrNull() }
-                val viewproDef = async(Dispatchers.IO) { runCatching { getHtml("space.php?action=viewpro&uid=$cleanUid") }.getOrNull() }
+                val viewproDef = async(Dispatchers.IO) { runCatching { getHtmlAllowServerError("space.php?action=viewpro&uid=$cleanUid") }.getOrNull() }
                 val threadsDef = async(Dispatchers.IO) { runCatching { getHtml("space.php?$cleanUid/mythreads") }.getOrNull() }
                 Triple(spaceDef.await(), viewproDef.await(), threadsDef.await())
             }
@@ -839,7 +857,7 @@ class VefansRepository(
             val enc = URLEncoder.encode(cleanName, "UTF-8")
             val (spaceHtml, viewproHtml) = coroutineScope {
                 val spaceDef = async(Dispatchers.IO) { runCatching { getHtml("space.php?username=$enc") }.getOrNull() }
-                val viewproDef = async(Dispatchers.IO) { runCatching { getHtml("space.php?action=viewpro&username=$enc") }.getOrNull() }
+                val viewproDef = async(Dispatchers.IO) { runCatching { getHtmlAllowServerError("space.php?action=viewpro&username=$enc") }.getOrNull() }
                 spaceDef.await() to viewproDef.await()
             }
             if (!spaceHtml.isNullOrBlank()) {
@@ -874,6 +892,69 @@ class VefansRepository(
         }
         ActionResult.Success(finalProfile)
     }.getOrElse { ActionResult.Error(it.message ?: "获取用户资料失败", it) }
+
+    /**
+     * Loads all threads published by a specific user via Discuz's built-in search endpoint
+     * (`search.php?srchuid=<uid>&srchfid=all&srchfrom=0&searchsubmit=yes`), following the
+     * intermediate `<meta http-equiv="refresh" ... searchid=...>` redirect automatically.
+     */
+    suspend fun loadUserPublishedThreads(
+        uid: String?,
+        username: String,
+        page: Int = 1,
+        nextPageUrl: String? = null
+    ): ActionResult<SearchPageData> = runCatching {
+        val cleanUid = uid?.trim().orEmpty()
+        val cleanName = username.trim()
+        var html = if (!nextPageUrl.isNullOrBlank()) {
+            getHtml(nextPageUrl)
+        } else if (cleanUid.isNotBlank()) {
+            getHtml("search.php?srchuid=$cleanUid&srchfid=all&srchfrom=0&searchsubmit=yes")
+        } else if (cleanName.isNotBlank()) {
+            val formHash = _cachedFormHash.value?.takeIf { it.isNotBlank() } ?: run {
+                val searchHtml = getHtml("search.php")
+                parser.extractFormHash(Jsoup.parse(searchHtml)).orEmpty().also {
+                    if (it.isNotBlank()) _cachedFormHash.value = it
+                }
+            }
+            postForm(
+                "search.php?searchsubmit=yes",
+                mapOf(
+                    "formhash" to formHash,
+                    "srchuname" to cleanName,
+                    "srchtype" to "title",
+                    "srchfilter" to "all",
+                    "srchfrom" to "0",
+                    "before" to "",
+                    "orderby" to "lastpost",
+                    "ascdesc" to "desc",
+                    "srchfid[]" to "all",
+                    "searchsubmit" to "true"
+                )
+            )
+        } else {
+            return ActionResult.Error("缺少用户信息，无法搜索个人主题")
+        }
+
+        val metaRefreshUrl = Regex(
+            """<meta[^>]*http-equiv=["']?refresh["']?[^>]*content=["'][^"']*url=([^"'\s>]+)["']""",
+            RegexOption.IGNORE_CASE
+        ).find(html)?.groupValues?.getOrNull(1)?.replace("&amp;", "&")?.trim()
+        if (!metaRefreshUrl.isNullOrBlank() && metaRefreshUrl.contains("searchid=", ignoreCase = true)) {
+            html = getHtml(metaRefreshUrl)
+        }
+
+        val parsed = parser.parseSearchResults(html, cleanName.ifBlank { "UID:$cleanUid" }, page)
+        if (parsed.results.isEmpty()) {
+            val boxMsg = Jsoup.parse(html)
+                .selectFirst("div.box.message p, div.alert_error, div.alert_info")
+                ?.text()?.trim()
+            if (!boxMsg.isNullOrBlank()) {
+                return ActionResult.Success(parsed.copy(noticeMessage = boxMsg))
+            }
+        }
+        ActionResult.Success(parsed)
+    }.getOrElse { ActionResult.Error(it.message ?: "搜索该用户主题失败", it) }
 
     suspend fun loadMyThreads(): ActionResult<List<UserThreadRecord>> = runCatching {
         val html = getHtml("my.php?item=threads")

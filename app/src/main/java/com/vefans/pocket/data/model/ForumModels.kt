@@ -278,8 +278,18 @@ data class SearchPageData(
     val currentPage: Int = 1,
     val totalPages: Int = 1,
     val nextPageUrl: String? = null,
+    val pageUrlTemplate: String? = null,
     val noticeMessage: String? = null
-)
+) {
+    fun urlForPage(page: Int): String? {
+        val target = page.coerceAtLeast(1)
+        pageUrlTemplate?.takeIf { it.isNotBlank() }?.let { tpl ->
+            return tpl.replace("{page}", target.toString())
+        }
+        if (target == currentPage + 1) return nextPageUrl
+        return null
+    }
+}
 
 data class SearchResultItem(
     val tid: String,

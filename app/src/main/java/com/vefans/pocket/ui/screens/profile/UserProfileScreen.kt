@@ -1,5 +1,6 @@
 package com.vefans.pocket.ui.screens.profile
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -13,17 +14,23 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Article
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -43,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.vefans.pocket.data.model.AuthSession
+import com.vefans.pocket.data.model.SearchPageData
 import com.vefans.pocket.data.model.UserThreadRecord
 import com.vefans.pocket.data.repository.ActionResult
 import com.vefans.pocket.data.repository.VefansRepository
@@ -56,6 +64,7 @@ import com.vefans.pocket.ui.components.VefansAvatar
 import com.vefans.pocket.ui.components.VefansBadge
 import com.vefans.pocket.ui.components.VefansCard
 import com.vefans.pocket.ui.components.VefansHairline
+import com.vefans.pocket.ui.components.VefansPaginationBar
 import com.vefans.pocket.ui.components.VefansTopBar
 import com.vefans.pocket.ui.theme.VefansTheme
 import com.vefans.pocket.ui.theme.boardTagColors
@@ -81,6 +90,7 @@ fun UserProfileScreen(
     var isLoading by remember(uid, initialUsername) { mutableStateOf(profile == null) }
     var errorMsg by remember(uid, initialUsername) { mutableStateOf<String?>(null) }
     var showAvatarLightbox by remember { mutableStateOf(false) }
+    var showPublishedThreads by remember(uid, initialUsername) { mutableStateOf(false) }
 
     fun load(forceRefresh: Boolean = false) {
         scope.launch {
@@ -98,11 +108,12 @@ fun UserProfileScreen(
         load(forceRefresh = false)
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(colors.canvas)
-    ) {
+    Box(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(colors.canvas)
+        ) {
         VefansTopBar(
             title = profile?.username?.ifBlank { initialUsername } ?: initialUsername.ifBlank { "用户资料" },
             onBack = onBack,
@@ -135,55 +146,90 @@ fun UserProfileScreen(
                     // 1. Identity Card
                     item {
                         VefansCard(modifier = Modifier.fillMaxWidth()) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(16.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                VefansAvatar(
-                                    avatarUrl = user.avatarUrl,
-                                    name = user.username,
-                                    size = 56.dp,
-                                    modifier = Modifier.clickable(enabled = !user.avatarUrl.isNullOrBlank()) {
-                                        showAvatarLightbox = true
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(16.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    VefansAvatar(
+                                        avatarUrl = user.avatarUrl,
+                                        name = user.username,
+                                        size = 56.dp,
+                                        modifier = Modifier.clickable(enabled = !user.avatarUrl.isNullOrBlank()) {
+                                            showAvatarLightbox = true
+                                        }
+                                    )
+                                    Spacer(Modifier.width(14.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Text(
+                                                text = user.username,
+                                                style = MaterialTheme.typography.titleMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = colors.inkPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
+                                            )
+                                            if (user.userGroup.isNotBlank()) {
+                                                UserGroupBadge(userGroup = user.userGroup)
+                                            }
+                                        }
+                                        if (user.customTitle.isNotBlank()) {
+                                            Spacer(Modifier.height(3.dp))
+                                            Text(
+                                                text = user.customTitle,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = colors.inkSecondary
+                                            )
+                                        }
+                                        if (user.onlineStatus.isNotBlank()) {
+                                            Spacer(Modifier.height(3.dp))
+                                            Text(
+                                                text = user.onlineStatus,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = colors.inkMuted
+                                            )
+                                        }
                                     }
-                                )
-                                Spacer(Modifier.width(14.dp))
-                                Column(modifier = Modifier.weight(1f)) {
+                                }
+                                VefansHairline()
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { showPublishedThreads = true }
+                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Outlined.Article,
+                                            contentDescription = null,
+                                            tint = colors.primary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
                                         Text(
-                                            text = user.username,
-                                            style = MaterialTheme.typography.titleMedium,
+                                            text = "个人帖子搜索",
+                                            style = MaterialTheme.typography.titleSmall,
                                             fontWeight = FontWeight.SemiBold,
-                                            color = colors.inkPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f, fill = false)
-                                        )
-                                        if (user.userGroup.isNotBlank()) {
-                                            UserGroupBadge(userGroup = user.userGroup)
-                                        }
-                                    }
-                                    if (user.customTitle.isNotBlank()) {
-                                        Spacer(Modifier.height(3.dp))
-                                        Text(
-                                            text = user.customTitle,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = colors.inkSecondary
+                                            color = colors.inkPrimary
                                         )
                                     }
-                                    if (user.onlineStatus.isNotBlank()) {
-                                        Spacer(Modifier.height(3.dp))
-                                        Text(
-                                            text = user.onlineStatus,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = colors.inkMuted
-                                        )
-                                    }
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                                        contentDescription = null,
+                                        tint = colors.inkMuted,
+                                        modifier = Modifier.size(18.dp)
+                                    )
                                 }
                             }
                         }
@@ -390,12 +436,163 @@ fun UserProfileScreen(
         }
     }
 
+    if (showPublishedThreads) {
+        val displayUser = profile?.username?.takeIf { it.isNotBlank() } ?: initialUsername
+        val resolvedUid = profile?.uid?.takeIf { it.isNotBlank() } ?: uid
+        UserPublishedThreadsOverlay(
+            uid = resolvedUid,
+            username = displayUser,
+            avatarUrl = profile?.avatarUrl,
+            repository = repository,
+            onDismiss = { showPublishedThreads = false },
+            onOpenThread = { tid, title ->
+                onOpenThread(tid, title)
+            }
+        )
+    }
+
     if (showAvatarLightbox && !profile?.avatarUrl.isNullOrBlank()) {
         ImageLightboxDialog(
             images = listOf(profile!!.avatarUrl!!),
             initialIndex = 0,
             onDismiss = { showAvatarLightbox = false }
         )
+    }
+    }
+}
+
+@Composable
+private fun UserPublishedThreadsOverlay(
+    uid: String?,
+    username: String,
+    avatarUrl: String?,
+    repository: VefansRepository,
+    onDismiss: () -> Unit,
+    onOpenThread: (tid: String, title: String) -> Unit
+) {
+    val colors = VefansTheme.colors
+    val dimens = VefansTheme.dimens
+    val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
+
+    var pageData by remember(uid, username) { mutableStateOf<SearchPageData?>(null) }
+    var isLoading by remember(uid, username) { mutableStateOf(true) }
+    var errorMsg by remember(uid, username) { mutableStateOf<String?>(null) }
+
+    fun loadPage(page: Int, url: String? = null) {
+        scope.launch {
+            isLoading = true
+            errorMsg = null
+            when (val res = repository.loadUserPublishedThreads(uid, username, page, url)) {
+                is ActionResult.Success -> {
+                    pageData = res.data
+                }
+                is ActionResult.Error -> {
+                    errorMsg = res.message
+                }
+            }
+            isLoading = false
+        }
+    }
+
+    LaunchedEffect(pageData) {
+        if (pageData != null) {
+            listState.scrollToItem(0)
+        }
+    }
+
+    LaunchedEffect(uid, username) {
+        loadPage(1, null)
+    }
+
+    BackHandler { onDismiss() }
+
+    Surface(
+        color = colors.canvas,
+        modifier = Modifier
+            .fillMaxSize()
+            .clickable(enabled = false) {}
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .navigationBarsPadding()
+        ) {
+            val data = pageData
+            VefansTopBar(
+                title = "个人帖子搜索",
+                subtitle = if (!isLoading && data != null && data.results.isNotEmpty()) {
+                    "${username.ifBlank { "用户" }} · 第 ${data.currentPage}/${data.totalPages} 页"
+                } else username.ifBlank { null },
+                onBack = onDismiss,
+                actions = {
+                    IconButton(
+                        onClick = { loadPage(1, null) },
+                        modifier = Modifier.size(38.dp)
+                    ) {
+                        Icon(Icons.Outlined.Refresh, "刷新", tint = colors.inkSecondary, modifier = Modifier.size(20.dp))
+                    }
+                }
+            )
+
+            when {
+                isLoading -> LoadingStateView("正在搜索 TA 发布的主题...")
+                errorMsg != null -> ErrorStateView(
+                    message = errorMsg ?: "搜索主题失败",
+                    onRetry = { loadPage(data?.currentPage ?: 1, data?.urlForPage(data.currentPage)) }
+                )
+                data == null || data.results.isEmpty() -> Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(32.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = data?.noticeMessage?.ifBlank { null } ?: "未找到该用户发布的主题",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.inkSecondary
+                    )
+                }
+                else -> {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(
+                            horizontal = dimens.screenHorizontalPadding,
+                            vertical = 12.dp
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        items(data.results, key = { "user_pub_${it.tid}" }) { item ->
+                            SpacePostThreadCard(
+                                record = UserThreadRecord(
+                                    tid = item.tid,
+                                    title = item.title,
+                                    forumName = item.forumName,
+                                    postTime = item.lastPostTime
+                                ),
+                                authorName = item.author.ifBlank { username },
+                                authorAvatarUrl = avatarUrl,
+                                repository = repository,
+                                onClick = { onOpenThread(item.tid, item.title) }
+                            )
+                        }
+                        if (data.totalPages > 1) {
+                            item(key = "user_pub_pagination") {
+                                VefansPaginationBar(
+                                    currentPage = data.currentPage,
+                                    totalPages = data.totalPages,
+                                    onSelectPage = { target ->
+                                        loadPage(target, data.urlForPage(target))
+                                    },
+                                    modifier = Modifier.padding(vertical = 8.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
