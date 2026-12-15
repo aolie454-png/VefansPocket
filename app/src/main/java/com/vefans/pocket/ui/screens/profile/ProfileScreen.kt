@@ -20,8 +20,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Article
-import androidx.compose.material.icons.automirrored.outlined.Comment
 import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.Icon
@@ -60,8 +60,8 @@ fun ProfileScreen(
     session: AuthSession?,
     onOpenLogin: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenProfileEdit: () -> Unit,
     onOpenMyThreads: () -> Unit,
-    onOpenMyReplies: () -> Unit,
     onOpenThread: (tid: String, title: String) -> Unit
 ) {
     val colors = VefansTheme.colors
@@ -203,7 +203,7 @@ fun ProfileScreen(
                                 }
                             }
 
-                            // Quick actions inside identity card: 我的主题 | 我的回复
+                            // Quick actions inside identity card: 我的主题 | 编辑资料
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -215,9 +215,9 @@ fun ProfileScreen(
                                     modifier = Modifier.weight(1f)
                                 )
                                 ProfileQuickAction(
-                                    icon = Icons.AutoMirrored.Outlined.Comment,
-                                    label = "我的回复",
-                                    onClick = onOpenMyReplies,
+                                    icon = Icons.Outlined.Edit,
+                                    label = "编辑资料",
+                                    onClick = onOpenProfileEdit,
                                     modifier = Modifier.weight(1f)
                                 )
                             }

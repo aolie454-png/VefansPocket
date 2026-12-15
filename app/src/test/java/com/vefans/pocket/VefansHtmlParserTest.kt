@@ -788,4 +788,98 @@ class VefansHtmlParserTest {
         assertTrue("Expected creditsSummary non-empty", parsed.creditsSummary.any { it.second == "4822" || it.second == "150" })
         assertTrue("Expected profileDetails non-empty", parsed.profileDetails.any { it.second.contains("2024-9-9") })
     }
+
+    @Test
+    fun parseThread_keepsInlineAttachmentInsideUnlockedShowhideAfterPayment() {
+        val html = """
+            <html><body>
+            <div id="nav"><a href="forumdisplay.php?fid=42">OMSI 2 mod区</a></div>
+            <h1>[原] 付费模组测试</h1>
+            <table id="pid777001" class="plhin">
+              <tr>
+                <td class="postauthor"><cite><a href="space.php?uid=1001">作者</a></cite></td>
+                <td class="postcontent">
+                  <div class="postinfo"><strong>1#</strong> 发表于 2026-12-15 10:00</div>
+                  <div class="t_msgfont" id="postmessage_777001">
+                    <div class="showhide">
+                      <h4>本帖隐藏的内容</h4>
+                      <span id="attach_998877">
+                        <img src="images/attachicons/rar.gif" />
+                        <a href="attachment.php?aid=998877&amp;k=xyz&amp;t=1700000000"><strong>PaidMod_v1.0.rar</strong></a> (12.5 MB)
+                      </span>
+                      <div class="t_attach" id="attach_998877_menu" style="display:none">
+                        <a href="attachment.php?aid=998877&amp;k=xyz&amp;t=1700000000"><strong>下载</strong></a> (12.5 MB)<br />
+                        2026-12-15 10:00, 下载次数: 5
+                      </div>
+                    </div>
+                  </div>
+                </td>
+              </tr>
+            </table>
+            </body></html>
+        """.trimIndent()
+        val detail = parser.parseThread(html, "256999", 1)
+        val post = detail.posts.first()
+        val inlineAttachments = post.blocks.filterIsInstance<PostContentBlock.Attachment>()
+        assertEquals(1, inlineAttachments.size)
+        assertEquals("PaidMod_v1.0.rar", inlineAttachments[0].item.fileName)
+        assertEquals(false, inlineAttachments[0].item.needsPurchase)
+    }
+
+    @Test
+    fun parseProfileEditData_extractsAllTabsAndPreservesPassthroughFields() {
+        val h2 = """
+            <form name="reg" action="memcp.php?action=profile&typeid=2">
+              <input type="hidden" name="formhash" value="abc12345" />
+              <input type="text" name="nicknamenew" value="车友小明" />
+              <input type="text" name="cstatusnew" value="老司机" />
+              <input type="radio" name="gendernew" value="1" checked="checked" />
+              <input type="text" name="bdaynew" value="1999-05-01" />
+              <input type="text" name="locationnew" value="北京" />
+              <input type="text" name="qqnew" value="123456" />
+              <input type="text" name="icqnew" value="keep_icq" />
+            </form>
+        """.trimIndent()
+        val h3 = """
+            <form name="reg" action="memcp.php?action=profile&typeid=3">
+              <input type="hidden" name="formhash" value="abc12345" />
+              <input type="text" name="field_12new" value="掌上Vefans的" />
+              <select name="field_16new">
+                <option value="">- 請選擇 -</option>
+                <option value="../history/omsismall.jpg" selected="selected">OMSI 2</option>
+              </select>
+            </form>
+        """.trimIndent()
+        val h4 = """
+            <form name="reg" action="memcp.php?action=profile&typeid=4">
+              <input type="text" name="urlavatar" value="https://example.com/a.jpg" />
+              <input type="text" name="avatarwidthnew" value="160" />
+              <input type="text" name="avatarheightnew" value="160" />
+              <textarea name="bionew">热爱模拟巴士</textarea>
+              <textarea name="signaturenew">[b]我的签名[/b]</textarea>
+              <textarea name="biotradenew">保留店铺介绍</textarea>
+            </form>
+        """.trimIndent()
+        val h5 = """
+            <form name="reg" action="memcp.php?action=profile&typeid=5">
+              <input type="radio" name="reply_notify" value="1" checked="checked" />
+              <input type="checkbox" name="newsletternew" value="1" checked="checked" />
+            </form>
+        """.trimIndent()
+
+        val parsed = parser.parseProfileEditData(null, h2, h3, h4, h5)
+        assertEquals("abc12345", parsed.formHash)
+        assertEquals("车友小明", parsed.nickname)
+        assertEquals("1", parsed.gender)
+        assertEquals("keep_icq", parsed.basicPassthrough["icqnew"])
+        assertEquals("掌上Vefans的", parsed.devicePrefix)
+        assertEquals("../history/omsismall.jpg", parsed.favWork1)
+        assertEquals(2, parsed.favWork1Options.size)
+        assertEquals("https://example.com/a.jpg", parsed.avatarUrl)
+        assertEquals("热爱模拟巴士", parsed.bio)
+        assertEquals("保留店铺介绍", parsed.personalPassthrough["biotradenew"])
+        assertEquals("1", parsed.replyNotify)
+        assertEquals(true, parsed.newsletter)
+        assertEquals(false, parsed.showEmail)
+    }
 }

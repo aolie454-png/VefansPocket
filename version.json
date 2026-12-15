@@ -1,14 +1,14 @@
 {
-    "tag_name": "v1.0.8",
-    "name": "v1.0.8",
-    "published_at": "2026-12-15T01:34:00Z",
-    "html_url": "https://github.com/aolie454-png/VefansPocket/releases/tag/v1.0.8",
-    "body": "- 修复查看他人个人空间时资料不显示的问题\n- 他人资料页新增「个人帖子搜索」，可查看 TA 发的全部帖子\n- 站内搜索与个人帖子搜索底部改为数字翻页栏，支持跳页",
+    "tag_name": "v1.0.9",
+    "name": "v1.0.9",
+    "published_at": "2026-12-15T06:42:00Z",
+    "html_url": "https://github.com/aolie454-png/VefansPocket/releases/tag/v1.0.9",
+    "body": "- 「我的」新增个人资料编辑（基本资料、头像、发帖设备前缀、最爱作品、签名、提醒与安全），并移除「我的回复」入口\n- 修复付费附件支付成功后解锁内容消失的问题",
     "assets": [
         {
-            "name": "VefansPocket-v1.0.8-release.apk",
-            "size": 15219061,
-            "browser_download_url": "https://github.com/aolie454-png/VefansPocket/releases/download/v1.0.8/VefansPocket-v1.0.8-release.apk"
+            "name": "VefansPocket-v1.0.9-release.apk",
+            "size": 15251829,
+            "browser_download_url": "https://github.com/aolie454-png/VefansPocket/releases/download/v1.0.9/VefansPocket-v1.0.9-release.apk"
         }
     ]
 }

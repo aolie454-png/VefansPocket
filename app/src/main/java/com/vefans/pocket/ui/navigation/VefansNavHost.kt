@@ -77,6 +77,7 @@ import com.vefans.pocket.ui.screens.messages.MessagesScreen
 import com.vefans.pocket.ui.screens.mirrors.MirrorsScreen
 import com.vefans.pocket.ui.screens.post.CreateThreadScreen
 import com.vefans.pocket.ui.screens.profile.MyRecordsScreen
+import com.vefans.pocket.ui.screens.profile.ProfileEditScreen
 import com.vefans.pocket.ui.screens.profile.ProfileScreen
 import com.vefans.pocket.ui.screens.profile.SettingsScreen
 import com.vefans.pocket.ui.screens.profile.UserProfileScreen
@@ -408,9 +409,16 @@ fun VefansAppShell(
                         session = session,
                         onOpenLogin = { navController.navigate("login") },
                         onOpenSettings = { navController.navigate("settings") },
+                        onOpenProfileEdit = { navController.navigate("profile_edit") },
                         onOpenMyThreads = { navController.navigate("records/threads") },
-                        onOpenMyReplies = { navController.navigate("records/replies") },
                         onOpenThread = ::navigateThread
+                    )
+                }
+
+                composable("profile_edit") {
+                    ProfileEditScreen(
+                        repository = repository,
+                        onBack = { navController.popBackStack() }
                     )
                 }
 

@@ -24,6 +24,7 @@ import com.vefans.pocket.data.model.NewThreadFormMeta
 import com.vefans.pocket.data.model.PmConversation
 import com.vefans.pocket.data.model.PmItem
 import com.vefans.pocket.data.model.PortalData
+import com.vefans.pocket.data.model.ProfileEditData
 import com.vefans.pocket.data.model.PostContentBlock
 import com.vefans.pocket.data.model.RateFormState
 import com.vefans.pocket.data.model.SearchPageData
@@ -1807,4 +1808,167 @@ class VefansRepository(
             }
         }.getOrElse { ActionResult.Error(it.message ?: "上传聊天图片失败", it) }
     }
+
+    /**
+     * Fetches all 5 tabs of `memcp.php?action=profile` in parallel so the user can edit
+     * Basic, Extended, Personalization, Notification, and Security settings cleanly in-app.
+     */
+    suspend fun loadProfileEditData(): ActionResult<ProfileEditData> = runCatching {
+        val (h1, h2, h3, h4, h5) = coroutineScope {
+            val d1 = async(Dispatchers.IO) { runCatching { getHtml("memcp.php?action=profile&typeid=1") }.getOrNull() }
+            val d2 = async(Dispatchers.IO) { runCatching { getHtml("memcp.php?action=profile&typeid=2") }.getOrNull() }
+            val d3 = async(Dispatchers.IO) { runCatching { getHtml("memcp.php?action=profile&typeid=3") }.getOrNull() }
+            val d4 = async(Dispatchers.IO) { runCatching { getHtml("memcp.php?action=profile&typeid=4") }.getOrNull() }
+            val d5 = async(Dispatchers.IO) { runCatching { getHtml("memcp.php?action=profile&typeid=5") }.getOrNull() }
+            listOf(d1.await(), d2.await(), d3.await(), d4.await(), d5.await())
+        }
+        if (listOf(h1, h2, h3, h4, h5).all { it.isNullOrBlank() }) {
+            return ActionResult.Error("无法加载个人资料表单，请确认已登录")
+        }
+        val data = parser.parseProfileEditData(h1, h2, h3, h4, h5)
+        if (data.formHash.isBlank()) {
+            return ActionResult.Error("请先登录后再编辑个人资料")
+        }
+        _cachedFormHash.value = data.formHash
+        ActionResult.Success(data)
+    }.getOrElse { ActionResult.Error(it.message ?: "加载个人资料表单失败", it) }
+
+    private fun checkProfileSaveResponse(html: String): String? {
+        val msg = Jsoup.parse(html)
+            .selectFirst("div.box.message p, div.alert_error, div.alert_info")
+            ?.text()?.trim()
+        if (msg.isNullOrBlank()) return null
+        val isSuccess = msg.contains("成功") || msg.contains("更新") || msg.contains("已保存") || msg.contains("感謝") || msg.contains("感谢")
+        return if (isSuccess) null else msg
+    }
+
+    suspend fun saveProfileBasic(
+        current: ProfileEditData,
+        nickname: String,
+        customTitle: String,
+        gender: String,
+        birthday: String,
+        location: String,
+        site: String,
+        qq: String
+    ): ActionResult<String> = runCatching {
+        val fields = current.basicPassthrough.toMutableMap()
+        fields["formhash"] = current.formHash.ifBlank { _cachedFormHash.value.orEmpty() }
+        fields["nicknamenew"] = nickname.trim()
+        fields["cstatusnew"] = customTitle.trim()
+        fields["gendernew"] = gender
+        fields["bdaynew"] = birthday.trim()
+        fields["locationnew"] = location.trim()
+        fields["sitenew"] = site.trim()
+        fields["qqnew"] = qq.trim()
+        fields["editsubmit"] = "true"
+        val html = postForm("memcp.php?action=profile&typeid=2", fields, refererPath = "memcp.php?action=profile&typeid=2")
+        checkProfileSaveResponse(html)?.let { return ActionResult.Error(it) }
+        refreshProfile(force = true)
+        ActionResult.Success("基本资料已保存")
+    }.getOrElse { ActionResult.Error(it.message ?: "保存基本资料失败", it) }
+
+    suspend fun saveProfilePersonalAndExt(
+        current: ProfileEditData,
+        devicePrefix: String,
+        favWork1: String,
+        favWork2: String,
+        favWork3: String,
+        avatarUrl: String,
+        avatarWidth: String,
+        avatarHeight: String,
+        bio: String,
+        signature: String,
+        avatarUpload: Triple<String, String, ByteArray>? = null
+    ): ActionResult<String> = runCatching {
+        val fh = current.formHash.ifBlank { _cachedFormHash.value.orEmpty() }
+
+        // 1. Save Extended Profile (typeid=3)
+        val extFields = current.extPassthrough.toMutableMap()
+        extFields["formhash"] = fh
+        extFields["field_12new"] = devicePrefix
+        extFields["field_16new"] = favWork1
+        extFields["field_17new"] = favWork2
+        extFields["field_18new"] = favWork3
+        extFields["editsubmit"] = "true"
+        val extHtml = postForm("memcp.php?action=profile&typeid=3", extFields, refererPath = "memcp.php?action=profile&typeid=3")
+        checkProfileSaveResponse(extHtml)?.let { return ActionResult.Error("扩展资料保存失败：$it") }
+
+        // 2. Save Personalization (typeid=4, multipart/form-data to support optional local avatar upload)
+        val pFields = current.personalPassthrough.toMutableMap()
+        pFields["formhash"] = fh
+        pFields["urlavatar"] = avatarUrl.trim()
+        pFields["avatarwidthnew"] = avatarWidth.trim().ifBlank { "160" }
+        pFields["avatarheightnew"] = avatarHeight.trim().ifBlank { "160" }
+        pFields["bionew"] = bio
+        pFields["signaturenew"] = signature
+        pFields["editsubmit"] = "true"
+
+        val personalHtml = withContext(Dispatchers.IO) {
+            val mp = MultipartBody.Builder().setType(MultipartBody.FORM)
+            pFields.forEach { (k, v) -> mp.addFormDataPart(k, v) }
+            if (avatarUpload != null) {
+                val (fileName, mimeType, bytes) = avatarUpload
+                mp.addFormDataPart("customavatar", fileName, bytes.toRequestBody(mimeType.toMediaTypeOrNull()))
+            }
+            val url = mirrorManager.buildUrl("memcp.php?action=profile&typeid=4")
+            val req = Request.Builder()
+                .url(url)
+                .header("Referer", url)
+                .post(mp.build())
+                .build()
+            httpClient.okHttpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: ${resp.message}")
+                resp.body?.string().orEmpty()
+            }
+        }
+        checkProfileSaveResponse(personalHtml)?.let { return ActionResult.Error("个性化资料保存失败：$it") }
+
+        refreshProfile(force = true)
+        ActionResult.Success("个性与扩展资料已保存")
+    }.getOrElse { ActionResult.Error(it.message ?: "保存个性与扩展资料失败", it) }
+
+    suspend fun saveProfileOptions(
+        current: ProfileEditData,
+        replyNotify: String,
+        showEmail: Boolean,
+        newsletter: Boolean
+    ): ActionResult<String> = runCatching {
+        val fields = current.optionsPassthrough.toMutableMap()
+        fields["formhash"] = current.formHash.ifBlank { _cachedFormHash.value.orEmpty() }
+        fields["reply_notify"] = replyNotify
+        if (showEmail) fields["showemailnew"] = "1" else fields.remove("showemailnew")
+        if (newsletter) fields["newsletternew"] = "1" else fields.remove("newsletternew")
+        fields["editsubmit"] = "true"
+        val html = postForm("memcp.php?action=profile&typeid=5", fields, refererPath = "memcp.php?action=profile&typeid=5")
+        checkProfileSaveResponse(html)?.let { return ActionResult.Error(it) }
+        ActionResult.Success("提醒偏好已保存")
+    }.getOrElse { ActionResult.Error(it.message ?: "保存提醒偏好失败", it) }
+
+    suspend fun saveProfileSecurity(
+        current: ProfileEditData,
+        oldPassword: String,
+        newPassword: String,
+        newPasswordConfirm: String,
+        email: String,
+        questionId: String,
+        answer: String
+    ): ActionResult<String> = runCatching {
+        if (oldPassword.isBlank()) return ActionResult.Error("修改密码、邮箱或安全提问时必须填写原密码")
+        if (newPassword.isNotEmpty() && newPassword != newPasswordConfirm) {
+            return ActionResult.Error("两次输入的新密码不一致")
+        }
+        val fields = current.securityPassthrough.toMutableMap()
+        fields["formhash"] = current.formHash.ifBlank { _cachedFormHash.value.orEmpty() }
+        fields["oldpassword"] = oldPassword
+        fields["newpassword"] = newPassword
+        fields["newpassword2"] = newPasswordConfirm
+        fields["emailnew"] = email.trim()
+        fields["questionidnew"] = questionId
+        fields["answernew"] = answer.trim()
+        fields["editsubmit"] = "true"
+        val html = postForm("memcp.php?action=profile&typeid=1", fields, refererPath = "memcp.php?action=profile&typeid=1")
+        checkProfileSaveResponse(html)?.let { return ActionResult.Error(it) }
+        ActionResult.Success("账号安全设置已更新")
+    }.getOrElse { ActionResult.Error(it.message ?: "更新账号安全设置失败", it) }
 }

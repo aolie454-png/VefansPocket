@@ -20,6 +20,8 @@ import com.vefans.pocket.data.model.PortalPushItem
 import com.vefans.pocket.data.model.PostContentBlock
 import com.vefans.pocket.data.model.PostItem
 import com.vefans.pocket.data.model.PostRatingItem
+import com.vefans.pocket.data.model.ProfileEditData
+import com.vefans.pocket.data.model.ProfileSelectOption
 import com.vefans.pocket.data.model.RateCreditField
 import com.vefans.pocket.data.model.RateFormState
 import com.vefans.pocket.data.model.RichSpan
@@ -688,7 +690,7 @@ class VefansHtmlParser(
             val lockedBoxes = contentCell.select("div.notice, div.locked, div.showhide, div.pay_info")
             for (locked in lockedBoxes) {
                 if (messageDiv != null && locked.parents().contains(messageDiv)) continue
-                parseSpecialBlock(locked, tid, blocks)
+                parseSpecialBlock(locked, tid, blocks, attachmentsByAid, inlineEmittedAids)
             }
 
             // Parse post ratings / score awards (`<fieldset><div class="newrank">...`)
@@ -1033,7 +1035,7 @@ class VefansHtmlParser(
                     // Special hidden / notice / unlocked / paid blocks (Discuz! 6 uses div.notice + div.rankbg!)
                     if (node.hasClass("notice") || node.hasClass("locked") || node.hasClass("showhide") || node.hasClass("pay_info")) {
                         flushRichParagraph()
-                        parseSpecialBlock(node, tid, out)
+                        parseSpecialBlock(node, tid, out, attachmentsByAid, inlineEmittedAids)
                         return
                     }
 
@@ -1447,13 +1449,19 @@ class VefansHtmlParser(
         "black" to "#1a1a1a"
     )
 
-    private fun parseSpecialBlock(node: Element, tid: String, out: MutableList<PostContentBlock>) {
+    private fun parseSpecialBlock(
+        node: Element,
+        tid: String,
+        out: MutableList<PostContentBlock>,
+        attachmentsByAid: Map<String, AttachmentItem> = emptyMap(),
+        inlineEmittedAids: MutableSet<String> = mutableSetOf()
+    ) {
         val text = extractPreservedText(node)
             .lines()
             .map { it.trim() }
             .filter { it.isNotBlank() }
             .joinToString("\n")
-        if (text.isBlank()) return
+        if (text.isBlank() && node.select("span[id^=attach_], a[href*=attachment], img").isEmpty()) return
         val buyLink = node.selectFirst("a[href*=misc.php][href*=action=pay], a[href*=misc.html][href*=action=pay], a[href*=buy]")
         val isPaid = buyLink != null || text.contains("购买") || text.contains("購買") || text.contains("售价") || text.contains("售價")
         val isUnlocked = text.contains("您已可查看") || text.contains("已可查看本帖隐藏") || text.contains("已可查看本帖隱藏")
@@ -1465,10 +1473,23 @@ class VefansHtmlParser(
         when {
             node.hasClass("showhide") -> {
                 out.add(PostContentBlock.UnlockedNotice(message = "本帖隐藏内容已解锁"))
-                parseMessageElement(node.clone().removeClass("showhide"), tid, out)
+                parseMessageElement(
+                    node.clone().removeClass("showhide"),
+                    tid,
+                    out,
+                    attachmentsByAid,
+                    inlineEmittedAids
+                )
             }
             isUnlocked -> {
                 out.add(PostContentBlock.UnlockedNotice(message = text))
+                if (node.select("span[id^=attach_], a[href*=attachment], a[href^=http], img").isNotEmpty()) {
+                    val inner = node.clone()
+                        .removeClass("notice")
+                        .removeClass("locked")
+                        .removeClass("pay_info")
+                    parseMessageElement(inner, tid, out, attachmentsByAid, inlineEmittedAids)
+                }
             }
             isPaid -> {
                 val priceText = Regex("""\d+\s*[\u4e00-\u9fa5A-Za-z]+""").find(text)?.value ?: "付费内容"
@@ -1694,8 +1715,8 @@ class VefansHtmlParser(
             )
         }
 
-        // 1. Standard bottom attachment list blocks
-        val attachBlocks = contentCell.select("div.postattachlist dl.t_attachlist, div.t_attachlist, dl.t_attachlist, div.postattachlist div.t_attach")
+        // 1. Standard bottom attachment list blocks (plus non-menu inline div.t_attach blocks)
+        val attachBlocks = contentCell.select("div.postattachlist dl.t_attachlist, div.t_attachlist, dl.t_attachlist, div.postattachlist div.t_attach, div.t_attach:not([id$=_menu])")
         for (block in attachBlocks) {
             val link = block.selectFirst("a[href*=attachment.php], a[href*=attachment.html]") ?: continue
             val buyLink = block.selectFirst("a[href*=action=attachpay], a[href*=action=pay]")
@@ -1729,9 +1750,9 @@ class VefansHtmlParser(
             extractAttachmentFrom(link, combinedText, buyLink, directImgUrl = null)
         }
 
-        // 3. Fallback: any remaining direct attachment.php links inside post body (e.g. non-standard inline attachment markup)
+        // 3. Fallback: any remaining direct attachment.php links inside post body (e.g. unlocked paid attachments)
         for (link in contentCell.select("a[href*=attachment.php], a[href*=attachment.html]")) {
-            if (link.parents().any { it.hasClass("t_attach") || it.id().endsWith("_menu") }) continue
+            if (link.parents().any { it.id().endsWith("_menu") }) continue
             val label = link.text().trim()
             if (label.isBlank() || label == "下载" || label == "下載") continue
             val containerText = link.parent()?.text().orEmpty()
@@ -3022,5 +3043,111 @@ class VefansHtmlParser(
             )
         }
         return results.distinctBy { it.noticeId }
+    }
+
+    /**
+     * Extracts all form fields (inputs, checked radios/checkboxes, selected options, textareas)
+     * and select option lists from a `memcp.php?action=profile&typeid=<N>` page.
+     */
+    fun parseProfileFormSnapshot(html: String): Pair<Map<String, String>, Map<String, List<ProfileSelectOption>>> {
+        val doc = Jsoup.parse(html)
+        val form = doc.selectFirst("form[name=reg], form[action*=action=profile]") ?: doc.body()
+        val fields = linkedMapOf<String, String>()
+        val selects = linkedMapOf<String, List<ProfileSelectOption>>()
+
+        form.select("input[name]").forEach { input ->
+            val name = input.attr("name").trim()
+            if (name.isBlank() || name == "editsubmit") return@forEach
+            val type = input.attr("type").lowercase()
+            when (type) {
+                "file", "submit", "button", "reset" -> Unit
+                "radio" -> {
+                    if (input.hasAttr("checked")) {
+                        fields[name] = input.attr("value")
+                    }
+                }
+                "checkbox" -> {
+                    if (input.hasAttr("checked")) {
+                        fields[name] = input.attr("value").ifBlank { "1" }
+                    }
+                }
+                else -> {
+                    fields[name] = input.attr("value")
+                }
+            }
+        }
+        form.select("textarea[name]").forEach { ta ->
+            val name = ta.attr("name").trim()
+            if (name.isNotBlank()) {
+                fields[name] = ta.wholeText()
+            }
+        }
+        form.select("select[name]").forEach { sel ->
+            val name = sel.attr("name").trim()
+            if (name.isBlank()) return@forEach
+            val opts = sel.select("option").map { opt ->
+                ProfileSelectOption(
+                    value = opt.attr("value"),
+                    label = toSimplifiedUiText(opt.text().trim())
+                )
+            }
+            selects[name] = opts
+            val selected = sel.selectFirst("option[selected]")?.attr("value")
+                ?: opts.firstOrNull()?.value.orEmpty()
+            fields[name] = selected
+        }
+        return fields to selects
+    }
+
+    fun parseProfileEditData(
+        htmlType1: String?,
+        htmlType2: String?,
+        htmlType3: String?,
+        htmlType4: String?,
+        htmlType5: String?
+    ): ProfileEditData {
+        val (f1, s1) = htmlType1?.let(::parseProfileFormSnapshot) ?: (emptyMap<String, String>() to emptyMap())
+        val (f2, _) = htmlType2?.let(::parseProfileFormSnapshot) ?: (emptyMap<String, String>() to emptyMap())
+        val (f3, s3) = htmlType3?.let(::parseProfileFormSnapshot) ?: (emptyMap<String, String>() to emptyMap())
+        val (f4, _) = htmlType4?.let(::parseProfileFormSnapshot) ?: (emptyMap<String, String>() to emptyMap())
+        val (f5, _) = htmlType5?.let(::parseProfileFormSnapshot) ?: (emptyMap<String, String>() to emptyMap())
+
+        val formHash = listOf(f2["formhash"], f3["formhash"], f4["formhash"], f5["formhash"], f1["formhash"])
+            .firstOrNull { !it.isNullOrBlank() }
+            .orEmpty()
+
+        return ProfileEditData(
+            formHash = formHash,
+            nickname = f2["nicknamenew"].orEmpty(),
+            customTitle = f2["cstatusnew"].orEmpty(),
+            gender = f2["gendernew"]?.takeIf { it in setOf("0", "1", "2") } ?: "0",
+            birthday = f2["bdaynew"].orEmpty(),
+            location = f2["locationnew"].orEmpty(),
+            site = f2["sitenew"].orEmpty(),
+            qq = f2["qqnew"].orEmpty(),
+            basicPassthrough = f2,
+            devicePrefix = f3["field_12new"].orEmpty(),
+            favWork1 = f3["field_16new"].orEmpty(),
+            favWork2 = f3["field_17new"].orEmpty(),
+            favWork3 = f3["field_18new"].orEmpty(),
+            favWork1Options = s3["field_16new"].orEmpty(),
+            favWork2Options = s3["field_17new"].orEmpty(),
+            favWork3Options = s3["field_18new"].orEmpty(),
+            extPassthrough = f3,
+            avatarUrl = f4["urlavatar"].orEmpty(),
+            avatarWidth = f4["avatarwidthnew"]?.ifBlank { "160" } ?: "160",
+            avatarHeight = f4["avatarheightnew"]?.ifBlank { "160" } ?: "160",
+            bio = f4["bionew"].orEmpty(),
+            signature = f4["signaturenew"].orEmpty(),
+            personalPassthrough = f4,
+            replyNotify = f5["reply_notify"]?.takeIf { it in setOf("0", "1") } ?: "1",
+            showEmail = f5.containsKey("showemailnew"),
+            newsletter = f5.containsKey("newsletternew"),
+            optionsPassthrough = f5,
+            email = f1["emailnew"].orEmpty(),
+            questionId = f1["questionidnew"]?.ifBlank { "0" } ?: "0",
+            securityQuestions = s1["questionidnew"].orEmpty(),
+            securityPassthrough = f1
+        )
     }
 }

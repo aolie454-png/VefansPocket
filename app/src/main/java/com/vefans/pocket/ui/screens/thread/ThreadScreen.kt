@@ -849,7 +849,7 @@ fun ThreadScreen(
                                 is ActionResult.Success -> {
                                     Toast.makeText(context, res.data, Toast.LENGTH_SHORT).show()
                                     pendingPurchase = null
-                                    load(currentPage, authorOnly, scrollTop = false)
+                                    load(currentPage, authorOnly, scrollTop = false, forceRefresh = true)
                                 }
                                 is ActionResult.Error -> {
                                     Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()

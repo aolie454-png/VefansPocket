@@ -472,3 +472,47 @@ data class AtMentionItem(
     val targetUrl: String,
     val dismissUrl: String? = null
 )
+
+data class ProfileSelectOption(
+    val value: String,
+    val label: String
+)
+
+data class ProfileEditData(
+    val formHash: String = "",
+    // Tab 1: Basic (typeid=2)
+    val nickname: String = "",
+    val customTitle: String = "",
+    val gender: String = "0",
+    val birthday: String = "",
+    val location: String = "",
+    val site: String = "",
+    val qq: String = "",
+    val basicPassthrough: Map<String, String> = emptyMap(),
+    // Tab 2a: Extended (typeid=3)
+    val devicePrefix: String = "",
+    val favWork1: String = "",
+    val favWork2: String = "",
+    val favWork3: String = "",
+    val favWork1Options: List<ProfileSelectOption> = emptyList(),
+    val favWork2Options: List<ProfileSelectOption> = emptyList(),
+    val favWork3Options: List<ProfileSelectOption> = emptyList(),
+    val extPassthrough: Map<String, String> = emptyMap(),
+    // Tab 2b: Personalization (typeid=4)
+    val avatarUrl: String = "",
+    val avatarWidth: String = "160",
+    val avatarHeight: String = "160",
+    val bio: String = "",
+    val signature: String = "",
+    val personalPassthrough: Map<String, String> = emptyMap(),
+    // Tab 3a: Options (typeid=5)
+    val replyNotify: String = "1",
+    val showEmail: Boolean = false,
+    val newsletter: Boolean = true,
+    val optionsPassthrough: Map<String, String> = emptyMap(),
+    // Tab 3b: Account & Security (typeid=1)
+    val email: String = "",
+    val questionId: String = "0",
+    val securityQuestions: List<ProfileSelectOption> = emptyList(),
+    val securityPassthrough: Map<String, String> = emptyMap()
+)
