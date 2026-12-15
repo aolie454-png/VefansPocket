@@ -219,6 +219,7 @@ fun VefansAppShell(
 
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route
+    var pmOverlay by remember { mutableStateOf(false) }
     val isTopLevelTab = MainTab.entries.any { it.route == currentRoute }
 
     val colors = VefansTheme.colors
@@ -306,7 +307,7 @@ fun VefansAppShell(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
-            if (isTopLevelTab) {
+            if (isTopLevelTab && !(currentRoute == MainTab.MESSAGES.route && pmOverlay)) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -433,6 +434,7 @@ fun VefansAppShell(
                 composable(MainTab.MESSAGES.route) {
                     androidx.compose.runtime.key(session?.username) {
                         MessagesScreen(
+                            onOverlayChange = { pmOverlay = it },
                             onOpenForumLink = ::openForumLink,
                             repository = repository,
                             isLoggedIn = session != null,

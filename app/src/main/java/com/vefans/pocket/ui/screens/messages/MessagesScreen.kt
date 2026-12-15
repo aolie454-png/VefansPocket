@@ -91,6 +91,7 @@ import kotlinx.coroutines.launch
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MessagesScreen(
+    onOverlayChange: (Boolean) -> Unit,
     onOpenForumLink: (String) -> Boolean,
     repository: VefansRepository,
     isLoggedIn: Boolean,
@@ -120,6 +121,13 @@ fun MessagesScreen(
     var body by remember { mutableStateOf("") }
     var activeConversation by remember { mutableStateOf<PmConversation?>(null) }
 
+    if (activeConversation != null || showComposeDialog) {
+        androidx.compose.runtime.DisposableEffect(Unit) {
+            onOverlayChange(true)
+            onDispose { onOverlayChange(false) }
+        }
+    }
+
     fun load(refresh: Boolean = false) {
         if (!isLoggedIn || loadingOlder || isLoading || isRefreshing) return
         scope.launch {
@@ -129,6 +137,7 @@ fun MessagesScreen(
                 is ActionResult.Success -> {
                     history = res.data
                     conversations = res.data.conversations
+                    repository.syncPmCount(res.data.conversations)
                     activeConversation?.let { open ->
                         res.data.conversations.firstOrNull { it.peerName == open.peerName }?.let { updated ->
                             activeConversation = updated
@@ -156,6 +165,7 @@ fun MessagesScreen(
                 is ActionResult.Success -> {
                     history = res.data
                     conversations = res.data.conversations
+                    repository.syncPmCount(res.data.conversations)
                 }
                 is ActionResult.Error -> Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
             }
@@ -177,6 +187,7 @@ fun MessagesScreen(
             }
             val merged = (items + existing.flatMap { it.messages }).distinctBy { it.id }
             val updated = repository.groupConversations(merged)
+            repository.syncPmCount(updated)
             conversations = updated
             if (open != null) activeConversation = updated.firstOrNull { it.peerName == open }
         }
@@ -196,6 +207,18 @@ fun MessagesScreen(
             title = "消息",
             actions = {
                 if (isLoggedIn) {
+                    val unread = conversations.orEmpty().any { it.unreadCount > 0 }
+                    if (selectedTab == 0 && unread) {
+                        TextButton(
+                            enabled = !isRefreshing && !isLoading && !loadingOlder,
+                            onClick = {
+                                val items = conversations.orEmpty().flatMap { it.messages }
+                                repository.markAllPmReadLocally(items)
+                                conversations = repository.groupConversations(items)
+                                Toast.makeText(context, "本机私信已全部标为已读", Toast.LENGTH_SHORT).show()
+                            }
+                        ) { Text("全部已读") }
+                    }
                     IconButton(onClick = { showComposeDialog = true }, modifier = Modifier.size(38.dp)) {
                         Icon(Icons.Outlined.Create, "写私信", tint = colors.inkPrimary, modifier = Modifier.size(20.dp))
                     }
@@ -226,8 +249,8 @@ fun MessagesScreen(
             }
         } else {
             // Clean 2-tab segmented bar: 私信 / @我的 (with unread red dots)
-            val unreadPmTotal by repository.unreadPmCount.collectAsState()
-            val mentionCount = atMentions?.size ?: 0
+            val unreadPmTotal = conversations.orEmpty().sumOf { it.unreadCount }
+            val mentionCount by repository.unreadAtCount.collectAsState()
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -245,7 +268,10 @@ fun MessagesScreen(
                         color = if (active) colors.primary else colors.surfaceRaised,
                         modifier = Modifier
                             .weight(1f)
-                            .clickable { selectedTab = tabIdx }
+                            .clickable {
+                                selectedTab = tabIdx
+                                if (tabIdx == 1 && mentionCount != atMentions?.size) load(true)
+                            }
                     ) {
                         Row(
                             modifier = Modifier.padding(vertical = 8.dp),
@@ -466,14 +492,9 @@ fun MessagesScreen(
                                         onClick = {
                                             if (conv.unreadCount > 0) {
                                                 repository.markPmReadLocally(conv.messages)
-                                                conversations = conversations?.map { c ->
-                                                    if (c.peerName == conv.peerName) {
-                                                        c.copy(
-                                                            unreadCount = 0,
-                                                            messages = c.messages.map { it.copy(isUnread = false) }
-                                                        )
-                                                    } else c
-                                                }
+                                                conversations = repository.groupConversations(
+                                                    conversations.orEmpty().flatMap { it.messages }
+                                                )
                                             }
                                             activeConversation = conv
                                         },
@@ -582,6 +603,7 @@ fun MessagesScreen(
             ?: avatarMap[conv.peerName]?.takeIf { it.isNotBlank() }
         PmConversationChatSheet(
             conversation = conv,
+            addNavigationBarPadding = true,
             initialHistory = history?.copy(conversations = conversations.orEmpty()),
             onOpenForumLink = { url ->
                 onOpenForumLink(url).also { if (it) activeConversation = null }
@@ -689,9 +711,10 @@ fun PmConversationChatSheet(
         if (autoLoadHistory && localMessages.isEmpty()) fetchHistory()
     }
 
+    LaunchedEffect(localMessages) { repository.markPmReadLocally(localMessages) }
+
     // Prepending older messages must not take the reader back to the newest bubble.
     LaunchedEffect(localMessages.lastOrNull()?.id) {
-        repository.markPmReadLocally(localMessages)
         if (localMessages.isNotEmpty()) {
             val offset = if (history?.hasMore != false) 1 else 0
             listState.scrollToItem(localMessages.lastIndex + offset)
@@ -1113,6 +1136,7 @@ fun ComposePmSheet(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
+                .navigationBarsPadding()
                 .imePadding()
         ) {
                 // Clean compose top bar: 取消 | 写私信 | 发送

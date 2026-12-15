@@ -96,7 +96,8 @@ class VefansRepository(
     val inboxUpdates: kotlinx.coroutines.flow.SharedFlow<List<PmItem>> = _inboxUpdates
     private var localPmReads = emptySet<String>()
     private var inboxRequest = 0L
-    private var inboxChecked = false
+    private var unreadPmIds = emptySet<String>()
+    private var readThroughPmid = 0L
     private val _unreadPmCount = MutableStateFlow(0)
     val unreadPmCount: StateFlow<Int> = _unreadPmCount.asStateFlow()
     private val _unreadAtCount = MutableStateFlow(0)
@@ -293,12 +294,13 @@ class VefansRepository(
         _cachedFormHash.value = null
         lastProfileRefreshMs = 0L
         _unreadAtCount.value = 0
+        unreadPmIds = emptySet()
         _unreadPmCount.value = 0
         dismissedAtIds.clear()
         _pmBodies.value = emptyMap()
         localPmReads = emptySet()
         inboxRequest++
-        inboxChecked = false
+        readThroughPmid = 0L
         clearPersistedProfile()
         httpClient.imageLoader.memoryCache?.clear()
         repoScope.launch { httpClient.imageLoader.diskCache?.clear() }
@@ -702,13 +704,12 @@ class VefansRepository(
         if (incoming != null && _session.value == null) restoreNotices(incoming.username)
         portalCache = TimedEntry(data)
         data.formHash?.let { _cachedFormHash.value = it }
-        // Sync unread @mention count and unread PM count directly from portal HTML (0 extra requests)
+        // The portal PM total can be stale. Only count identifiable inbox messages.
         val portalAtCount = runCatching {
             unreadMentions(html).size
         }.getOrDefault(0)
         _unreadAtCount.value = portalAtCount
         if (data.currentUser != null) {
-            if (!inboxChecked) _unreadPmCount.value = data.currentUser.unreadPmCount
             _session.value = _session.value?.let { old ->
                 old.copy(
                     username = data.currentUser.username.ifBlank { old.username },
@@ -914,7 +915,6 @@ class VefansRepository(
             resetAccountData()
             _session.value = session
             restoreNotices(session.username)
-            _unreadPmCount.value = session.unreadPmCount
             preferences.setSavedUsername(username)
             // Enrich profile quietly
             refreshProfile()
@@ -1680,14 +1680,16 @@ class VefansRepository(
         }
     }
 
-    private fun applyLocalReads(items: List<PmItem>) = items.map {
-        if (it.isUnread && it.id in localPmReads) it.copy(isUnread = false) else it
+    private fun applyLocalReads(items: List<PmItem>) =
+        items.withPmReads(localPmReads, readThroughPmid)
+
+    fun syncPmCount(conversations: List<PmConversation>) {
+        syncInbox(conversations.flatMap { it.messages })
     }
 
-    private fun updateInboxCount(items: List<PmItem>, reported: Int) {
-        val alreadyRead = items.count { it.isUnread && it.id in localPmReads }
-        _unreadPmCount.value = (maxOf(items.count { it.isUnread }, reported) - alreadyRead).coerceAtLeast(0)
-        inboxChecked = true
+    private fun syncInbox(items: List<PmItem>) {
+        unreadPmIds = items.filter { it.isUnread && !it.isFromMe }.mapTo(mutableSetOf()) { it.id }
+        _unreadPmCount.value = unreadPmIds.size
     }
 
     // Only called by the resumed activity. A failed request must not erase the last known badge.
@@ -1698,17 +1700,17 @@ class VefansRepository(
         val request = inboxRequest
         try {
             val html = getHtml("pm.php?folder=inbox")
-            val (items, reported, mentions) = withContext(Dispatchers.Default) {
+            val (items, mentions) = withContext(Dispatchers.Default) {
                 val doc = Jsoup.parse(html)
                 if (doc.selectFirst("table#pmlist, .pm_list, tr[id^=pmrow_], a[id^=pm_view_]") == null &&
                     doc.selectFirst("a[href*=action=logout]") == null) return@withContext null
-                Triple(parser.parsePmList(html), parser.parseCurrentSession(doc)?.unreadPmCount ?: 0,
-                    parser.parseAtMentions(html))
+                parser.parsePmList(html) to parser.parseAtMentions(html)
             } ?: return
             if (generation != sessionGeneration || owner != _session.value?.username || request != inboxRequest) return
-            updateInboxCount(items, reported)
+            val visible = applyLocalReads(items)
+            syncInbox(visible)
             _unreadAtCount.value = mentions.count { it.noticeId !in dismissedAtIds }
-            _inboxUpdates.tryEmit(applyLocalReads(items))
+            _inboxUpdates.tryEmit(visible)
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -1760,21 +1762,17 @@ class VefansRepository(
         val sentItems = enrichPmAvatars(outgoingItems)
         val combined = (history.conversations.flatMap { it.messages } + inboxItems + sentItems).distinctBy { it.id }
         if (inbox != null && request == inboxRequest) {
-            if (history.nextInbox == 1) {
-                updateInboxCount(incomingItems, parser.parseCurrentSession(Jsoup.parse(inbox))?.unreadPmCount ?: 0)
-            } else {
-                _unreadPmCount.value = maxOf(combined.count { !it.isFromMe && it.isUnread }, _unreadPmCount.value)
-            }
             _unreadAtCount.value = unreadMentions(inbox).size
         }
         suspend fun next(html: String?, current: Int?): Int? {
             if (html == null || current == null) return current
             return withContext(Dispatchers.Default) { parser.nextPmPage(html, current) }
         }
-        val grouped = groupConversations(combined)
         val nextInbox = next(inbox, history.nextInbox)
         val nextSent = next(sent, history.nextSent)
         checkAccount(generation)
+        val grouped = groupConversations(combined)
+        if (inbox != null && request == inboxRequest && previous == null) syncPmCount(grouped)
         ActionResult.Success(PmHistory(
             conversations = grouped,
             nextInbox = nextInbox,
@@ -1784,7 +1782,7 @@ class VefansRepository(
     }.getOrElse { ActionResult.Error(it.message ?: "加载私信会话失败", it) }
 
     fun groupConversations(combined: List<PmItem>): List<PmConversation> =
-        combined
+        applyLocalReads(combined)
             .groupBy { it.sender.trim().ifBlank { "系统通知" } }
             .map { (peer, msgs) ->
                 val sorted = msgs.sortedWith(
@@ -1802,9 +1800,8 @@ class VefansRepository(
                     unreadCount = sorted.count { !it.isFromMe && it.isUnread }
                 )
             }
-            .sortedByDescending { conv ->
-                conv.latestMessage?.pmid ?: 0L
-            }
+            .sortedWith(compareByDescending<PmConversation> { it.unreadCount > 0 }
+                .thenByDescending { it.latestMessage?.pmid ?: 0L })
 
     suspend fun loadPmDetailBody(item: PmItem, previewOnly: Boolean): String? {
         val account = _session.value ?: return null
@@ -1848,17 +1845,31 @@ class VefansRepository(
         }
     }
 
+    fun markAllPmReadLocally(messages: List<PmItem>) {
+        val account = _session.value ?: return
+        // Discuz PM IDs increase across pages. Keep later arrivals unread.
+        val latest = messages.filterNot { it.isFromMe }.maxOfOrNull { it.pmid } ?: return
+        readThroughPmid = maxOf(readThroughPmid, latest)
+        profilePrefs.edit().putLong("read_through_pm:" + account.username, readThroughPmid).apply()
+        markPmReadLocally(messages.filter { it.pmid <= 0 })
+        unreadPmIds = emptySet()
+        _unreadPmCount.value = 0
+        _session.value = account.copy(unreadPmCount = 0)
+    }
+
     fun markPmReadLocally(messages: List<PmItem>) {
         val account = _session.value ?: return
-        val ids = messages.filter { !it.isFromMe && it.isUnread && it.id !in localPmReads }.map { it.id }.distinct()
+        val ids = applyLocalReads(messages).filter { !it.isFromMe && it.isUnread && it.id !in localPmReads }.map { it.id }.distinct()
         if (ids.isEmpty()) return
         localPmReads = (localPmReads + ids).toList().takeLast(500).toSet()
         profilePrefs.edit().putStringSet("read_pm:" + account.username, localPmReads).apply()
-        _unreadPmCount.value = (_unreadPmCount.value - ids.size).coerceAtLeast(0)
+        unreadPmIds = unreadPmIds - ids.toSet()
+        _unreadPmCount.value = unreadPmIds.size
         _session.value = account.copy(unreadPmCount = _unreadPmCount.value)
     }
 
     private fun restoreNotices(owner: String) {
+        readThroughPmid = profilePrefs.getLong("read_through_pm:$owner", 0L)
         localPmReads = profilePrefs.getStringSet("read_pm:$owner", emptySet()).orEmpty().toSet()
         dismissedAtIds.clear()
         val key = "dismissed_at:$owner"
@@ -2298,3 +2309,10 @@ class VefansRepository(
         ActionResult.Success("账号安全设置已更新")
     }.getOrElse { ActionResult.Error(it.message ?: "更新账号安全设置失败", it) }
 }
+
+internal fun List<PmItem>.withPmReads(ids: Set<String>, through: Long): List<PmItem> =
+    distinctBy { it.id }.map {
+        if (it.isUnread && (it.isFromMe || it.id in ids || it.pmid in 1L..through))
+            it.copy(isUnread = false)
+        else it
+    }
