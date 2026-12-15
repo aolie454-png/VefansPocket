@@ -241,19 +241,12 @@ object AppUpdateManager {
                         val total = body.contentLength().takeIf { it > 0 } ?: info.apkSizeBytes
                         var downloaded = 0L
                         val buffer = ByteArray(16 * 1024)
-                        var checkedMagic = false
+
                         body.byteStream().use { input ->
                             FileOutputStream(targetFile).use { output ->
                                 while (true) {
                                     val read = input.read(buffer)
                                     if (read == -1) break
-                                    if (!checkedMagic && read >= 2) {
-                                        checkedMagic = true
-                                        // APK is a ZIP archive starting with 'P','K' (0x50, 0x4B)
-                                        if (buffer[0] != 0x50.toByte() || buffer[1] != 0x4B.toByte()) {
-                                            throw IOException("下载文件校验失败")
-                                        }
-                                    }
                                     output.write(buffer, 0, read)
                                     downloaded += read
                                     onProgress(downloaded, total)
@@ -261,9 +254,7 @@ object AppUpdateManager {
                                 output.flush()
                             }
                         }
-                        if (downloaded < 100 * 1024L) {
-                            throw IOException("安装包不完整")
-                        }
+                        verifyApk(targetFile, info.apkSizeBytes)
                     }
                 }
                 if (attempt.isSuccess) {
@@ -276,6 +267,33 @@ object AppUpdateManager {
             }
 
             throw IOException("所有下载线路均失败（${lastError?.message ?: "网络超时"}），可点击「浏览器打开」下载")
+        }
+    }
+
+    internal fun verifyApk(file: File, expectedBytes: Long) {
+        if (file.length() < 102400 || (expectedBytes > 0 && file.length() != expectedBytes)) {
+            throw IOException("安装包大小与发布记录不符")
+        }
+        file.inputStream().use { input ->
+            if (input.read() != 0x50 || input.read() != 0x4B) throw IOException("安装包格式错误")
+        }
+        java.util.zip.ZipFile(file).use { zip ->
+            if (zip.getEntry("AndroidManifest.xml") == null || zip.getEntry("classes.dex") == null) {
+                throw IOException("安装包缺少必要文件")
+            }
+            val buffer = ByteArray(65536)
+            for (entry in zip.entries().asSequence()) {
+                if (entry.isDirectory) continue
+                val crc = java.util.zip.CRC32()
+                zip.getInputStream(entry).use { input ->
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        crc.update(buffer, 0, n)
+                    }
+                }
+                if (crc.value != entry.crc) throw IOException("安装包数据损坏")
+            }
         }
     }
 

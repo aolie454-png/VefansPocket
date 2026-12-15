@@ -1,7 +1,6 @@
 package com.vefans.pocket.ui.screens.chat
 
 import android.net.Uri
-import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -139,13 +138,8 @@ fun ChatRoomScreen(
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
             isUploadingImage = true
-            val mime = context.contentResolver.getType(uri) ?: "image/jpeg"
-            val name = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                if (c.moveToFirst()) c.getString(0) else null
-            } ?: "chat_${System.currentTimeMillis()}.jpg"
-            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            if (bytes != null) {
-                when (val res = repository.uploadAndSendChatImage(name, mime, bytes)) {
+            try {
+                when (val res = repository.uploadAndSendChatImage(uri)) {
                     is ActionResult.Success -> {
                         Toast.makeText(context, "图片已发送", Toast.LENGTH_SHORT).show()
                         fetchMessages(silent = true)
@@ -154,8 +148,9 @@ fun ChatRoomScreen(
                         Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
                     }
                 }
+            } finally {
+                isUploadingImage = false
             }
-            isUploadingImage = false
         }
     }
 
@@ -389,9 +384,10 @@ fun ChatRoomScreen(
                         }
                         scope.launch {
                             isSending = true
-                            when (val res = repository.sendChatMessage(inputText, chatState?.sendEndpoint)) {
+                            val sentText = inputText
+                            when (val res = repository.sendChatMessage(sentText, chatState?.sendEndpoint)) {
                                 is ActionResult.Success -> {
-                                    inputText = ""
+                                    if (inputText == sentText) inputText = ""
                                     showEmojiPanel = false
                                     fetchMessages(silent = true)
                                 }

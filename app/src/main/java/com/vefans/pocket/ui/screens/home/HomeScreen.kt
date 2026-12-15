@@ -266,6 +266,18 @@ fun HomeScreen(
                             }
                         }
 
+                        if (errorMsg != null || portalData.failedFeeds.isNotEmpty()) {
+                            item(key = "feed_retry") {
+                                val message = errorMsg ?: (portalData.failedFeeds.joinToString("、") + " 部分内容加载失败")
+                                Text(
+                                    text = if (isRefreshing) "正在刷新…" else "$message，点击重试",
+                                    color = colors.inkSecondary,
+                                    modifier = Modifier.fillMaxWidth().clickable(enabled = !isRefreshing) { load(true) }
+                                        .padding(vertical = 12.dp)
+                                )
+                            }
+                        }
+
                         // 2. Official Latest Mod Showcase: OMSI最新发布mod & 欧卡2最新发布mod
                         if (hasModFeeds) {
                             item(key = "latest_mods_showcase") {

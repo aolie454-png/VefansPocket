@@ -1,8 +1,9 @@
 package com.vefans.pocket.data.repository
 
-import android.app.DownloadManager
 import android.content.ContentValues
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -21,6 +22,7 @@ import com.vefans.pocket.data.model.ForumPageData
 import com.vefans.pocket.data.model.ForumSmileyPack
 import com.vefans.pocket.data.model.LoginFormState
 import com.vefans.pocket.data.model.NewThreadFormMeta
+import com.vefans.pocket.data.model.PendingUploadFile
 import com.vefans.pocket.data.model.PmConversation
 import com.vefans.pocket.data.model.PmItem
 import com.vefans.pocket.data.model.PortalData
@@ -47,6 +49,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.net.URLEncoder
@@ -55,7 +60,7 @@ import okhttp3.FormBody
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.RequestBody.Companion.asRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
@@ -87,6 +92,11 @@ class VefansRepository(
     private val inFlightAvatarLookups = ConcurrentHashMap.newKeySet<String>()
     private val _avatarCache = MutableStateFlow<Map<String, String>>(emptyMap())
     val avatarCache: StateFlow<Map<String, String>> = _avatarCache.asStateFlow()
+    private val _inboxUpdates = kotlinx.coroutines.flow.MutableSharedFlow<List<PmItem>>(extraBufferCapacity = 1)
+    val inboxUpdates: kotlinx.coroutines.flow.SharedFlow<List<PmItem>> = _inboxUpdates
+    private var localPmReads = emptySet<String>()
+    private var inboxRequest = 0L
+    private var inboxChecked = false
     private val _unreadPmCount = MutableStateFlow(0)
     val unreadPmCount: StateFlow<Int> = _unreadPmCount.asStateFlow()
     private val _unreadAtCount = MutableStateFlow(0)
@@ -96,10 +106,6 @@ class VefansRepository(
     private var lastProfileRefreshMs: Long = 0L
 
     init {
-        // Hydrate dismissed @mention notice IDs so cleared notices never reappear after restart
-        profilePrefs.getStringSet("dismissed_at_notice_ids", emptySet())
-            ?.filter { it.isNotBlank() }
-            ?.let { dismissedAtIds.addAll(it) }
         // Hydrate persisted username -> avatarUrl map immediately (0ms on startup)
         val initial = mutableMapOf<String, String>()
         avatarPrefs.all.forEach { (k, v) ->
@@ -117,6 +123,7 @@ class VefansRepository(
         if (httpClient.cookieJar.hasSessionCookies()) {
             loadPersistedProfile()?.let { cached ->
                 _session.value = cached
+                restoreNotices(cached.username)
             }
         }
     }
@@ -268,6 +275,38 @@ class VefansRepository(
     private val threadPreviewCache = LruCache<String, ThreadPreviewMeta>(120)
     private val inFlightPreviews = ConcurrentHashMap<String, Deferred<ThreadPreviewMeta>>()
     private val previewSemaphore = Semaphore(3)
+    @Volatile private var sessionGeneration = 0L
+    @Volatile private var recentChat: List<ChatMessage>? = null
+
+    @OptIn(coil.annotation.ExperimentalCoilApi::class)
+    @Synchronized
+    private fun resetAccountData() {
+        sessionGeneration++
+        recentChat = null
+        inFlightPreviews.values.forEach { it.cancel() }
+        inFlightPreviews.clear()
+        portalCache = null
+        threadCache.evictAll()
+        threadPreviewCache.evictAll()
+        forumCache.evictAll()
+        userProfileCache.evictAll()
+        _cachedFormHash.value = null
+        lastProfileRefreshMs = 0L
+        _unreadAtCount.value = 0
+        _unreadPmCount.value = 0
+        dismissedAtIds.clear()
+        _pmBodies.value = emptyMap()
+        localPmReads = emptySet()
+        inboxRequest++
+        inboxChecked = false
+        clearPersistedProfile()
+        httpClient.imageLoader.memoryCache?.clear()
+        repoScope.launch { httpClient.imageLoader.diskCache?.clear() }
+    }
+
+    private fun checkAccount(generation: Long) {
+        check(generation == sessionGeneration) { "账号已切换，请刷新" }
+    }
 
     private fun extractThreadPreview(detail: ThreadDetailData): ThreadPreviewMeta {
         val op = detail.posts.firstOrNull()
@@ -312,6 +351,7 @@ class VefansRepository(
     }
 
     suspend fun loadThreadPreview(tid: String, authorHint: String = ""): ThreadPreviewMeta {
+        val generation = sessionGeneration
         getCachedThreadPreview(tid)?.let { return it }
         val deferred = inFlightPreviews.computeIfAbsent(tid) {
             repoScope.async {
@@ -322,12 +362,19 @@ class VefansRepository(
                         val detail = withContext(Dispatchers.Default) {
                             parser.parseThread(html, tid, 1)
                         }
+                        checkAccount(generation)
                         // Pre-warm thread cache so opening this thread from Home is instant
                         if (detail.posts.isNotEmpty()) {
-                            threadCache.put("$tid:1:", TimedEntry(detail))
+                            synchronized(this@VefansRepository) {
+                                checkAccount(generation)
+                                threadCache.put("$tid:1:", TimedEntry(detail))
+                            }
                         }
                         val meta = extractThreadPreview(detail)
-                        threadPreviewCache.put(tid, meta)
+                        synchronized(this@VefansRepository) {
+                            checkAccount(generation)
+                            threadPreviewCache.put(tid, meta)
+                        }
                         val opName = detail.posts.firstOrNull()?.author?.ifBlank { authorHint } ?: authorHint
                         if (opName.isNotBlank() && !meta.authorAvatarUrl.isNullOrBlank()) {
                             saveAvatarToCache(opName, meta.authorAvatarUrl)
@@ -339,7 +386,7 @@ class VefansRepository(
                         authorAvatarUrl = userAvatarCache[authorHint.trim()]?.takeIf { it.isNotBlank() }
                     )
                 } finally {
-                    inFlightPreviews.remove(tid)
+                    if (generation == sessionGeneration) inFlightPreviews.remove(tid)
                 }
             }
         }
@@ -362,6 +409,7 @@ class VefansRepository(
         threadCache.get("$tid:$page:${authorUidOnly.orEmpty()}")?.data
 
     fun invalidateThreadCache(tid: String) {
+        threadPreviewCache.remove(tid)
         threadCache.snapshot().keys.filter { it.startsWith("$tid:") }.forEach { threadCache.remove(it) }
     }
 
@@ -407,7 +455,138 @@ class VefansRepository(
             reqBuilder.header("Referer", mirrorManager.buildUrl(refererPath))
         }
         val req = reqBuilder.build()
-        httpClient.okHttpClient.newCall(req).execute().use { resp ->
+        httpClient.submitClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}: ${resp.message}")
+            }
+            resp.body?.string().orEmpty()
+        }
+    }
+
+    /**
+     * Compresses oversized JPEG/PNG/WebP photos to stay well under Discuz 6.x per-file limits
+     * (~1.5 MB / max 1920px edge) while keeping animated GIFs and non-image files untouched.
+     */
+    private fun compressUploadFileIfNeeded(file: PendingUploadFile): PendingUploadFile {
+        if (!file.isImage || file.mimeType.equals("image/gif", ignoreCase = true)) return file
+        val maxBytes = 1_500_000
+        val maxEdge = 1920
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.localFile.path, bounds)
+            val srcW = bounds.outWidth
+            val srcH = bounds.outHeight
+            if (srcW <= 0 || srcH <= 0) return file
+            if (file.localFile.length() <= maxBytes && srcW <= maxEdge && srcH <= maxEdge) {
+                return file
+            }
+            var sample = 1
+            while ((srcW / sample) > maxEdge || (srcH / sample) > maxEdge) {
+                sample *= 2
+            }
+            val decoded = BitmapFactory.decodeFile(
+                file.localFile.path,
+                BitmapFactory.Options().apply { inSampleSize = sample }
+            ) ?: return file
+
+            val longest = maxOf(decoded.width, decoded.height)
+            val scaled = if (longest > maxEdge) {
+                val ratio = maxEdge.toFloat() / longest.toFloat()
+                val dstW = (decoded.width * ratio).toInt().coerceAtLeast(1)
+                val dstH = (decoded.height * ratio).toInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(decoded, dstW, dstH, true).also {
+                    if (it != decoded) decoded.recycle()
+                }
+            } else {
+                decoded
+            }
+
+            var quality = 86
+            val output = java.io.File.createTempFile("scaled", ".jpg", file.localFile.parentFile)
+            try {
+                while (true) {
+                    output.outputStream().use {
+                        if (!scaled.compress(Bitmap.CompressFormat.JPEG, quality, it)) throw IOException("图片压缩失败")
+                    }
+                    if (output.length() <= maxBytes || quality <= 62) break
+                    quality -= 8
+                }
+                if (!output.renameTo(file.localFile)) throw IOException("无法保存图片")
+                file.copy(fileName = file.fileName.substringBeforeLast('.') + ".jpg", mimeType = "image/jpeg")
+            } finally {
+                scaled.recycle()
+                output.delete()
+            }
+        }.getOrElse { file }
+    }
+
+    suspend fun stageUpload(uri: Uri): PendingUploadFile = withContext(Dispatchers.IO) {
+        val resolver = context.contentResolver
+        val mime = resolver.getType(uri) ?: "application/octet-stream"
+        val name = resolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { if (it.moveToFirst()) it.getString(0) else null }
+            ?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "attachment"
+        val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
+        val safeName = if ('.' in name || ext == null) name else "$name.$ext"
+        val directory = java.io.File(context.noBackupFilesDir, "uploads").apply { mkdirs() }
+        val target = java.io.File.createTempFile("post", ".bin", directory)
+        try {
+            val source = resolver.openInputStream(uri) ?: throw IOException("无法打开附件")
+            source.use { input ->
+                target.outputStream().use { output ->
+                    val buffer = ByteArray(65536)
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        output.write(buffer, 0, n)
+                    }
+                }
+            }
+            if (target.length() == 0L) throw IOException("附件为空")
+            compressUploadFileIfNeeded(PendingUploadFile(fileName = safeName, mimeType = mime, localFile = target))
+        } catch (e: Throwable) {
+            target.delete()
+            throw e
+        }
+    }
+
+    /**
+     * Submits a Discuz! 6.x `post.php` form as `multipart/form-data` with `attach[]` and `localid[]`
+     * so uploaded images are saved directly with the post and `[local]N[/local]` tags are auto-converted
+     * into `[attach]<aid>[/attach]` by the forum server.
+     */
+    private suspend fun postMultipartPostForm(
+        pathOrUrl: String,
+        fields: Map<String, String>,
+        files: List<PendingUploadFile>,
+        refererPath: String? = null
+    ): String = withContext(Dispatchers.IO) {
+        val url = mirrorManager.buildUrl(pathOrUrl)
+        if (files.any { !it.localFile.isFile || it.localFile.length() == 0L }) throw IOException("附件已失效，请重新选择")
+        val mp = MultipartBody.Builder().setType(MultipartBody.FORM)
+        fields.forEach { (k, v) -> mp.addFormDataPart(k, v) }
+        files.forEachIndexed { idx, file ->
+            val localId = (idx + 1).toString()
+            mp.addFormDataPart("localid[]", localId)
+            mp.addFormDataPart(
+                "attach[]",
+                file.fileName,
+                file.localFile.asRequestBody(file.mimeType.toMediaTypeOrNull())
+            )
+            mp.addFormDataPart("attachperm[]", "0")
+            mp.addFormDataPart("attachprice[]", "0")
+            mp.addFormDataPart("attachdesc[]", "")
+        }
+        val reqBuilder = Request.Builder().url(url).post(mp.build())
+        if (!refererPath.isNullOrBlank()) {
+            reqBuilder.header("Referer", mirrorManager.buildUrl(refererPath))
+        }
+        val uploadClient = httpClient.submitClient.newBuilder()
+            .writeTimeout(45, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+        uploadClient.newCall(reqBuilder.build()).execute().use { resp ->
             if (!resp.isSuccessful) {
                 throw IOException("HTTP ${resp.code}: ${resp.message}")
             }
@@ -459,8 +638,10 @@ class VefansRepository(
         }.getOrElse { ActionResult.Error(it.message ?: "加载论坛表情失败", it) }
 
     suspend fun loadPortal(forceRefresh: Boolean = false): ActionResult<PortalData> = runCatching {
-        if (!forceRefresh && portalCache.isFresh(90_000L)) {
-            return@runCatching ActionResult.Success(portalCache!!.data)
+        val generation = sessionGeneration
+        val cachedPortal = portalCache
+        if (!forceRefresh && cachedPortal != null && cachedPortal.isFresh(90_000L)) {
+            return@runCatching ActionResult.Success(cachedPortal.data)
         }
         val fetched = coroutineScope {
             val portalDef = async(Dispatchers.IO) { getHtml("portal.php") }
@@ -489,33 +670,45 @@ class VefansRepository(
         val ets2 = fetched[5]
         val data = withContext(Dispatchers.Default) {
             val base = parser.parsePortal(html)
-            val digestThreads = if (digestHtml.isNotBlank()) parser.parseDigestThreads(digestHtml) else emptyList()
-            val omsiMods = (parser.parseJavascriptModFeed(omsi1, "OMSI 2 mod区") +
-                parser.parseJavascriptModFeed(omsi2, "OMSI 2 mod区")).distinctBy { it.tid }
-            val ets2Mods = (parser.parseJavascriptModFeed(ets1, "欧卡2mod区") +
-                parser.parseJavascriptModFeed(ets2, "欧卡2mod区")).distinctBy { it.tid }
+            val digestThreads = runCatching { parser.parseDigestThreads(digestHtml) }.getOrDefault(emptyList())
+            val omsiParts = listOf(omsi1, omsi2).map { runCatching { parser.parseJavascriptModFeed(it, "OMSI 2 mod区") }.getOrDefault(emptyList()) }
+            val etsParts = listOf(ets1, ets2).map { runCatching { parser.parseJavascriptModFeed(it, "欧卡2mod区") }.getOrDefault(emptyList()) }
+            val omsiMods = omsiParts.flatten().distinctBy { it.tid }
+            val ets2Mods = etsParts.flatten().distinctBy { it.tid }
             base.copy(
+                failedFeeds = buildList {
+                    if (digestThreads.isEmpty()) add("最新主题")
+                    if (omsiParts.any { it.isEmpty() }) add("OMSI 2 模组")
+                    if (etsParts.any { it.isEmpty() }) add("欧卡 2 模组")
+                },
                 latestThreads = if (digestThreads.isNotEmpty()) digestThreads else base.latestThreads,
                 omsiLatestMods = omsiMods,
                 ets2LatestMods = ets2Mods
             )
         }
+        checkAccount(generation)
         data.latestThreads.forEach { item ->
             if (item.author.isNotBlank() && !item.authorAvatarUrl.isNullOrBlank()) {
                 saveAvatarToCache(item.author, item.authorAvatarUrl)
             }
         }
+        val previous = _session.value
+        val incoming = data.currentUser
+        if (previous != null && ((incoming == null && !httpClient.cookieJar.hasSessionCookies()) ||
+                (incoming?.uid != null && previous.uid != null && previous.uid != incoming.uid))) {
+            resetAccountData()
+            _session.value = null
+        }
+        if (incoming != null && _session.value == null) restoreNotices(incoming.username)
         portalCache = TimedEntry(data)
         data.formHash?.let { _cachedFormHash.value = it }
         // Sync unread @mention count and unread PM count directly from portal HTML (0 extra requests)
         val portalAtCount = runCatching {
-            parser.parseAtMentions(html).count { it.noticeId !in dismissedAtIds }
+            unreadMentions(html).size
         }.getOrDefault(0)
         _unreadAtCount.value = portalAtCount
         if (data.currentUser != null) {
-            if (data.currentUser.unreadPmCount > 0) {
-                _unreadPmCount.value = data.currentUser.unreadPmCount
-            }
+            if (!inboxChecked) _unreadPmCount.value = data.currentUser.unreadPmCount
             _session.value = _session.value?.let { old ->
                 old.copy(
                     username = data.currentUser.username.ifBlank { old.username },
@@ -540,10 +733,11 @@ class VefansRepository(
         orderBy: String = "",
         forceRefresh: Boolean = false
     ): ActionResult<ForumPageData> = runCatching {
+        val generation = sessionGeneration
         val cacheKey = "$fid:$page:${typeId.orEmpty()}:$filterDigest:$orderBy"
         if (!forceRefresh) {
             val cached = forumCache.get(cacheKey)
-            if (cached.isFresh(60_000L)) {
+            if (cached != null && cached.isFresh(60_000L)) {
                 return@runCatching ActionResult.Success(cached.data)
             }
         }
@@ -560,6 +754,7 @@ class VefansRepository(
         }.joinToString("&")
         val html = getHtml("forumdisplay.php?$params")
         val data = withContext(Dispatchers.Default) { parser.parseForum(html, fid, page) }
+        checkAccount(generation)
         if (data.accessDeniedMessage == null) {
             forumCache.put(cacheKey, TimedEntry(data))
         }
@@ -567,16 +762,38 @@ class VefansRepository(
         ActionResult.Success(data)
     }.getOrElse { ActionResult.Error(it.message ?: "加载板块失败", it) }
 
+    suspend fun findPostLocation(tid: String?, pid: String): Pair<String, Int>? = withContext(Dispatchers.IO) {
+        runCatching {
+            val path = "redirect.php?goto=findpost&pid=$pid" + (tid?.let { "&ptid=$it" } ?: "")
+            val request = Request.Builder().url(mirrorManager.buildUrl(path)).build()
+            httpClient.okHttpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@use null
+                val doc = Jsoup.parse(response.body?.string().orEmpty())
+                val refresh = doc.selectFirst("meta[http-equiv=refresh]")?.attr("content").orEmpty()
+                val resolvedTid = tid ?: parser.extractTid(response.request.url.toString())
+                    ?: parser.extractTid(refresh)
+                    ?: parser.extractTid(doc.selectFirst("#pid$pid a[href*=viewthread][href*=tid=]")?.attr("href"))
+                    ?: return@use null
+                val page = response.request.url.queryParameter("page")?.toIntOrNull()
+                    ?: doc.selectFirst("div.pages strong, div.pages .current")?.text()?.trim()?.toIntOrNull()
+                    ?: Regex("""[?&]page=(\d+)""").find(refresh)?.groupValues?.get(1)?.toIntOrNull()
+                    ?: if (doc.getElementById("pid$pid") != null) 1 else return@use null
+                resolvedTid to page
+            }
+        }.getOrNull()
+    }
+
     suspend fun loadThread(
         tid: String,
         page: Int = 1,
         authorUidOnly: String? = null,
         forceRefresh: Boolean = false
     ): ActionResult<ThreadDetailData> = runCatching {
+        val generation = sessionGeneration
         val cacheKey = "$tid:$page:${authorUidOnly.orEmpty()}"
         if (!forceRefresh) {
             val cached = threadCache.get(cacheKey)
-            if (cached.isFresh(90_000L)) {
+            if (cached != null && cached.isFresh(90_000L)) {
                 return@runCatching ActionResult.Success(cached.data)
             }
         }
@@ -587,8 +804,12 @@ class VefansRepository(
         }.joinToString("&")
         val html = getHtml("viewthread.php?$params")
         val data = withContext(Dispatchers.Default) { parser.parseThread(html, tid, page) }
+        checkAccount(generation)
         if (data.accessDeniedMessage == null && data.posts.isNotEmpty()) {
-            threadCache.put(cacheKey, TimedEntry(data))
+            synchronized(this) {
+                checkAccount(generation)
+                threadCache.put(cacheKey, TimedEntry(data))
+            }
             // Opportunistically warm shared avatar cache for chatroom & messages
             data.posts.forEach { p ->
                 if (p.author.isNotBlank() && !p.avatarUrl.isNullOrBlank()) {
@@ -690,7 +911,10 @@ class VefansRepository(
             ?: if (httpClient.cookieJar.hasSessionCookies()) AuthSession(username = username) else null
 
         if (session != null) {
+            resetAccountData()
             _session.value = session
+            restoreNotices(session.username)
+            _unreadPmCount.value = session.unreadPmCount
             preferences.setSavedUsername(username)
             // Enrich profile quietly
             refreshProfile()
@@ -706,25 +930,13 @@ class VefansRepository(
             runCatching { getHtml("logging.php?action=logout&formhash=$fh") }
         }
         httpClient.cookieJar.clearAll()
-        clearPersistedProfile()
+        resetAccountData()
         _session.value = null
-        _unreadPmCount.value = 0
-        _unreadAtCount.value = 0
-        dismissedAtIds.clear()
-        profilePrefs.edit().remove("dismissed_at_notice_ids").apply()
         ActionResult.Success(Unit, "已退出登录")
-    }.getOrElse {
-        httpClient.cookieJar.clearAll()
-        clearPersistedProfile()
-        _session.value = null
-        _unreadPmCount.value = 0
-        _unreadAtCount.value = 0
-        dismissedAtIds.clear()
-        profilePrefs.edit().remove("dismissed_at_notice_ids").apply()
-        ActionResult.Success(Unit, "已清除本地登录状态")
-    }
+    }.getOrElse { ActionResult.Error("退出登录失败", it) }
 
     suspend fun refreshProfile(force: Boolean = true): ActionResult<AuthSession?> = runCatching {
+        val generation = sessionGeneration
         val current = _session.value
         val now = System.currentTimeMillis()
         if (!force &&
@@ -780,8 +992,10 @@ class VefansRepository(
             }
         }
 
+        checkAccount(generation)
         val finalMerged = merged
         if (finalMerged != null) {
+            if (_session.value == null) restoreNotices(finalMerged.username)
             _session.value = finalMerged
             lastProfileRefreshMs = System.currentTimeMillis()
             savePersistedProfile(finalMerged)
@@ -802,12 +1016,13 @@ class VefansRepository(
         username: String,
         forceRefresh: Boolean = false
     ): ActionResult<AuthSession> = runCatching {
+        val generation = sessionGeneration
         val cleanUid = uid?.takeIf { it.isNotBlank() }
         val cleanName = username.trim()
         val key = cleanUid?.let { "uid:$it" } ?: "name:$cleanName"
         if (!forceRefresh) {
             val cached = userProfileCache.get(key)
-            if (cached.isFresh(120_000L)) {
+            if (cached != null && cached.isFresh(120_000L)) {
                 return@runCatching ActionResult.Success(cached.data)
             }
         }
@@ -887,6 +1102,7 @@ class VefansRepository(
             }
         }
         val finalProfile = merged ?: throw IOException("未找到该用户的资料")
+        checkAccount(generation)
         userProfileCache.put(key, TimedEntry(finalProfile))
         if (finalProfile.username.isNotBlank() && !finalProfile.avatarUrl.isNullOrBlank()) {
             saveAvatarToCache(finalProfile.username, finalProfile.avatarUrl)
@@ -1009,29 +1225,13 @@ class VefansRepository(
             // Known server quirk: bbs.vefans.com commits the rating to DB and occasionally returns HTTP 500 in post-commit PHP hook
             if (e.message?.contains("HTTP 500") == true) {
                 invalidateThreadCache(form.tid)
-                return@runCatching ActionResult.Success("评分已提交")
+                return@runCatching ActionResult.Error("服务器响应异常，评分可能已生效，请刷新评分记录后再决定是否重试")
             }
             throw e
         }
-        val unwrapped = Regex("""<!\[CDATA\[(.*?)]]>""", setOf(RegexOption.DOT_MATCHES_ALL))
-            .find(resp)?.groupValues?.getOrNull(1) ?: resp
-        val doc = Jsoup.parse(unwrapped)
-        val alertErr = doc.selectFirst("div.alert_error")?.text()?.trim()
-        val bodyText = doc.body().text().trim()
-        val isSuccess = unwrapped.contains("succeedhandle", ignoreCase = true) ||
-            bodyText.contains("感谢您的参与") ||
-            bodyText.contains("感謝您的參與") ||
-            bodyText.contains("评分成功") ||
-            bodyText.contains("評分成功")
-
-        if (!alertErr.isNullOrBlank() && !isSuccess) {
-            ActionResult.Error(alertErr)
-        } else if (!isSuccess && (bodyText.contains("对不起") || bodyText.contains("對不起") || bodyText.contains("没有权限") || bodyText.contains("沒有權限") || bodyText.contains("超出") || bodyText.contains("不能"))) {
-            ActionResult.Error(bodyText.take(120))
-        } else {
-            invalidateThreadCache(form.tid)
-            ActionResult.Success("评分成功")
-        }
+        Submission.RATE.error(resp)?.let { return ActionResult.Error(it) }
+        invalidateThreadCache(form.tid)
+        ActionResult.Success("评分成功")
     }.getOrElse { ActionResult.Error(it.message ?: "提交评分失败", it) }
 
     suspend fun loadEditPostForm(
@@ -1108,8 +1308,10 @@ class VefansRepository(
         quoteExcerpt: String? = null,
         replyTargetFloor: Int? = null,
         replyTargetAuthor: String? = null,
-        attachmentIds: List<String> = emptyList()
+        attachmentIds: List<String> = emptyList(),
+        pendingFiles: List<PendingUploadFile> = emptyList()
     ): ActionResult<String> = runCatching {
+        val postingAccount = _session.value?.username.orEmpty()
         var resolvedFid = fid.trim()
         var formHash = _cachedFormHash.value.orEmpty()
         if (formHash.isBlank() || resolvedFid.isBlank()) {
@@ -1127,6 +1329,8 @@ class VefansRepository(
         }
         if (formHash.isBlank()) return ActionResult.Error("未获取到有效会话凭证，请先登录")
 
+        if (pendingFiles.size > 9) return ActionResult.Error("最多添加 9 个附件")
+
         val finalMessage = buildString {
             if (!quotePid.isNullOrBlank() && !quoteAuthor.isNullOrBlank()) {
                 val excerpt = quoteExcerpt.orEmpty().take(180)
@@ -1138,9 +1342,20 @@ class VefansRepository(
                     append("$atTag ")
                 }
             }
-            append(message.trim())
+            val bodyText = message.trim()
+            if (bodyText.isNotBlank()) {
+                append(bodyText)
+            } else if (pendingFiles.isNotEmpty()) {
+                append("[图片]")
+            }
             attachmentIds.forEach { aid ->
                 append("\n[attach]$aid[/attach]")
+            }
+            pendingFiles.forEachIndexed { idx, _ ->
+                val localNum = idx + 1
+                if (!bodyText.contains("[local]$localNum[/local]") && !bodyText.contains("[localimg]$localNum[/localimg]")) {
+                    append("\n[local]$localNum[/local]")
+                }
             }
         }
 
@@ -1154,6 +1369,8 @@ class VefansRepository(
             val fields = mutableMapOf(
                 "formhash" to fh,
                 "posttime" to (System.currentTimeMillis() / 1000L).toString(),
+                "wysiwyg" to "0",
+                "fid" to resolvedFid,
                 "subject" to replySubject,
                 "message" to finalMessage,
                 "usesig" to "1",
@@ -1167,7 +1384,11 @@ class VefansRepository(
             } else {
                 "post.php?action=reply&tid=$tid&replysubmit=yes"
             }
-            return postForm(action, fields, refererPath = "viewthread.php?tid=$tid")
+            return if (pendingFiles.isNotEmpty()) {
+                postMultipartPostForm(action, fields, pendingFiles, refererPath = "viewthread.php?tid=$tid")
+            } else {
+                postForm(action, fields, refererPath = "viewthread.php?tid=$tid")
+            }
         }
 
         var respHtml = submitOnce(formHash)
@@ -1187,32 +1408,45 @@ class VefansRepository(
             }
         }
 
-        val isPositiveReplyMsg = msg != null && (
-            msg.contains("感谢") || msg.contains("感謝") ||
-                msg.contains("已经发布") || msg.contains("已經發佈") ||
-                msg.contains("成功") || msg.contains("正在转入") || msg.contains("正在轉入") ||
-                msg.contains("审核") || msg.contains("審核")
-            )
-        val returnedReplyForm = respDoc.selectFirst("form#postform, form[action*=action=reply]") != null &&
-            respDoc.selectFirst("table[id^=pid]") == null
-
-        if (msg != null && !isPositiveReplyMsg) {
-            ActionResult.Error(msg)
-        } else if (returnedReplyForm) {
-            ActionResult.Error("回复未提交成功，请检查登录状态、字数限制或稍后重试")
+        Submission.REPLY.error(respHtml)?.let { return ActionResult.Error(it) }
+        invalidateThreadCache(tid)
+        if (resolvedFid == "43") runCatching { preferences.markNewbieCheckedIn(postingAccount) }
+        val successText = if (Submission.moderated(msg.orEmpty())) {
+            "回复已提交，等待版主审核"
         } else {
-            invalidateThreadCache(tid)
-            if (resolvedFid == "43") {
-                preferences.setNewbieCheckedIn(true)
-            }
-            val successText = if (msg != null && (msg.contains("审核") || msg.contains("審核"))) {
-                "回复已提交，等待版主审核"
-            } else {
-                "回复已发表"
-            }
-            ActionResult.Success(successText)
+            "回复已发表" + attachmentNotice(respDoc, tid, pendingFiles, false)
         }
+        ActionResult.Success(successText)
     }.getOrElse { ActionResult.Error(it.message ?: "回复发送失败", it) }
+
+    // A post receipt alone cannot confirm that Discuz accepted its files.
+    private suspend fun attachmentNotice(
+        receipt: org.jsoup.nodes.Document, tid: String?, files: List<PendingUploadFile>, firstPost: Boolean
+    ): String {
+        if (files.isEmpty()) return ""
+        val unknown = "，附件请到原帖核对，勿重复提交"
+        if (tid == null) return unknown
+        val link = receipt.selectFirst("div.box.message a[href*=viewthread], #messagetext a[href*=viewthread], .alert_info a[href*=viewthread]")
+            ?.attr("href").orEmpty()
+        val pid = Regex("""(?:#pid|[?&]pid=)(\d+)""").find(link)?.groupValues?.get(1)
+        if (!firstPost && pid == null) return unknown
+        val path = if (firstPost) "viewthread.php?tid=$tid" else "redirect.php?goto=findpost&ptid=$tid&pid=$pid"
+        return runCatching {
+            val html = getHtml(path)
+            val doc = Jsoup.parse(html)
+            val post = if (firstPost) doc.selectFirst("table[id^=pid]") else doc.getElementById("pid$pid")
+            val content = post?.selectFirst("td.postcontent") ?: return@runCatching unknown
+            val ids = content.select("[id^=attach_], a[href*=attachment], img[src*=attachment]").mapNotNull {
+                Regex("""^attach_(\d+)$""").matchEntire(it.id())?.groupValues?.get(1)
+                    ?: Regex("""[?&]aid=(\d+)""").find(it.attr("href") + it.attr("src"))?.groupValues?.get(1)
+            }.distinct()
+            when {
+                content.text().contains("[local", ignoreCase = true) -> "，图片未正确嵌入，请查看楼层附件"
+                ids.size < files.size -> unknown
+                else -> ""
+            }
+        }.getOrDefault(unknown)
+    }
 
     suspend fun fetchNewThreadForm(fid: String): ActionResult<NewThreadFormMeta> = runCatching {
         val html = getHtml("post.php?action=newthread&fid=$fid")
@@ -1232,19 +1466,30 @@ class VefansRepository(
         subject: String,
         message: String,
         typeId: String?,
-        attachmentIds: List<String> = emptyList()
+        attachmentIds: List<String> = emptyList(),
+        pendingFiles: List<PendingUploadFile> = emptyList()
     ): ActionResult<String?> = runCatching {
+        if (pendingFiles.size > 9) return ActionResult.Error("最多添加 9 个附件")
+        val trimmedMsg = message.trim()
         val body = buildString {
-            append(message.trim())
+            append(trimmedMsg)
             attachmentIds.forEach { aid ->
-                if (!message.contains("[attach]$aid[/attach]")) {
+                if (!trimmedMsg.contains("[attach]$aid[/attach]")) {
                     append("\n[attach]$aid[/attach]")
+                }
+            }
+            pendingFiles.forEachIndexed { idx, _ ->
+                val localNum = idx + 1
+                if (!trimmedMsg.contains("[local]$localNum[/local]") && !trimmedMsg.contains("[localimg]$localNum[/localimg]")) {
+                    append("\n[local]$localNum[/local]")
                 }
             }
         }
         val fields = mutableMapOf(
             "formhash" to meta.formHash,
             "posttime" to meta.postTime,
+            "wysiwyg" to "0",
+            "fid" to meta.fid,
             "subject" to subject.trim(),
             "message" to body,
             "usesig" to "1",
@@ -1255,108 +1500,54 @@ class VefansRepository(
             fields["attachnew[$aid][description]"] = ""
         }
 
-        val respHtml = postForm(meta.actionUrl, fields, refererPath = "post.php?action=newthread&fid=${meta.fid}")
-        val doc = Jsoup.parse(respHtml)
-        val newTid = parser.extractTid(doc.selectFirst("a[href*=viewthread]")?.attr("href"))
-        val err = doc.selectFirst("div.box.message p, div.alert_error, div.alert_info")?.text()?.trim()
-        val isPositive = err != null && (err.contains("感谢") || err.contains("感謝") || err.contains("已经发布") || err.contains("已經發佈") || err.contains("成功") || err.contains("审核") || err.contains("審核"))
-        if (newTid == null && err != null && !isPositive) {
-            ActionResult.Error(err)
+        val respHtml = if (pendingFiles.isNotEmpty()) {
+            postMultipartPostForm(
+                meta.actionUrl,
+                fields,
+                pendingFiles,
+                refererPath = "post.php?action=newthread&fid=${meta.fid}"
+            )
         } else {
-            ActionResult.Success(newTid, "主题发布成功")
+            postForm(meta.actionUrl, fields, refererPath = "post.php?action=newthread&fid=${meta.fid}")
         }
+        val doc = Jsoup.parse(respHtml)
+        Submission.TOPIC.error(respHtml)?.let { return ActionResult.Error(it) }
+        val resultBox = doc.selectFirst("div.box.message, div.alert_info, #messagetext, .alert_right")
+        val moderated = Submission.moderated(resultBox?.text().orEmpty())
+        val newTid = if (moderated) null else parser.extractTid(resultBox?.selectFirst("a[href*=viewthread]")?.attr("href"))
+        forumCache.evictAll()
+        portalCache = null
+        ActionResult.Success(newTid, if (moderated) "主题已提交，等待审核" else "主题发布成功" + attachmentNotice(doc, newTid, pendingFiles, true))
     }.getOrElse { ActionResult.Error(it.message ?: "发布主题失败", it) }
-
-    suspend fun uploadAttachment(
-        fid: String,
-        fileName: String,
-        mimeType: String,
-        bytes: ByteArray,
-        uid: String = "",
-        hash: String = ""
-    ): ActionResult<String> = withContext(Dispatchers.IO) {
-        runCatching {
-            val uploadUrl = mirrorManager.buildUrl("misc.php?action=swfupload&operation=upload&fid=$fid")
-            val body = MultipartBody.Builder()
-                .setType(MultipartBody.FORM)
-                .addFormDataPart("uid", uid.ifBlank { _session.value?.uid.orEmpty() })
-                .addFormDataPart("hash", hash.ifBlank { _cachedFormHash.value.orEmpty() })
-                .addFormDataPart(
-                    "Filedata",
-                    fileName,
-                    bytes.toRequestBody(mimeType.toMediaTypeOrNull())
-                )
-                .build()
-            val req = Request.Builder().url(uploadUrl).post(body).build()
-            val respText = httpClient.okHttpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) throw IOException("上传失败 HTTP ${resp.code}")
-                resp.body?.string().orEmpty().trim()
-            }
-            // Discuz! swfupload returns either numeric aid or `DISCUZUPLOAD|0|<aid>|...`
-            val aid = when {
-                respText.startsWith("DISCUZUPLOAD") -> respText.split("|").getOrNull(2)?.takeIf { it.all(Char::isDigit) && it != "0" }
-                respText.all(Char::isDigit) && respText.isNotEmpty() && respText != "0" -> respText
-                else -> Regex("""aid[=:]"?(\d+)""").find(respText)?.groupValues?.getOrNull(1)
-            }
-            if (aid != null) {
-                ActionResult.Success(aid, "上传成功：$fileName")
-            } else {
-                ActionResult.Error("服务器未返回附件 ID（可能需登录或文件格式/大小受限）")
-            }
-        }.getOrElse { ActionResult.Error(it.message ?: "上传附件失败", it) }
-    }
 
     suspend fun purchasePaidContent(buyUrl: String, tid: String): ActionResult<String> = runCatching {
         val confirmHtml = getHtml(buyUrl)
         val doc = Jsoup.parse(confirmHtml)
         val form = doc.selectFirst("form[action*=pay]")
-        val formHash = form?.selectFirst("input[name=formhash]")?.attr("value")
-            ?: parser.extractFormHash(doc)
-            ?: _cachedFormHash.value.orEmpty()
-        if (formHash.isBlank()) {
-            val err = doc.selectFirst("div.box.message p, div.alert_error")?.text()?.trim()
-            return ActionResult.Error(err ?: "无法确认购买，请先登录账号")
+            ?: return ActionResult.Error("未找到购买确认表单，请刷新帖子查看购买状态")
+        val formHash = form.selectFirst("input[name=formhash]")?.attr("value").orEmpty()
+        if (formHash.isBlank()) return ActionResult.Error("购买凭证无效，请刷新帖子")
+        val submitAction = form.attr("action")
+        if (parser.extractTid(submitAction)?.let { it != tid } == true ||
+            form.select("input[name=tid]").any { it.attr("value") != tid }) {
+            return ActionResult.Error("购买目标不一致，请重新打开帖子")
         }
-        val submitAction = form?.attr("action")?.takeIf { it.isNotBlank() }
-            ?: "misc.php?action=pay&paysubmit=yes"
         val fields = mutableMapOf(
             "formhash" to formHash,
             "tid" to tid,
             "paysubmit" to "true",
             "referer" to mirrorManager.buildUrl("viewthread.php?tid=$tid")
         )
-        form?.select("input[type=hidden]")?.forEach { input ->
+        form.select("input[type=hidden]").forEach { input ->
             val n = input.attr("name")
             val v = input.attr("value")
             if (n.isNotBlank()) fields[n] = v
         }
         val resultHtml = postForm(submitAction, fields)
-        val msg = Jsoup.parse(resultHtml).selectFirst("div.box.message p, div.alert_info, div.alert_error")?.text()?.trim()
-        if (msg != null && (msg.contains("不足") || msg.contains("无法") || msg.contains("错误") || msg.contains("錯誤"))) {
-            ActionResult.Error(msg)
-        } else {
-            invalidateThreadCache(tid)
-            ActionResult.Success(msg ?: "购买成功，正在刷新解锁内容")
-        }
+        invalidateThreadCache(tid)
+        Submission.PURCHASE.error(resultHtml)?.let { return ActionResult.Error(it) }
+        ActionResult.Success("购买成功，正在刷新解锁内容")
     }.getOrElse { ActionResult.Error(it.message ?: "购买请求失败", it) }
-
-    fun enqueueAttachmentDownload(attachment: AttachmentItem): ActionResult<Long> = runCatching {
-        val url = mirrorManager.buildUrl(attachment.downloadUrl)
-        val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-        val request = DownloadManager.Request(Uri.parse(url))
-            .setTitle(attachment.fileName)
-            .setDescription("掌上Vefans 附件下载")
-            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            .addRequestHeader("User-Agent", VefansHttpClient.DESKTOP_USER_AGENT)
-            .addRequestHeader("Referer", mirrorManager.buildUrl("portal.php"))
-            .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "Vefans/${attachment.fileName}")
-        val cookieHeader = httpClient.cookieJar.getMirrorCookieHeader()
-        if (cookieHeader.isNotBlank()) {
-            request.addRequestHeader("Cookie", cookieHeader)
-        }
-        val downloadId = dm.enqueue(request)
-        ActionResult.Success(downloadId, "已加入系统下载：${attachment.fileName}")
-    }.getOrElse { ActionResult.Error(it.message ?: "启动下载失败", it) }
 
     data class DownloadedAttachmentResult(
         val fileName: String,
@@ -1434,16 +1625,16 @@ class VefansRepository(
                     outStream = resolver.openOutputStream(uri)
                         ?: return@withContext ActionResult.Error("无法写入下载文件")
                     resultUri = uri
-                    displayPath = "Download/VefansPocket/$safeName"
+                    displayPath = "应用下载目录/$safeName"
                 } else {
-                    @Suppress("DEPRECATION")
-                    val dir = java.io.File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "VefansPocket")
-                    dir.mkdirs()
+                    val dir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                        ?: throw IOException("无法访问应用下载目录")
                     val file = java.io.File(dir, safeName)
+                    if (!file.createNewFile()) throw IOException("应用下载目录已存在同名文件")
                     legacyFile = file
                     outStream = file.outputStream()
                     resultUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-                    displayPath = "Download/VefansPocket/$safeName"
+                    displayPath = "应用下载目录/$safeName"
                 }
 
                 body.byteStream().use { input ->
@@ -1489,34 +1680,111 @@ class VefansRepository(
         }
     }
 
-    private val pmDetailCache = ConcurrentHashMap<String, String>()
+    private fun applyLocalReads(items: List<PmItem>) = items.map {
+        if (it.isUnread && it.id in localPmReads) it.copy(isUnread = false) else it
+    }
 
-    suspend fun loadPmConversations(): ActionResult<List<PmConversation>> = runCatching {
-        val (inboxHtml, sentHtml) = coroutineScope {
-            val inboxDef = async(Dispatchers.IO) {
-                runCatching { getHtml("pm.php?folder=inbox") }
-                    .recoverCatching { getHtml("pm.php") }
-                    .recoverCatching { getHtml("box.php") }
-                    .getOrThrow()
-            }
-            val sentDef = async(Dispatchers.IO) {
-                runCatching { getHtml("pm.php?folder=track") }.getOrDefault("")
-            }
-            inboxDef.await() to sentDef.await()
+    private fun updateInboxCount(items: List<PmItem>, reported: Int) {
+        val alreadyRead = items.count { it.isUnread && it.id in localPmReads }
+        _unreadPmCount.value = (maxOf(items.count { it.isUnread }, reported) - alreadyRead).coerceAtLeast(0)
+        inboxChecked = true
+    }
+
+    // Only called by the resumed activity. A failed request must not erase the last known badge.
+    suspend fun refreshMessageBadge() {
+        val owner = _session.value?.username ?: return
+        val generation = sessionGeneration
+        inboxRequest++
+        val request = inboxRequest
+        try {
+            val html = getHtml("pm.php?folder=inbox")
+            val (items, reported, mentions) = withContext(Dispatchers.Default) {
+                val doc = Jsoup.parse(html)
+                if (doc.selectFirst("table#pmlist, .pm_list, tr[id^=pmrow_], a[id^=pm_view_]") == null &&
+                    doc.selectFirst("a[href*=action=logout]") == null) return@withContext null
+                Triple(parser.parsePmList(html), parser.parseCurrentSession(doc)?.unreadPmCount ?: 0,
+                    parser.parseAtMentions(html))
+            } ?: return
+            if (generation != sessionGeneration || owner != _session.value?.username || request != inboxRequest) return
+            updateInboxCount(items, reported)
+            _unreadAtCount.value = mentions.count { it.noticeId !in dismissedAtIds }
+            _inboxUpdates.tryEmit(applyLocalReads(items))
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Retry on the next foreground refresh.
         }
+    }
 
-        val inboxItems = enrichPmAvatars(parser.parsePmList(inboxHtml, isSentFolder = false))
-        val sentItems = if (sentHtml.isNotBlank()) {
-            enrichPmAvatars(parser.parsePmList(sentHtml, isSentFolder = true))
-        } else {
-            emptyList()
+    private val _pmBodies = MutableStateFlow<Map<String, String>>(emptyMap())
+    val pmBodies = _pmBodies.asStateFlow()
+    private val pmLocks = Array(32) { Mutex() }
+    private val pmPreviews = Semaphore(3)
+    private val pmDiskCache = PmBodyCache(java.io.File(context.noBackupFilesDir, "pm_bodies"))
+
+    data class PmHistory(
+        val conversations: List<PmConversation> = emptyList(),
+        val nextInbox: Int? = 1,
+        val nextSent: Int? = 1,
+        val partial: Boolean = false
+    ) {
+        val hasMore: Boolean get() = nextInbox != null || nextSent != null
+    }
+
+    suspend fun loadPmConversations(previous: PmHistory? = null): ActionResult<PmHistory> = runCatching {
+        val generation = sessionGeneration
+        val history = previous ?: PmHistory()
+        if (history.nextInbox == 1) inboxRequest++
+        val request = inboxRequest
+        suspend fun fetch(folder: String, page: Int?): String? {
+            if (page == null) return null
+            val suffix = if (page == 1) "" else "&page=$page"
+            return runCatching { getHtml("pm.php?folder=$folder$suffix") }
+                .recoverCatching {
+                    if (folder != "inbox" || page != 1) throw it
+                    runCatching { getHtml("pm.php") }.getOrElse { getHtml("box.php") }
+                }.getOrNull()?.takeIf { it.isNotBlank() }
         }
+        val (inbox, sent) = coroutineScope {
+            val incoming = async { fetch("inbox", history.nextInbox) }
+            val outgoing = async { fetch("track", history.nextSent) }
+            incoming.await() to outgoing.await()
+        }
+        checkAccount(generation)
+        if (inbox == null && sent == null) return ActionResult.Error("私信加载失败，请重试")
+        val (incomingItems, outgoingItems) = withContext(Dispatchers.Default) {
+            inbox?.let { parser.parsePmList(it) }.orEmpty() to sent?.let { parser.parsePmList(it, isSentFolder = true) }.orEmpty()
+        }
+        checkAccount(generation)
+        val inboxItems = enrichPmAvatars(applyLocalReads(incomingItems))
+        val sentItems = enrichPmAvatars(outgoingItems)
+        val combined = (history.conversations.flatMap { it.messages } + inboxItems + sentItems).distinctBy { it.id }
+        if (inbox != null && request == inboxRequest) {
+            if (history.nextInbox == 1) {
+                updateInboxCount(incomingItems, parser.parseCurrentSession(Jsoup.parse(inbox))?.unreadPmCount ?: 0)
+            } else {
+                _unreadPmCount.value = maxOf(combined.count { !it.isFromMe && it.isUnread }, _unreadPmCount.value)
+            }
+            _unreadAtCount.value = unreadMentions(inbox).size
+        }
+        suspend fun next(html: String?, current: Int?): Int? {
+            if (html == null || current == null) return current
+            return withContext(Dispatchers.Default) { parser.nextPmPage(html, current) }
+        }
+        val grouped = groupConversations(combined)
+        val nextInbox = next(inbox, history.nextInbox)
+        val nextSent = next(sent, history.nextSent)
+        checkAccount(generation)
+        ActionResult.Success(PmHistory(
+            conversations = grouped,
+            nextInbox = nextInbox,
+            nextSent = nextSent,
+            partial = (inbox == null && history.nextInbox != null) || (sent == null && history.nextSent != null)
+        ))
+    }.getOrElse { ActionResult.Error(it.message ?: "加载私信会话失败", it) }
 
-        _unreadPmCount.value = inboxItems.count { it.isUnread }
-        _unreadAtCount.value = parser.parseAtMentions(inboxHtml).size
-
-        val combined = (inboxItems + sentItems)
-        val grouped = combined
+    fun groupConversations(combined: List<PmItem>): List<PmConversation> =
+        combined
             .groupBy { it.sender.trim().ifBlank { "系统通知" } }
             .map { (peer, msgs) ->
                 val sorted = msgs.sortedWith(
@@ -1538,49 +1806,78 @@ class VefansRepository(
                 conv.latestMessage?.pmid ?: 0L
             }
 
-        ActionResult.Success(grouped)
-    }.getOrElse { ActionResult.Error(it.message ?: "加载私信会话失败", it) }
-
-    suspend fun loadPmDetailBody(detailUrl: String): String? {
-        pmDetailCache[detailUrl]?.let { return it }
-        return runCatching {
-            val html = getHtml(detailUrl)
-            val body = parser.parsePmDetailBody(html)
-            if (body.isNotBlank()) {
-                pmDetailCache[detailUrl] = body
-                body
-            } else null
-        }.getOrNull()
-    }
-
-    suspend fun loadPmInbox(): ActionResult<List<PmItem>> = runCatching {
-        val html = runCatching { getHtml("pm.php?filter=privatepm") }
-            .recoverCatching { getHtml("pm.php") }
-            .recoverCatching { getHtml("box.php") }
-            .getOrThrow()
-        val parsed = parser.parsePmList(html)
-        val enriched = enrichPmAvatars(parsed)
-        _unreadPmCount.value = enriched.count { it.isUnread }
-        _unreadAtCount.value = parser.parseAtMentions(html).size
-        ActionResult.Success(enriched)
-    }.getOrElse { ActionResult.Error(it.message ?: "加载短消息失败", it) }
-
-    fun markPmReadLocally() {
-        _unreadPmCount.value = (_unreadPmCount.value - 1).coerceAtLeast(0)
-        _session.value = _session.value?.let { s ->
-            s.copy(unreadPmCount = (s.unreadPmCount - 1).coerceAtLeast(0))
+    suspend fun loadPmDetailBody(item: PmItem, previewOnly: Boolean): String? {
+        val account = _session.value ?: return null
+        val owner = account.uid?.takeIf { it.isNotBlank() }?.let { "uid:$it" } ?: "name:" + account.username
+        val generation = sessionGeneration
+        val id = item.id
+        if (id.startsWith("local_")) return item.preview
+        return pmLocks[id.hashCode().and(31)].withLock {
+            if (generation != sessionGeneration) return@withLock null
+            _pmBodies.value[id]?.let { return@withLock it }
+            val cached = withContext(Dispatchers.IO) { pmDiskCache.read(owner, id) }
+            if (generation != sessionGeneration) return@withLock null
+            val body = cached ?: run {
+                // Viewing an unread PM can change the server's read flag.
+                if (previewOnly && item.isUnread) return@withLock null
+                val url = item.detailUrl?.toHttpUrlOrNull() ?: return@withLock null
+                if (!mirrorManager.isMirrorHost(url.host) ||
+                    url.pathSegments.last() !in setOf("pm.php", "pm.html", "box.php", "box.html") ||
+                    url.queryParameter("action") !in listOf(null, "view") ||
+                    url.queryParameter("pmid")?.toLongOrNull() != item.pmid) return@withLock null
+                suspend fun fetch(): String? {
+                    checkAccount(generation)
+                    val html = getHtml(url.toString())
+                    return withContext(Dispatchers.Default) { parser.parsePmDetailBody(html).takeIf { it.isNotBlank() } }
+                }
+                try {
+                    if (previewOnly) pmPreviews.withPermit { fetch() } else fetch()
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+            } ?: return@withLock null
+            if (generation != sessionGeneration) return@withLock null
+            val updated = LinkedHashMap(_pmBodies.value)
+            updated[id] = body
+            if (updated.size > 256) updated.remove(updated.keys.first())
+            _pmBodies.value = updated
+            if (cached == null) withContext(Dispatchers.IO) { pmDiskCache.write(owner, id, body) }
+            body
         }
     }
+
+    fun markPmReadLocally(messages: List<PmItem>) {
+        val account = _session.value ?: return
+        val ids = messages.filter { !it.isFromMe && it.isUnread && it.id !in localPmReads }.map { it.id }.distinct()
+        if (ids.isEmpty()) return
+        localPmReads = (localPmReads + ids).toList().takeLast(500).toSet()
+        profilePrefs.edit().putStringSet("read_pm:" + account.username, localPmReads).apply()
+        _unreadPmCount.value = (_unreadPmCount.value - ids.size).coerceAtLeast(0)
+        _session.value = account.copy(unreadPmCount = _unreadPmCount.value)
+    }
+
+    private fun restoreNotices(owner: String) {
+        localPmReads = profilePrefs.getStringSet("read_pm:$owner", emptySet()).orEmpty().toSet()
+        dismissedAtIds.clear()
+        val key = "dismissed_at:$owner"
+        val old = profilePrefs.getStringSet("dismissed_at_notice_ids", emptySet()).orEmpty()
+        dismissedAtIds.addAll(profilePrefs.getStringSet(key, emptySet()).orEmpty())
+        if (old.isNotEmpty()) {
+            dismissedAtIds.addAll(old)
+            profilePrefs.edit().putStringSet(key, dismissedAtIds.toSet()).remove("dismissed_at_notice_ids").apply()
+        }
+    }
+
+    private fun unreadMentions(html: String) =
+        parser.parseAtMentions(html).filterNot { it.noticeId in dismissedAtIds }
 
     private fun persistDismissedAtIds(ids: Collection<String>) {
         if (ids.isEmpty()) return
         dismissedAtIds.addAll(ids.filter { it.isNotBlank() })
-        val trimmed = if (dismissedAtIds.size > 500) {
-            dismissedAtIds.sortedByDescending { it.toLongOrNull() ?: 0L }.take(500).toSet()
-        } else {
-            dismissedAtIds.toSet()
-        }
-        profilePrefs.edit().putStringSet("dismissed_at_notice_ids", trimmed).apply()
+        val owner = _session.value?.username ?: return
+        profilePrefs.edit().putStringSet("dismissed_at:$owner", dismissedAtIds.toSet()).apply()
     }
 
     private suspend fun sendAtDismissRequest(dismissSpec: String) {
@@ -1599,8 +1896,10 @@ class VefansRepository(
     }
 
     suspend fun loadAtMentions(): ActionResult<List<AtMentionItem>> = runCatching {
+        val generation = sessionGeneration
         val html = getHtml("pm.php?folder=inbox")
-        val parsed = parser.parseAtMentions(html).filter { it.noticeId !in dismissedAtIds }
+        checkAccount(generation)
+        val parsed = unreadMentions(html)
         _unreadAtCount.value = parsed.size
         if (parsed.isNotEmpty()) {
             triggerBackgroundAvatarResolution(parsed.map { it.sender })
@@ -1730,22 +2029,18 @@ class VefansRepository(
         }
 
         var html = submitTo(resolvedRecipient)
-        var msg = Jsoup.parse(html).selectFirst("div.box.message p, div.alert_error")?.text()?.trim()
+        val msg = Jsoup.parse(html).selectFirst("div.box.message p, div.alert_error")?.text()?.trim()
 
         // Fallback: if display name has a nickname in parentheses like `foo(bar)` and server says not found, retry with `foo`
         if (msg != null && msg.contains("不存在")) {
             val stripped = Regex("""^(.+?)\s*[(\（][^)）]+[)\）]\s*$""").find(resolvedRecipient)?.groupValues?.getOrNull(1)?.trim()
             if (!stripped.isNullOrBlank() && stripped != resolvedRecipient) {
                 html = submitTo(stripped)
-                msg = Jsoup.parse(html).selectFirst("div.box.message p, div.alert_error")?.text()?.trim()
             }
         }
 
-        if (msg != null && (msg.contains("失败") || msg.contains("失敗") || msg.contains("不存在") || msg.contains("错误") || msg.contains("錯誤") || msg.contains("无权") || msg.contains("無權"))) {
-            ActionResult.Error(msg)
-        } else {
-            ActionResult.Success("私信已发送给 $resolvedRecipient")
-        }
+        Submission.PM.error(html)?.let { return ActionResult.Error(it) }
+        ActionResult.Success("私信已发送")
     }.getOrElse { ActionResult.Error(it.message ?: "发送私信失败", it) }
 
     /**
@@ -1753,9 +2048,12 @@ class VefansRepository(
      * and enriches each speaker with their real avatar from `space.php?username=...` (cached).
      */
     suspend fun loadChatRoom(): ActionResult<ChatRoomState> = runCatching {
+        val generation = sessionGeneration
         val currentName = _session.value?.username
         val html = getHtml("chat_ajax.php")
         val parsed = withContext(Dispatchers.Default) { parser.parseChatRoomHtml(html, currentName) }
+        checkAccount(generation)
+        recentChat = parsed.messages
         val enrichedMessages = if (parsed.messages.isNotEmpty()) {
             enrichChatAvatars(parsed.messages)
         } else {
@@ -1769,42 +2067,60 @@ class VefansRepository(
             val trimmed = content.trim()
             if (trimmed.isEmpty()) return ActionResult.Error("消息内容不能为空")
             val target = sendEndpoint?.takeIf { it.isNotBlank() } ?: "chat_ajax.php"
+            val before = recentChat
+            val generation = sessionGeneration
             val resp = postForm(target, mapOf("message" to trimmed)).trim()
-            if (resp.contains("请先登录") || resp.contains("請先登錄")) {
-                ActionResult.Error("请先登录后再在聊天室发言")
-            } else {
-                ActionResult.Success("已发送")
+            checkAccount(generation)
+            val error = Submission.CHAT.error(resp)
+            if (error != null) {
+                // Some templates return the refreshed message list instead of a receipt.
+                if (before == null || error != Submission.CHAT.unknown) return ActionResult.Error(error)
+                val imagePath = trimmed.takeIf { it.startsWith("[img]./chat_images/") && it.endsWith("[/img]") }
+                    ?.removePrefix("[img]./")?.removeSuffix("[/img]")
+                fun matches(message: ChatMessage): Boolean = message.isSelf &&
+                    (if (imagePath == null) message.content.trim() == trimmed
+                     else message.imageUrls.any { it.endsWith("/$imagePath") })
+                val after = when (val result = loadChatRoom()) {
+                    is ActionResult.Success -> result.data.messages
+                    is ActionResult.Error -> return ActionResult.Error(error)
+                }
+                checkAccount(generation)
+                if (after.count(::matches) <= before.count(::matches)) return ActionResult.Error(error)
             }
+            ActionResult.Success("已发送")
         }.getOrElse { ActionResult.Error(it.message ?: "消息发送失败", it) }
 
     /**
      * Uploads an image via the site's real `upload.php` chat image endpoint,
      * then sends `[img]./chat_images/...[/img]` to `chat_ajax.php`.
      */
-    suspend fun uploadAndSendChatImage(
-        fileName: String,
-        mimeType: String,
-        bytes: ByteArray
-    ): ActionResult<String> = withContext(Dispatchers.IO) {
+    suspend fun uploadAndSendChatImage(uri: Uri): ActionResult<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val validMimes = setOf("image/jpeg", "image/jpg", "image/png", "image/gif")
-            if (mimeType.lowercase() !in validMimes) {
-                return@runCatching ActionResult.Error("聊天室仅支持上传 JPG、PNG 或 GIF 图片")
-            }
-            val uploadUrl = mirrorManager.buildUrl("upload.php")
-            val body = MultipartBody.Builder()
-                .setType(MultipartBody.FORM)
-                .addFormDataPart("file", fileName, bytes.toRequestBody(mimeType.toMediaTypeOrNull()))
-                .build()
-            val req = Request.Builder().url(uploadUrl).post(body).build()
-            val respText = httpClient.okHttpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) throw IOException("上传图片失败 HTTP ${resp.code}")
-                resp.body?.string().orEmpty().trim()
-            }
-            if (respText.startsWith("./chat_images/")) {
-                sendChatMessage("[img]$respText[/img]")
-            } else {
-                ActionResult.Error(respText.ifBlank { "上传失败：请确认已登录且图片格式有效" })
+            val staged = stageUpload(uri)
+            try {
+                val fileName = staged.fileName
+                val mimeType = staged.mimeType
+                val validMimes = setOf("image/jpeg", "image/jpg", "image/png", "image/gif")
+                if (mimeType.lowercase() !in validMimes) {
+                    return@runCatching ActionResult.Error("聊天室仅支持上传 JPG、PNG 或 GIF 图片")
+                }
+                val uploadUrl = mirrorManager.buildUrl("upload.php")
+                val body = MultipartBody.Builder()
+                    .setType(MultipartBody.FORM)
+                    .addFormDataPart("file", fileName, staged.localFile.asRequestBody(mimeType.toMediaTypeOrNull()))
+                    .build()
+                val req = Request.Builder().url(uploadUrl).post(body).build()
+                val respText = httpClient.submitClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) throw IOException("上传图片失败 HTTP ${resp.code}")
+                    resp.body?.string().orEmpty().trim()
+                }
+                if (respText.startsWith("./chat_images/")) {
+                    sendChatMessage("[img]$respText[/img]")
+                } else {
+                    ActionResult.Error(respText.ifBlank { "上传失败：请确认已登录且图片格式有效" })
+                }
+            } finally {
+                staged.localFile.delete()
             }
         }.getOrElse { ActionResult.Error(it.message ?: "上传聊天图片失败", it) }
     }
@@ -1822,10 +2138,28 @@ class VefansRepository(
             val d5 = async(Dispatchers.IO) { runCatching { getHtml("memcp.php?action=profile&typeid=5") }.getOrNull() }
             listOf(d1.await(), d2.await(), d3.await(), d4.await(), d5.await())
         }
-        if (listOf(h1, h2, h3, h4, h5).all { it.isNullOrBlank() }) {
-            return ActionResult.Error("无法加载个人资料表单，请确认已登录")
+        val required = listOf(
+            listOf("oldpassword", "emailnew", "questionidnew"),
+            listOf("gendernew"),
+            listOf("field_12new"),
+            listOf("signaturenew"),
+            listOf("reply_notify", "newsletternew", "showemailnew")
+        )
+        listOf(h1, h2, h3, h4, h5).forEachIndexed { index, html ->
+            val form = withContext(Dispatchers.Default) {
+                Jsoup.parse(html.orEmpty()).selectFirst("form[name=reg], form[action*=action=profile]")
+            }
+            if (form == null || required[index].any { form.selectFirst("[name=$it]") == null } ||
+                form.selectFirst("[name=formhash]")?.attr("value").isNullOrBlank() ||
+                form.selectFirst("[name=editsubmit]") == null) {
+                return ActionResult.Error("个人资料第 " + (index + 1) + " 页未完整加载，请刷新后再编辑")
+            }
         }
-        val data = parser.parseProfileEditData(h1, h2, h3, h4, h5)
+        val data = withContext(Dispatchers.Default) { parser.parseProfileEditData(h1, h2, h3, h4, h5) }
+        if (listOf(data.basicPassthrough, data.extPassthrough, data.personalPassthrough,
+                data.optionsPassthrough, data.securityPassthrough).any { it["formhash"] != data.formHash }) {
+            return ActionResult.Error("资料表单凭证不一致，请刷新后再编辑")
+        }
         if (data.formHash.isBlank()) {
             return ActionResult.Error("请先登录后再编辑个人资料")
         }
@@ -1833,14 +2167,7 @@ class VefansRepository(
         ActionResult.Success(data)
     }.getOrElse { ActionResult.Error(it.message ?: "加载个人资料表单失败", it) }
 
-    private fun checkProfileSaveResponse(html: String): String? {
-        val msg = Jsoup.parse(html)
-            .selectFirst("div.box.message p, div.alert_error, div.alert_info")
-            ?.text()?.trim()
-        if (msg.isNullOrBlank()) return null
-        val isSuccess = msg.contains("成功") || msg.contains("更新") || msg.contains("已保存") || msg.contains("感謝") || msg.contains("感谢")
-        return if (isSuccess) null else msg
-    }
+    private fun checkProfileSaveResponse(html: String): String? = Submission.PROFILE.error(html)
 
     suspend fun saveProfileBasic(
         current: ProfileEditData,
@@ -1854,13 +2181,13 @@ class VefansRepository(
     ): ActionResult<String> = runCatching {
         val fields = current.basicPassthrough.toMutableMap()
         fields["formhash"] = current.formHash.ifBlank { _cachedFormHash.value.orEmpty() }
-        fields["nicknamenew"] = nickname.trim()
-        fields["cstatusnew"] = customTitle.trim()
-        fields["gendernew"] = gender
-        fields["bdaynew"] = birthday.trim()
-        fields["locationnew"] = location.trim()
-        fields["sitenew"] = site.trim()
-        fields["qqnew"] = qq.trim()
+        if ("nicknamenew" in fields) fields["nicknamenew"] = nickname.trim()
+        if ("cstatusnew" in fields) fields["cstatusnew"] = customTitle.trim()
+        if (current.genderOptions.any { it.value == gender }) fields["gendernew"] = gender
+        if ("bdaynew" in fields) fields["bdaynew"] = birthday.trim()
+        if ("locationnew" in fields) fields["locationnew"] = location.trim()
+        if ("sitenew" in fields) fields["sitenew"] = site.trim()
+        if ("qqnew" in fields) fields["qqnew"] = qq.trim()
         fields["editsubmit"] = "true"
         val html = postForm("memcp.php?action=profile&typeid=2", fields, refererPath = "memcp.php?action=profile&typeid=2")
         checkProfileSaveResponse(html)?.let { return ActionResult.Error(it) }
@@ -1879,17 +2206,17 @@ class VefansRepository(
         avatarHeight: String,
         bio: String,
         signature: String,
-        avatarUpload: Triple<String, String, ByteArray>? = null
+        avatarUpload: PendingUploadFile? = null
     ): ActionResult<String> = runCatching {
         val fh = current.formHash.ifBlank { _cachedFormHash.value.orEmpty() }
 
         // 1. Save Extended Profile (typeid=3)
         val extFields = current.extPassthrough.toMutableMap()
         extFields["formhash"] = fh
-        extFields["field_12new"] = devicePrefix
-        extFields["field_16new"] = favWork1
-        extFields["field_17new"] = favWork2
-        extFields["field_18new"] = favWork3
+        if ("field_12new" in extFields) extFields["field_12new"] = devicePrefix
+        if ("field_16new" in extFields) extFields["field_16new"] = favWork1
+        if ("field_17new" in extFields) extFields["field_17new"] = favWork2
+        if ("field_18new" in extFields) extFields["field_18new"] = favWork3
         extFields["editsubmit"] = "true"
         val extHtml = postForm("memcp.php?action=profile&typeid=3", extFields, refererPath = "memcp.php?action=profile&typeid=3")
         checkProfileSaveResponse(extHtml)?.let { return ActionResult.Error("扩展资料保存失败：$it") }
@@ -1897,19 +2224,18 @@ class VefansRepository(
         // 2. Save Personalization (typeid=4, multipart/form-data to support optional local avatar upload)
         val pFields = current.personalPassthrough.toMutableMap()
         pFields["formhash"] = fh
-        pFields["urlavatar"] = avatarUrl.trim()
-        pFields["avatarwidthnew"] = avatarWidth.trim().ifBlank { "160" }
-        pFields["avatarheightnew"] = avatarHeight.trim().ifBlank { "160" }
-        pFields["bionew"] = bio
-        pFields["signaturenew"] = signature
+        if ("urlavatar" in pFields) pFields["urlavatar"] = avatarUrl.trim()
+        if ("avatarwidthnew" in pFields) pFields["avatarwidthnew"] = avatarWidth.trim().ifBlank { "160" }
+        if ("avatarheightnew" in pFields) pFields["avatarheightnew"] = avatarHeight.trim().ifBlank { "160" }
+        if ("bionew" in pFields) pFields["bionew"] = bio
+        if ("signaturenew" in pFields) pFields["signaturenew"] = signature
         pFields["editsubmit"] = "true"
 
         val personalHtml = withContext(Dispatchers.IO) {
             val mp = MultipartBody.Builder().setType(MultipartBody.FORM)
             pFields.forEach { (k, v) -> mp.addFormDataPart(k, v) }
             if (avatarUpload != null) {
-                val (fileName, mimeType, bytes) = avatarUpload
-                mp.addFormDataPart("customavatar", fileName, bytes.toRequestBody(mimeType.toMediaTypeOrNull()))
+                mp.addFormDataPart("customavatar", avatarUpload.fileName, avatarUpload.localFile.asRequestBody(avatarUpload.mimeType.toMediaTypeOrNull()))
             }
             val url = mirrorManager.buildUrl("memcp.php?action=profile&typeid=4")
             val req = Request.Builder()
@@ -1917,7 +2243,7 @@ class VefansRepository(
                 .header("Referer", url)
                 .post(mp.build())
                 .build()
-            httpClient.okHttpClient.newCall(req).execute().use { resp ->
+            httpClient.submitClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: ${resp.message}")
                 resp.body?.string().orEmpty()
             }

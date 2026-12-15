@@ -6,6 +6,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.vefans.pocket.data.model.displayBody
+import com.vefans.pocket.data.repository.PmBodyCache
 
 class VefansHtmlParserTest {
 
@@ -881,5 +883,102 @@ class VefansHtmlParserTest {
         assertEquals("1", parsed.replyNotify)
         assertEquals(true, parsed.newsletter)
         assertEquals(false, parsed.showEmail)
+    }
+
+    @Test
+    fun forumNameFromPortalBreadcrumbExcludesModerators() {
+        val html = """
+            <div id="foruminfo"><div id="nav">
+                <p><a id="forumlist" href="portal.php">模载联合支援站</a> &raquo; 「游戏情报和预告」</p>
+                <p>版主: <a class="notabs" href="space.html?username=ND-4">ND-4</a></p>
+            </div></div>
+        """.trimIndent()
+        assertEquals("「游戏情报和预告」", parser.parseForum(html, "202", 1).forumName)
+    }
+
+    @Test
+    fun profileGenderUsesLabelsAndOriginalRadioValues() {
+        val html = """
+            <form name="reg" action="memcp.php?action=profile&typeid=2">
+                <label><input name="gendernew" type="radio" value="9" checked />女</label>
+                <input name="gendernew" type="radio" value="0" />男
+                <input name="gendernew" type="radio" id="private" value="3" /><label for="private">保密</label>
+            </form>
+        """.trimIndent()
+        val data = parser.parseProfileEditData(null, html, null, null, null)
+        assertEquals("9", data.gender)
+        assertEquals(mapOf("9" to "女", "0" to "男", "3" to "保密"),
+            data.genderOptions.associate { it.value to it.label })
+    }
+
+    @Test
+    fun editLinkSupportsHtmlSuffix() {
+        val html = """
+            <table id="pid9002"><tr>
+                <td class="postauthor"><cite><a href="space.html?uid=12">车友A</a></cite></td>
+                <td class="postcontent"><div class="postmessage">正文</div>
+                    <a href="post.html?action=edit&amp;tid=123&amp;pid=9002">編輯</a>
+                </td>
+            </tr></table>
+        """.trimIndent()
+        val post = parser.parseThread(html, "123", 1).posts.single()
+        assertTrue(post.editUrl.orEmpty().endsWith("post.html?action=edit&tid=123&pid=9002"))
+    }
+
+    @Test
+    fun pmPagerStopsAtLastPage() {
+        val page = """<div class="pages"><a href="pm.html?folder=track&amp;page=1">1</a>
+            <strong>2</strong><a href="pm.php?folder=track&amp;page=3">3</a></div>"""
+        assertEquals(3, parser.nextPmPage(page, 2))
+        assertEquals(null, parser.nextPmPage(page, 3))
+    }
+
+    @Test
+    fun inboxFlagsOnlyUnreadReceivedMessages() {
+        val html = """
+            <table id="pmlist">
+              <tr id="pmrow_101" class="new"><td><a href="pm.php?action=view&pmid=101">新消息</a></td></tr>
+              <tr id="pmrow_102"><td><a href="pm.php?action=view&pmid=102">已读</a></td></tr>
+              <tr id="pmrow_103"><td><img src="images/pm_new.gif"><a href="pm.php?action=view&pmid=103">未读</a></td></tr>
+            </table>
+        """.trimIndent()
+        assertEquals(listOf(101L, 103L), parser.parsePmList(html).filter { it.isUnread }.map { it.pmid })
+        assertTrue(parser.parsePmList(html, isSentFolder = true).none { it.isUnread })
+    }
+
+    @Test
+    fun pmPreviewPrefersBodyAndNeverDisplaysGeneratedSubjects() {
+        val html = """
+            <table id="pmlist">
+                <tr id="pmrow_104" class="new"><td><a href="pm.php?action=view&amp;pmid=104">Re: 站内私信</a></td></tr>
+                <tr id="pmrow_103"><td><a href="pm.php?action=view&amp;pmid=103">Re: 1</a></td></tr>
+                <tr id="pmrow_102"><td><a href="pm.php?action=view&amp;pmid=102">1</a></td></tr>
+                <tr id="pmrow_101" class="new"><td><a data-preview="明天见" href="pm.php?action=view&amp;pmid=101">Re: 1</a></td></tr>
+            </table>
+        """.trimIndent()
+        val messages = parser.parsePmList(html)
+        assertEquals("新私信", messages[0].displayBody(null, false, true))
+        assertEquals("正在加载正文…", messages[1].displayBody(null, true, false))
+        assertEquals("明天见", messages[3].displayBody(null, false, true))
+        val body = parser.parsePmDetailBody("<div class='pmmessage'>收到<br>明天见<div class='quote'>旧消息</div></div>")
+        val sent = parser.parsePmList(html, true)[2]
+        assertEquals("我：收到 明天见", sent.displayBody(body, false, true))
+        assertEquals("收到\n明天见", sent.displayBody(body, false, false))
+        assertEquals("1", messages[2].displayBody("1", false, true))
+    }
+
+    @Test
+    fun pmCacheSurvivesReopenAndSeparatesAccountsAndFolders() {
+        val dir = java.nio.file.Files.createTempDirectory("pm_cache").toFile()
+        try {
+            PmBodyCache(dir).write("uid:12", "r_103", "明天见")
+            val reopened = PmBodyCache(dir)
+            assertEquals("明天见", reopened.read("uid:12", "r_103"))
+            assertEquals(null, reopened.read("uid:12", "s_103"))
+            assertEquals(null, reopened.read("uid:34", "r_103"))
+        } finally {
+            dir.listFiles()?.forEach { it.delete() }
+            dir.delete()
+        }
     }
 }

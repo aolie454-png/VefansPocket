@@ -29,6 +29,7 @@ class MirrorAwareCookieJar(
         if (cookies.isEmpty()) return
         val now = System.currentTimeMillis()
         if (mirrorManager.isMirrorHost(url.host)) {
+            if (!url.isHttps || url.port != 443) return
             var changed = false
             for (cookie in cookies) {
                 if (cookie.expiresAt < now || cookie.value.equals("deleted", ignoreCase = true)) {
@@ -54,6 +55,7 @@ class MirrorAwareCookieJar(
     override fun loadForRequest(url: HttpUrl): List<Cookie> {
         val now = System.currentTimeMillis()
         return if (mirrorManager.isMirrorHost(url.host)) {
+            if (!url.isHttps || url.port != 443) return emptyList()
             val expired = mutableListOf<String>()
             val valid = mirrorCookies.values.filter { c ->
                 val ok = c.expiresAt >= now
@@ -68,13 +70,6 @@ class MirrorAwareCookieJar(
         } else {
             externalCookies[url.host.lowercase()]?.values?.filter { it.expiresAt >= now }.orEmpty()
         }
-    }
-
-    fun getMirrorCookieHeader(): String {
-        val now = System.currentTimeMillis()
-        return mirrorCookies.values
-            .filter { it.expiresAt >= now }
-            .joinToString("; ") { "${it.name}=${it.value}" }
     }
 
     fun hasSessionCookies(): Boolean {

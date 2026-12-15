@@ -34,6 +34,7 @@ data class PortalPushItem(
 )
 
 data class PortalData(
+    val failedFeeds: List<String> = emptyList(),
     val moderatorPushes: List<PortalPushItem> = emptyList(),
     val latestThreads: List<PortalHighlightItem> = emptyList(),
     val latestReplies: List<PortalHighlightItem> = emptyList(),
@@ -360,6 +361,26 @@ data class PmItem(
     val isFromMe: Boolean = false
 )
 
+// Discuz reply subjects are often generated automatically, not message text.
+internal fun PmItem.meaningfulSubject(): String? = subject.trim().takeUnless {
+    it.isBlank() || it.startsWith("NOTIF_B64:") ||
+        Regex("""^(?:re\s*[:：]|回[复覆復]\s*[:：])""", RegexOption.IGNORE_CASE).containsMatchIn(it) ||
+        it in setOf("站内私信", "站內私信", "短消息", "私信") || it.all(Char::isDigit)
+}
+
+internal fun PmItem.displayBody(body: String?, loading: Boolean, inList: Boolean): String {
+    val text = body?.takeIf { it.isNotBlank() } ?: preview.takeIf { it.isNotBlank() }
+        ?: meaningfulSubject()?.takeIf { inList }
+        ?: when {
+            inList && isUnread -> "新私信"
+            loading -> "正在加载正文…"
+            inList -> "查看私信"
+            else -> "正文加载失败，点击重试"
+        }
+    if (!inList) return text
+    return (if (isFromMe) "我：" else "") + text.replace(Regex("""\s+"""), " ").trim()
+}
+
 data class PmConversation(
     val peerName: String,
     val peerUid: String? = null,
@@ -473,6 +494,16 @@ data class AtMentionItem(
     val dismissUrl: String? = null
 )
 
+data class PendingUploadFile(
+    val id: String = java.util.UUID.randomUUID().toString(),
+    val fileName: String,
+    val mimeType: String,
+    val localFile: java.io.File
+) {
+    val previewUri: String get() = localFile.toURI().toString()
+    val isImage: Boolean get() = mimeType.startsWith("image/", ignoreCase = true)
+}
+
 data class ProfileSelectOption(
     val value: String,
     val label: String
@@ -483,7 +514,8 @@ data class ProfileEditData(
     // Tab 1: Basic (typeid=2)
     val nickname: String = "",
     val customTitle: String = "",
-    val gender: String = "0",
+    val gender: String = "",
+    val genderOptions: List<ProfileSelectOption> = emptyList(),
     val birthday: String = "",
     val location: String = "",
     val site: String = "",

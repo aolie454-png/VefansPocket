@@ -405,7 +405,8 @@ class VefansHtmlParser(
             }
         }
 
-        val forumName = doc.selectFirst("#foruminfo #nav")?.ownText()?.replace("»", "")?.trim()?.takeIf { it.isNotBlank() }
+        val nav = doc.selectFirst("#foruminfo #nav")
+        val forumName = (nav?.selectFirst("p") ?: nav)?.ownText()?.replace("»", "")?.trim()?.takeIf { it.isNotBlank() }
             ?: doc.title().substringBefore(" - ").trim().ifBlank { "板块 #$fid" }
 
         // 1. Sub-forums
@@ -660,7 +661,7 @@ class VefansHtmlParser(
             val postTime = Regex("""\d{4}-\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2}""").find(postInfoText)?.value.orEmpty()
             val quoteUrl = postInfo?.selectFirst("a[href*=repquote=]")?.attr("href")?.let(resolveUrl)
             val pmUrl = postInfo?.selectFirst("a[href*=box.php], a[href*=pm.php]")?.attr("href")?.let(resolveUrl)
-            val editUrl = table.selectFirst("a[href*=post.php][href*=action=edit]")?.attr("href")?.let(resolveUrl)
+            val editUrl = table.selectFirst("a[href*=post.php][href*=action=edit], a[href*=post.html][href*=action=edit]")?.attr("href")?.let(resolveUrl)
 
             val deviceTag = contentCell.selectFirst("p.systemshow")?.text()?.trim()
 
@@ -780,7 +781,7 @@ class VefansHtmlParser(
         }
 
         val totalPages = parseTotalPages(doc, currentPage)
-        val totalReplies = doc.selectFirst("div.pages em")?.text()?.trim()?.toIntOrNull() ?: posts.size
+        val totalReplies = doc.selectFirst("div.pages em")?.text()?.trim()?.toIntOrNull() ?: (posts.size - 1).coerceAtLeast(0)
         val quickReplyForm = doc.selectFirst("form#postform, form[action*=action=reply]")
         val quickReplyAction = quickReplyForm?.attr("action")?.takeIf { it.isNotBlank() }?.let(resolveUrl)
 
@@ -2168,6 +2169,14 @@ class VefansHtmlParser(
         }.distinctBy { it.tid }
     }
 
+    fun nextPmPage(html: String, page: Int): Int? {
+        val doc = Jsoup.parse(html)
+        val next = doc.select("div.pages a[href], .pagination a[href]").any {
+            pageRegex.find(it.attr("href"))?.groupValues?.get(1)?.toIntOrNull()?.let { n -> n > page } == true
+        }
+        return if (next) page + 1 else null
+    }
+
     fun parsePmList(html: String, isSentFolder: Boolean = false): List<PmItem> {
         val doc = Jsoup.parse(html)
         val items = mutableListOf<PmItem>()
@@ -2206,7 +2215,11 @@ class VefansHtmlParser(
             val fallbacks = if (rawRowAvatar != null) uidCandidates else uidCandidates.drop(1)
 
             val time = Regex("""\d{4}-\d{1,2}-\d{1,2}(?:\s+\d{1,2}:\d{2})?""").find(row.text())?.value.orEmpty()
-            val isUnread = if (isSentFolder) false else (row.hasClass("new") || row.selectFirst("img[src*=new], strong") != null)
+            val isUnread = !isSentFolder && (
+                row.hasClass("new") || row.hasClass("unread") ||
+                    row.selectFirst("img[src*=pm_new], img[src*=newpm], img[src*=new_pm], img[src*=/new.], img[alt*=未读], img[alt*=未讀]") != null ||
+                    link.closest("strong, b") != null || link.selectFirst("strong, b") != null
+                )
             val uniqueId = if (pmid > 0L) "${if (isSentFolder) "s" else "r"}_$pmid" else "${if (isSentFolder) "s" else "r"}_${href.hashCode()}"
             items.add(
                 PmItem(
@@ -2216,7 +2229,11 @@ class VefansHtmlParser(
                     avatarUrl = primaryAvatar,
                     fallbackAvatarUrls = fallbacks,
                     subject = subject,
-                    preview = subject,
+                    preview = sequenceOf(
+                        link.attr("data-preview"), row.attr("data-preview"),
+                        row.selectFirst(".pm_preview, .pm-preview, .pmmessage, [id^=pm_content_]")?.text().orEmpty()
+                    ).firstOrNull { it.isNotBlank() && it.trim() != subject }
+                        ?.let { stripDiscuzPmOriginalQuote(decodeNotifB64IfPresent(it.trim())) }.orEmpty(),
                     time = time,
                     isUnread = isUnread,
                     detailUrl = resolveUrl(href),
@@ -2991,12 +3008,12 @@ class VefansHtmlParser(
             ?: "id"
 
         val ptidRegex = Regex("""(?:ptid|tid)=(\d+)""", RegexOption.IGNORE_CASE)
-        val pidRegex = Regex("""pid=(\d+)""", RegexOption.IGNORE_CASE)
+        val pidRegex = Regex("""(?:pid=|#pid|#post_)(\d+)""", RegexOption.IGNORE_CASE)
         val noticeIdRegex = Regex("""readAtNotice\(\s*['"]?(\d+)['"]?""")
 
         val results = mutableListOf<AtMentionItem>()
         for (item in container.select(".at-float-tip-item")) {
-            val link = item.selectFirst("a[href*=redirect.php], a[href*=viewthread.php]") ?: continue
+            val link = item.selectFirst("a[href*=redirect.php], a[href*=viewthread.php], a[href*=redirect.html], a[href*=viewthread.html]") ?: continue
             val href = link.attr("href").trim()
             val tid = ptidRegex.find(href)?.groupValues?.getOrNull(1) ?: continue
             val pid = pidRegex.find(href)?.groupValues?.getOrNull(1)
@@ -3054,6 +3071,19 @@ class VefansHtmlParser(
         val form = doc.selectFirst("form[name=reg], form[action*=action=profile]") ?: doc.body()
         val fields = linkedMapOf<String, String>()
         val selects = linkedMapOf<String, List<ProfileSelectOption>>()
+        val genders = form.select("input[name=gendernew][type=radio]").mapNotNull { radio ->
+            val value = radio.attr("value").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            if (radio.hasAttr("disabled")) return@mapNotNull null
+            val label = radio.closest("label")?.text()?.takeIf { it.isNotBlank() }
+                ?: form.select("label[for]").firstOrNull { radio.id().isNotEmpty() && it.attr("for") == radio.id() }?.text()
+                ?: (radio.nextSibling() as? TextNode)?.text()?.takeIf { it.isNotBlank() }
+                ?: radio.nextElementSibling()?.takeIf { it.tagName() in setOf("span", "label") }?.text()
+                ?: radio.attr("title")
+            val text = Regex("^(男|女|保密|不公開|不公开|秘密)").find(label.trim())?.value ?: return@mapNotNull null
+            ProfileSelectOption(value, toSimplifiedUiText(text))
+        }
+        if (genders.size >= 2 && genders.distinctBy { it.value }.size == genders.size &&
+            genders.distinctBy { it.label }.size == genders.size) selects["gendernew"] = genders
 
         form.select("input[name]").forEach { input ->
             val name = input.attr("name").trim()
@@ -3107,7 +3137,7 @@ class VefansHtmlParser(
         htmlType5: String?
     ): ProfileEditData {
         val (f1, s1) = htmlType1?.let(::parseProfileFormSnapshot) ?: (emptyMap<String, String>() to emptyMap())
-        val (f2, _) = htmlType2?.let(::parseProfileFormSnapshot) ?: (emptyMap<String, String>() to emptyMap())
+        val (f2, s2) = htmlType2?.let(::parseProfileFormSnapshot) ?: (emptyMap<String, String>() to emptyMap())
         val (f3, s3) = htmlType3?.let(::parseProfileFormSnapshot) ?: (emptyMap<String, String>() to emptyMap())
         val (f4, _) = htmlType4?.let(::parseProfileFormSnapshot) ?: (emptyMap<String, String>() to emptyMap())
         val (f5, _) = htmlType5?.let(::parseProfileFormSnapshot) ?: (emptyMap<String, String>() to emptyMap())
@@ -3120,7 +3150,8 @@ class VefansHtmlParser(
             formHash = formHash,
             nickname = f2["nicknamenew"].orEmpty(),
             customTitle = f2["cstatusnew"].orEmpty(),
-            gender = f2["gendernew"]?.takeIf { it in setOf("0", "1", "2") } ?: "0",
+            gender = f2["gendernew"].orEmpty(),
+            genderOptions = s2["gendernew"].orEmpty(),
             birthday = f2["bdaynew"].orEmpty(),
             location = f2["locationnew"].orEmpty(),
             site = f2["sitenew"].orEmpty(),

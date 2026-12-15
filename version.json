@@ -1,14 +1,14 @@
 {
-    "tag_name": "v1.0.9",
-    "name": "v1.0.9",
-    "published_at": "2026-12-15T06:42:00Z",
-    "html_url": "https://github.com/aolie454-png/VefansPocket/releases/tag/v1.0.9",
-    "body": "- 「我的」新增个人资料编辑（基本资料、头像、发帖设备前缀、最爱作品、签名、提醒与安全），并移除「我的回复」入口\n- 修复付费附件支付成功后解锁内容消失的问题",
-    "assets": [
-        {
-            "name": "VefansPocket-v1.0.9-release.apk",
-            "size": 15251829,
-            "browser_download_url": "https://github.com/aolie454-png/VefansPocket/releases/download/v1.0.9/VefansPocket-v1.0.9-release.apk"
-        }
-    ]
+  "tag_name": "v1.1.0",
+  "name": "v1.1.0",
+  "published_at": "2026-12-15T11:42:13Z",
+  "html_url": "https://github.com/aolie454-png/VefansPocket/releases/tag/v1.1.0",
+  "body": "- 私信列表优先显示最新一条正文，减少「Re: 站内私信」这类占位标题。未读消息暂时拿不到正文时，先显示主题或「新私信」。\n- 使用应用时，收到新私信后底栏「消息」会亮红点，不发系统通知。聊天记录也能往前翻了。\n- 帖子里可以长按选中文字，也能一键复制整层正文。\n- 发帖、回帖自动保存草稿，最多可添加 9 个附件。重做了图片上传，优化了大图处理。\n- 修复了部分链接跳错楼层、「只看楼主」翻页失效、板块名显示成编号的问题。\n- 修复了发帖、发私信和评分失败却提示成功，以及切换账号后仍显示上个账号内容的问题。",
+  "assets": [
+    {
+      "name": "VefansPocket-v1.1.0-release.apk",
+      "size": 15301041,
+      "browser_download_url": "https://github.com/aolie454-png/VefansPocket/releases/download/v1.1.0/VefansPocket-v1.1.0-release.apk"
+    }
+  ]
 }

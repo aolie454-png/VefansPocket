@@ -174,7 +174,7 @@ fun MirrorsScreen(
             text = {
                 Column {
                     Text(
-                        "输入备用域名，例如 https://bbs.example.com：",
+                        "仅支持已知论坛的 HTTPS 备用域名",
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.inkSecondary
                     )
@@ -182,7 +182,7 @@ fun MirrorsScreen(
                     OutlinedTextField(
                         value = customUrlInput,
                         onValueChange = { customUrlInput = it },
-                        placeholder = { Text("https://bbs.example.com") },
+                        placeholder = { Text("https://bbs.18wos.net") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -192,7 +192,7 @@ fun MirrorsScreen(
                 TextButton(onClick = {
                     val normalized = AppPreferences.normalizeMirrorUrl(customUrlInput)
                     if (normalized == null) {
-                        Toast.makeText(context, "域名格式无效", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "请使用已知论坛的 HTTPS 域名", Toast.LENGTH_SHORT).show()
                     } else {
                         scope.launch { preferences.addCustomMirror(normalized) }
                         customUrlInput = ""

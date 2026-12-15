@@ -82,7 +82,7 @@ private fun isCompletedNewbieMember(session: AuthSession?, newbieCheckedIn: Bool
     val g = session.userGroup
     val isPendingNewbie = g.contains("新手") || g.contains("待验证") || g.contains("待驗證") ||
         g.contains("未激活") || g.contains("游客") || g.contains("遊客")
-    return !isPendingNewbie
+    return g.isNotBlank() && !isPendingNewbie
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -127,7 +127,7 @@ fun BoardsScreen(
         if (portalData == null) load(false)
     }
 
-    val shouldAutoHideNewbie = settings.autoHideNewbieBoard && isCompletedNewbieMember(session, settings.newbieCheckedIn)
+    val shouldAutoHideNewbie = settings.autoHideNewbieBoard && isCompletedNewbieMember(session, session?.username.orEmpty() in settings.checkedInAccounts)
     val allBoardsByFid = remember(portalData) {
         portalData?.categories?.flatMap { it.boards }?.associateBy { it.fid }.orEmpty()
     }

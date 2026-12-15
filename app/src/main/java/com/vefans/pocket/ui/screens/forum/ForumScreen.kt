@@ -162,6 +162,7 @@ fun ForumScreen(
         else -> ForumSortOrder.LAST_POST
     }
 
+    var requestNumber by remember(fid) { mutableIntStateOf(0) }
     fun load(
         targetPage: Int,
         typeId: String?,
@@ -171,6 +172,8 @@ fun ForumScreen(
         targetFid: String = effectiveFid,
         scrollTop: Boolean = !refresh
     ) {
+        requestNumber++
+        val request = requestNumber
         val apiOrder = order?.apiValue.orEmpty()
         scope.launch {
             if (refresh) {
@@ -180,7 +183,9 @@ fun ForumScreen(
                 if (cached != null) data = cached else isLoading = true
             }
             errorMsg = null
-            when (val res = repository.loadForum(targetFid, targetPage, typeId, digest, apiOrder, forceRefresh = refresh)) {
+            val res = repository.loadForum(targetFid, targetPage, typeId, digest, apiOrder, forceRefresh = refresh)
+            if (request != requestNumber) return@launch
+            when (res) {
                 is ActionResult.Success -> {
                     val loaded = res.data
                     // Auto-open first sub-forum in place when entering a container board with no threads of its own
@@ -196,7 +201,9 @@ fun ForumScreen(
                         activeSubFid = firstSub.fid
                         val cachedSub = repository.getCachedForum(firstSub.fid, 1, null, false, "")
                         if (cachedSub != null) data = cachedSub
-                        when (val subRes = repository.loadForum(firstSub.fid, 1, null, false, "", forceRefresh = refresh)) {
+                        val subRes = repository.loadForum(firstSub.fid, 1, null, false, "", forceRefresh = refresh)
+                        if (request != requestNumber) return@launch
+                        when (subRes) {
                             is ActionResult.Success -> {
                                 data = subRes.data
                                 page = 1

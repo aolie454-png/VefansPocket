@@ -2,8 +2,9 @@ package com.vefans.pocket.ui.screens.thread
 
 import android.content.Intent
 import android.net.Uri
-import android.provider.OpenableColumns
 import android.widget.Toast
+import com.vefans.pocket.ui.screens.post.rememberPostDraft
+import com.vefans.pocket.ui.screens.post.rememberQueueUploads
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -11,6 +12,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -116,7 +118,6 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -177,6 +178,10 @@ import kotlinx.coroutines.launch
 fun ThreadScreen(
     tid: String,
     initialTitle: String,
+    initialPage: Int,
+    initialPid: String,
+    initialLast: Boolean,
+    onOpenForumLink: (String) -> Boolean,
     repository: VefansRepository,
     isLoggedIn: Boolean,
     onBack: () -> Unit,
@@ -199,14 +204,15 @@ fun ThreadScreen(
     var authorOnly by remember(tid) { mutableStateOf(false) }
 
     // Reply composer states
-    var replyText by remember(tid) { mutableStateOf("") }
+    val draft = rememberPostDraft(repository, "reply:$tid")
+    var replyText by draft::body
     var quotingPost by remember(tid) { mutableStateOf<PostItem?>(null) }
     var replyingPost by remember(tid) { mutableStateOf<PostItem?>(null) }
     val replyFocusRequester = remember { FocusRequester() }
     var isSendingReply by remember { mutableStateOf(false) }
     var showSmileyBar by remember { mutableStateOf(false) }
-    var isUploadingAttach by remember { mutableStateOf(false) }
-    val uploadedAttachIds = remember { mutableStateListOf<Pair<String, String>>() }
+    val isUploadingAttach = draft.loading
+    val pendingReplyFiles = draft.files
 
     // Dialog states
     var showJumpDialog by remember { mutableStateOf(false) }
@@ -221,9 +227,13 @@ fun ThreadScreen(
     var activeBilibiliUrl by remember(tid) { mutableStateOf<String?>(null) }
     var showSharePoster by remember(tid) { mutableStateOf(false) }
 
-    fun load(targetPage: Int, onlyAuthor: Boolean, scrollTop: Boolean = true, forceRefresh: Boolean = false) {
+    var originalAuthor by remember(tid) { mutableStateOf(data?.authorUid) }
+    var requestNumber by remember(tid) { mutableIntStateOf(0) }
+    fun load(targetPage: Int, onlyAuthor: Boolean, scrollTop: Boolean = true, forceRefresh: Boolean = false, locate: Boolean = false) {
+        requestNumber++
+        val request = requestNumber
+        val authorUid = if (onlyAuthor) (originalAuthor ?: return) else null
         scope.launch {
-            val authorUid = if (onlyAuthor) data?.authorUid else null
             if (!forceRefresh) {
                 val cached = repository.getCachedThread(tid, targetPage, authorUid)
                 if (cached != null) data = cached else isLoading = true
@@ -231,11 +241,28 @@ fun ThreadScreen(
                 isLoading = true
             }
             errorMsg = null
-            when (val res = repository.loadThread(tid, targetPage, authorUid, forceRefresh = forceRefresh)) {
+            val res = repository.loadThread(tid, targetPage, authorUid, forceRefresh = forceRefresh)
+            if (request != requestNumber) return@launch
+            when (res) {
                 is ActionResult.Success -> {
-                    data = res.data
+                    if (targetPage == 1 && !onlyAuthor) originalAuthor = res.data.authorUid
+                    val owner = originalAuthor
+                    data = if (owner == null) res.data else res.data.copy(
+                        authorUid = owner,
+                        posts = res.data.posts.map { it.copy(isAuthor = it.authorUid == owner) }
+                    )
                     currentPage = targetPage
-                    if (scrollTop) listState.scrollToItem(0)
+                    if (locate && (initialPid.isNotEmpty() || initialLast)) {
+                        val index = if (initialLast) res.data.posts.lastIndex
+                            else res.data.posts.indexOfFirst { it.pid == initialPid }
+                        isLoading = false
+                        if (index >= 0) {
+                            androidx.compose.runtime.withFrameNanos { }
+                            if (request == requestNumber) listState.scrollToItem(index + 1)
+                        } else {
+                            Toast.makeText(context, "未找到指定楼层，已打开帖子", Toast.LENGTH_SHORT).show()
+                        }
+                    } else if (scrollTop) listState.scrollToItem(0)
                 }
                 is ActionResult.Error -> errorMsg = res.message
             }
@@ -243,36 +270,31 @@ fun ThreadScreen(
         }
     }
 
-    LaunchedEffect(tid) {
-        load(1, false, scrollTop = false)
+    LaunchedEffect(tid, initialPage, initialPid, initialLast) {
+        if (initialPage <= 1 && initialPid.isEmpty() && !initialLast) {
+            load(1, false, scrollTop = false)
+        } else {
+            val first = repository.loadThread(tid, 1, forceRefresh = initialLast)
+            if (requestNumber != 0) return@LaunchedEffect
+            if (first is ActionResult.Success) originalAuthor = first.data.authorUid
+            val page = when {
+                initialLast && first is ActionResult.Success -> first.data.totalPages
+                initialLast && first is ActionResult.Error -> {
+                    errorMsg = first.message
+                    isLoading = false
+                    return@LaunchedEffect
+                }
+                initialPid.isNotEmpty() -> repository.findPostLocation(tid, initialPid)?.second ?: initialPage
+                else -> initialPage
+            }
+            if (requestNumber == 0) load(page.coerceAtLeast(1), false, forceRefresh = true, locate = true)
+        }
     }
 
-    // Image/file upload picker for reply
-    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        val fid = data?.fid.orEmpty()
-        if (fid.isBlank()) {
-            Toast.makeText(context, "未识别所属板块，暂无法上传", Toast.LENGTH_SHORT).show()
-            return@rememberLauncherForActivityResult
-        }
-        scope.launch {
-            isUploadingAttach = true
-            val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
-            val name = queryDisplayName(context, uri) ?: "upload_${System.currentTimeMillis()}"
-            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            if (bytes != null) {
-                when (val res = repository.uploadAttachment(fid, name, mime, bytes)) {
-                    is ActionResult.Success -> {
-                        uploadedAttachIds.add(res.data to name)
-                        Toast.makeText(context, res.message ?: "上传成功", Toast.LENGTH_SHORT).show()
-                    }
-                    is ActionResult.Error -> {
-                        Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
-                    }
-                }
-            }
-            isUploadingAttach = false
-        }
+    // Multi-photo picker for reply (queued locally and sent via Discuz 6.x multipart attach[] + [local]N[/local])
+    val queueUris = rememberQueueUploads(repository, draft)
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(maxItems = 9)) { uris ->
+        queueUris(uris)
     }
 
     val allThreadImagePairs = remember(data) {
@@ -302,6 +324,7 @@ fun ThreadScreen(
     }
 
     fun handleLinkClick(url: String) {
+        if (onOpenForumLink(url)) return
         val targetTid = repository.parser.extractTid(url)
         val targetFid = repository.parser.extractFid(url)
         when {
@@ -343,7 +366,7 @@ fun ThreadScreen(
                         border = BorderStroke(dimens.borderWidth, colors.hairline),
                         modifier = Modifier
                             .padding(end = 2.dp)
-                            .clickable {
+                            .clickable(enabled = originalAuthor != null) {
                                 authorOnly = !authorOnly
                                 load(1, authorOnly)
                             }
@@ -465,23 +488,47 @@ fun ThreadScreen(
                             Spacer(Modifier.height(6.dp))
                         }
 
-                        if (uploadedAttachIds.isNotEmpty()) {
+                        if (pendingReplyFiles.isNotEmpty()) {
                             FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
-                                modifier = Modifier.padding(bottom = 6.dp)
+                                modifier = Modifier.padding(bottom = 8.dp)
                             ) {
-                                uploadedAttachIds.forEach { (_, fname) ->
+                                pendingReplyFiles.forEachIndexed { idx, file ->
                                     Row(
                                         modifier = Modifier
-                                            .clip(dimens.badgeShape)
-                                            .background(colors.surface)
-                                            .padding(horizontal = 7.dp, vertical = 3.dp),
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(colors.surfaceRaised)
+                                            .border(0.75.dp, colors.hairline, RoundedCornerShape(8.dp))
+                                            .padding(start = 4.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        Icon(Icons.Outlined.AttachFile, null, tint = colors.inkSecondary, modifier = Modifier.size(12.dp))
-                                        Text(fname, style = MaterialTheme.typography.labelSmall, color = colors.inkSecondary)
+                                        if (file.isImage && !file.previewUri.isNullOrBlank()) {
+                                            AsyncImage(
+                                                model = file.previewUri,
+                                                contentDescription = file.fileName,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier
+                                                    .size(28.dp)
+                                                    .clip(RoundedCornerShape(5.dp))
+                                            )
+                                        } else {
+                                            Icon(Icons.Outlined.AttachFile, null, tint = colors.inkSecondary, modifier = Modifier.size(14.dp))
+                                        }
+                                        Text(
+                                            text = "图${idx + 1}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.inkPrimary
+                                        )
+                                        Icon(
+                                            imageVector = Icons.Outlined.Close,
+                                            contentDescription = "移除",
+                                            tint = colors.inkMuted,
+                                            modifier = Modifier
+                                                .size(14.dp)
+                                                .clickable(enabled = !isSendingReply) { draft.remove(file) }
+                                        )
                                     }
                                 }
                             }
@@ -513,7 +560,7 @@ fun ThreadScreen(
                                 Icon(Icons.Outlined.EmojiEmotions, "表情", tint = colors.inkSecondary)
                             }
                             IconButton(
-                                enabled = !isUploadingAttach,
+                                enabled = !isUploadingAttach && !isSendingReply,
                                 onClick = {
                                     if (!isLoggedIn) {
                                         Toast.makeText(context, "请先登录后再上传图片或附件", Toast.LENGTH_SHORT).show()
@@ -554,6 +601,7 @@ fun ThreadScreen(
                                     )
                                 }
                                 BasicTextField(
+                                    enabled = !isSendingReply,
                                     value = replyText,
                                     onValueChange = { replyText = it },
                                     textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.inkPrimary),
@@ -565,7 +613,7 @@ fun ThreadScreen(
                                 )
                             }
                             IconButton(
-                                enabled = replyText.isNotBlank() && !isSendingReply,
+                                enabled = (replyText.isNotBlank() || pendingReplyFiles.isNotEmpty()) && !isSendingReply && !isUploadingAttach,
                                 onClick = {
                                     if (!isLoggedIn) {
                                         onOpenLogin()
@@ -587,15 +635,14 @@ fun ThreadScreen(
                                             quoteExcerpt = excerpt,
                                             replyTargetFloor = replyingPost?.floorNumber,
                                             replyTargetAuthor = replyingPost?.author,
-                                            attachmentIds = uploadedAttachIds.map { it.first }
+                                            pendingFiles = pendingReplyFiles.toList()
                                         )) {
                                             is ActionResult.Success -> {
-                                                replyText = ""
                                                 quotingPost = null
                                                 replyingPost = null
                                                 showSmileyBar = false
-                                                uploadedAttachIds.clear()
-                                                Toast.makeText(context, res.data, Toast.LENGTH_SHORT).show()
+                                                draft.clear()
+                                                Toast.makeText(context, res.data, Toast.LENGTH_LONG).show()
                                                 // Auto-refresh current page (unlocks 回复可见 on page 1!)
                                                 load(currentPage, authorOnly, scrollTop = false, forceRefresh = true)
                                             }
@@ -662,11 +709,13 @@ fun ThreadScreen(
                                         .fillMaxWidth()
                                         .padding(15.dp)
                                 ) {
-                                    Text(
-                                        text = thread.title,
-                                        style = MaterialTheme.typography.headlineSmall,
-                                        color = colors.inkPrimary
-                                    )
+                                    SelectionContainer {
+                                        Text(
+                                            text = thread.title,
+                                            style = MaterialTheme.typography.headlineSmall,
+                                            color = colors.inkPrimary
+                                        )
+                                    }
                                     Spacer(Modifier.height(10.dp))
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
@@ -909,6 +958,8 @@ fun ThreadScreen(
             myAvatarUrl = currentSession?.avatarUrl,
             repository = repository,
             autoLoadHistory = true,
+            onOpenThread = onOpenThread,
+            onOpenForumLink = onOpenForumLink,
             addNavigationBarPadding = true,
             onDismiss = { pmTargetAuthor = null },
             onMessageSent = {}
@@ -1406,6 +1457,21 @@ private fun PostFloorCard(
                         modifier = Modifier.size(18.dp)
                     )
                 }
+                val copyText = remember(post.blocks) { copyablePostText(post.blocks) }
+                if (copyText.isNotBlank()) {
+                    IconButton(
+                        onClick = {
+                            clipboard.setText(AnnotatedString(copyText))
+                            com.vefans.pocket.ui.navigation.VefansClipboardGuard.lastSelfCopiedUrl = copyText
+                            if (android.os.Build.VERSION.SDK_INT < 33) {
+                                Toast.makeText(context, "已复制本楼正文", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(Icons.Outlined.ContentCopy, "复制本楼正文", tint = colors.inkMuted, modifier = Modifier.size(18.dp))
+                    }
+                }
                 IconButton(
                     onClick = onCopyLink,
                     modifier = Modifier.size(32.dp)
@@ -1774,15 +1840,17 @@ private fun PostFloorCard(
                                     .horizontalScroll(rememberScrollState())
                                     .padding(horizontal = 12.dp, vertical = 10.dp)
                             ) {
-                                Text(
-                                    text = block.code,
-                                    style = MaterialTheme.typography.bodySmall.copy(
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 12.5.sp,
-                                        lineHeight = 19.sp
-                                    ),
-                                    color = colors.inkPrimary
-                                )
+                                SelectionContainer {
+                                    Text(
+                                        text = block.code,
+                                        style = MaterialTheme.typography.bodySmall.copy(
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 12.5.sp,
+                                            lineHeight = 19.sp
+                                        ),
+                                        color = colors.inkPrimary
+                                    )
+                                }
                             }
                         }
                     }
@@ -1797,26 +1865,28 @@ private fun PostFloorCard(
                                     .border(0.75.dp, colors.hairline, RoundedCornerShape(6.dp))
                                     .horizontalScroll(rememberScrollState())
                             ) {
-                                Column {
-                                    block.rows.forEachIndexed { rowIdx, row ->
-                                        Row(
-                                            modifier = Modifier
-                                                .background(if (rowIdx == 0) colors.surface else colors.canvas)
-                                        ) {
-                                            for (c in 0 until colCount) {
-                                                Text(
-                                                    text = row.getOrNull(c).orEmpty(),
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    fontWeight = if (rowIdx == 0) FontWeight.SemiBold else FontWeight.Normal,
-                                                    color = if (rowIdx == 0) colors.inkPrimary else colors.inkSecondary,
-                                                    modifier = Modifier
-                                                        .width(120.dp)
-                                                        .padding(horizontal = 10.dp, vertical = 7.dp)
-                                                )
+                                SelectionContainer {
+                                    Column {
+                                        block.rows.forEachIndexed { rowIdx, row ->
+                                            Row(
+                                                modifier = Modifier
+                                                    .background(if (rowIdx == 0) colors.surface else colors.canvas)
+                                            ) {
+                                                for (c in 0 until colCount) {
+                                                    Text(
+                                                        text = row.getOrNull(c).orEmpty(),
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        fontWeight = if (rowIdx == 0) FontWeight.SemiBold else FontWeight.Normal,
+                                                        color = if (rowIdx == 0) colors.inkPrimary else colors.inkSecondary,
+                                                        modifier = Modifier
+                                                            .width(120.dp)
+                                                            .padding(horizontal = 10.dp, vertical = 7.dp)
+                                                    )
+                                                }
                                             }
-                                        }
-                                        if (rowIdx < block.rows.lastIndex) {
-                                            VefansHairline()
+                                            if (rowIdx < block.rows.lastIndex) {
+                                                VefansHairline()
+                                            }
                                         }
                                     }
                                 }
@@ -2258,12 +2328,6 @@ private fun FloorActionButton(
     }
 }
 
-private fun queryDisplayName(context: android.content.Context, uri: Uri): String? {
-    return context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-        if (c.moveToFirst()) c.getString(0) else null
-    }
-}
-
 @Composable
 private fun RichSpansText(
     spans: List<RichSpan>,
@@ -2362,13 +2426,15 @@ private fun RichSpansText(
         TextAlignMode.END -> TextAlign.End
     }
 
-    Text(
-        text = annotated,
-        inlineContent = inlineContentMap,
-        style = baseStyle.copy(textAlign = textAlign),
-        color = defaultColor,
-        modifier = Modifier.fillMaxWidth()
-    )
+    SelectionContainer {
+        Text(
+            text = annotated,
+            inlineContent = inlineContentMap,
+            style = baseStyle.copy(textAlign = textAlign),
+            color = defaultColor,
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
 }
 
 private fun resolveReadableColor(hex: String?, fallback: Color, isDarkSurface: Boolean): Color {
@@ -2999,3 +3065,15 @@ private fun AttachmentDownloadDialog(
         }
     )
 }
+
+internal fun copyablePostText(blocks: List<PostContentBlock>): String =
+    blocks.mapNotNull { block ->
+        when (block) {
+            is PostContentBlock.RichParagraph -> block.plainText
+            is PostContentBlock.Quote -> listOf(block.title, block.content).filter { it.isNotBlank() }.joinToString("\n")
+            is PostContentBlock.CodeBlock -> block.code
+            is PostContentBlock.Table -> block.rows.joinToString("\n") { it.joinToString("\t") }
+            is PostContentBlock.Image -> block.caption
+            else -> null
+        }?.takeIf { it.isNotBlank() }
+    }.joinToString("\n\n")

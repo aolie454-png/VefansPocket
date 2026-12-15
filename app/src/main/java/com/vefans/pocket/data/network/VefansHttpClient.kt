@@ -107,6 +107,14 @@ class VefansHttpClient(
 
     val okHttpClient: OkHttpClient = OkHttpClient.Builder()
         .cookieJar(cookieJar)
+        .addNetworkInterceptor { chain ->
+            val req = chain.request()
+            if (req.method == "POST" && (!req.url.isHttps || req.url.port != 443 ||
+                    !mirrorManager.isMirrorHost(req.url.host))) {
+                throw IOException("无法向非论坛地址提交数据")
+            }
+            chain.proceed(req)
+        }
         .connectionPool(sharedConnectionPool)
         .dispatcher(Dispatcher().apply {
             maxRequests = 48
@@ -118,6 +126,10 @@ class VefansHttpClient(
         .writeTimeout(10, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
+        .build()
+
+    val submitClient: OkHttpClient = okHttpClient.newBuilder()
+        .retryOnConnectionFailure(false)
         .build()
 
     // Dedicated high-concurrency client for images/avatars/medals so they never queue behind HTML requests

@@ -27,7 +27,7 @@ data class UserAppSettings(
     val pinnedBoardFids: List<String> = emptyList(),
     val hiddenBoardFids: Set<String> = emptySet(),
     val autoHideNewbieBoard: Boolean = true,
-    val newbieCheckedIn: Boolean = false,
+    val checkedInAccounts: Set<String> = emptySet(),
     val ignoredUpdateVersion: String = ""
 ) {
     companion object {
@@ -55,7 +55,7 @@ class AppPreferences(private val context: Context) {
         val PINNED_BOARD_FIDS = stringPreferencesKey("pinned_board_fids")
         val HIDDEN_BOARD_FIDS = stringPreferencesKey("hidden_board_fids")
         val AUTO_HIDE_NEWBIE = booleanPreferencesKey("auto_hide_newbie_board")
-        val NEWBIE_CHECKED_IN = booleanPreferencesKey("newbie_checked_in")
+        val CHECKED_ACCOUNTS = androidx.datastore.preferences.core.stringSetPreferencesKey("checked_accounts")
         val IGNORED_UPDATE_VERSION = stringPreferencesKey("ignored_update_version")
     }
 
@@ -67,13 +67,13 @@ class AppPreferences(private val context: Context) {
         val fontScale = prefs[Keys.FONT_SCALE] ?: 1.0f
         val activeMirror = prefs[Keys.ACTIVE_MIRROR]
             ?.let { if (it == "https://bbs.18wos.net") "https://www.18wos.net" else it }
-            ?.takeIf { it.startsWith("http") }
+            ?.let(::normalizeMirrorUrl)
             ?: UserAppSettings.DEFAULT_MIRRORS.first()
         val autoFailover = prefs[Keys.AUTO_FAILOVER] ?: true
         val customMirrors = prefs[Keys.CUSTOM_MIRRORS]
             ?.split("|")
             ?.map { it.trim() }
-            ?.filter { it.startsWith("http://") || it.startsWith("https://") }
+            ?.mapNotNull(::normalizeMirrorUrl)
             ?: emptyList()
         val recentSearches = prefs[Keys.RECENT_SEARCHES]
             ?.split("\n")
@@ -94,7 +94,7 @@ class AppPreferences(private val context: Context) {
             ?.toSet()
             ?: emptySet()
         val autoHideNewbieBoard = prefs[Keys.AUTO_HIDE_NEWBIE] ?: true
-        val newbieCheckedIn = prefs[Keys.NEWBIE_CHECKED_IN] ?: false
+        val checkedInAccounts = prefs[Keys.CHECKED_ACCOUNTS].orEmpty()
         val ignoredUpdateVersion = prefs[Keys.IGNORED_UPDATE_VERSION].orEmpty()
 
         UserAppSettings(
@@ -109,7 +109,7 @@ class AppPreferences(private val context: Context) {
             pinnedBoardFids = pinnedBoardFids,
             hiddenBoardFids = hiddenBoardFids,
             autoHideNewbieBoard = autoHideNewbieBoard,
-            newbieCheckedIn = newbieCheckedIn,
+            checkedInAccounts = checkedInAccounts,
             ignoredUpdateVersion = ignoredUpdateVersion
         )
     }
@@ -236,8 +236,11 @@ class AppPreferences(private val context: Context) {
         context.vefansDataStore.edit { it[Keys.AUTO_HIDE_NEWBIE] = enabled }
     }
 
-    suspend fun setNewbieCheckedIn(checkedIn: Boolean) {
-        context.vefansDataStore.edit { it[Keys.NEWBIE_CHECKED_IN] = checkedIn }
+    suspend fun markNewbieCheckedIn(username: String) {
+        if (username.isBlank()) return
+        context.vefansDataStore.edit { prefs ->
+            prefs[Keys.CHECKED_ACCOUNTS] = prefs[Keys.CHECKED_ACCOUNTS].orEmpty() + username
+        }
     }
 
     suspend fun setIgnoredUpdateVersion(version: String) {
@@ -245,6 +248,9 @@ class AppPreferences(private val context: Context) {
     }
 
     companion object {
+        private val trustedHosts = UserAppSettings.DEFAULT_MIRRORS.map { it.removePrefix("https://") }.toSet() +
+            setOf("bbs.18wos.net", "www.vefans.com", "www.kingto.info", "bbs.kingto.uk", "www.18wos.org")
+
         fun normalizeMirrorUrl(raw: String): String? {
             val trimmed = raw.trim().trimEnd('/')
             if (trimmed.isEmpty()) return null
@@ -253,12 +259,11 @@ class AppPreferences(private val context: Context) {
             } else {
                 "https://$trimmed"
             }
-            val withoutPath = runCatching {
-                val uri = java.net.URI(withScheme)
-                val port = if (uri.port != -1 && uri.port != 80 && uri.port != 443) ":${uri.port}" else ""
-                "${uri.scheme}://${uri.host}$port"
-            }.getOrNull() ?: return null
-            return if (withoutPath.contains("null")) null else withoutPath
+            val uri = runCatching { java.net.URI(withScheme) }.getOrNull() ?: return null
+            val host = uri.host?.lowercase() ?: return null
+            if (uri.scheme != "https" || uri.port !in setOf(-1, 443) || uri.userInfo != null ||
+                uri.query != null || uri.fragment != null || !uri.path.isNullOrBlank()) return null
+            return "https://$host".takeIf { host in trustedHosts }
         }
     }
 }

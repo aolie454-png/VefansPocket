@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -51,6 +50,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.isActive
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -123,9 +124,10 @@ private val VEFANS_KNOWN_HOSTS = setOf(
 )
 
 private sealed interface ClipboardTarget {
-    data class Thread(val tid: String) : ClipboardTarget
+    data class Thread(val tid: String, val page: Int, val pid: String, val last: Boolean) : ClipboardTarget
+    data class Post(val pid: String) : ClipboardTarget
     data class Board(val fid: String) : ClipboardTarget
-    data class User(val uid: String) : ClipboardTarget
+    data class User(val uid: String, val name: String) : ClipboardTarget
 }
 
 private fun parseVefansClipboardLink(rawText: String, extraHosts: Set<String>): ClipboardTarget? {
@@ -137,7 +139,21 @@ private fun parseVefansClipboardLink(rawText: String, extraHosts: Set<String>): 
     // 1. Thread link: viewthread.php?tid=..., thread-12345-1-1.html, redirect.php?goto=findpost&ptid=12345
     val tid = Regex("""(?:[?&]tid=|[?&]ptid=|thread-)(\d+)""", RegexOption.IGNORE_CASE)
         .find(url)?.groupValues?.getOrNull(1)
-    if (!tid.isNullOrBlank()) return ClipboardTarget.Thread(tid)
+    val parsed = Uri.parse(url)
+    if (!tid.isNullOrBlank()) {
+        val page = (parsed.getQueryParameter("page")
+            ?: Regex("""thread-\d+-(\d+)""").find(url)?.groupValues?.get(1))
+            ?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+        val pid = Regex("""(?:[?&]pid=|#pid|#post_)(\d+)""", RegexOption.IGNORE_CASE)
+            .find(url)?.groupValues?.get(1).orEmpty()
+        val last = parsed.getQueryParameter("goto").equals("lastpost", true) || parsed.fragment.equals("lastpost", true)
+        return ClipboardTarget.Thread(tid, page, pid, last)
+    }
+
+    if (parsed.getQueryParameter("goto").equals("findpost", true)) {
+        val pid = parsed.getQueryParameter("pid")
+        if (!pid.isNullOrBlank() && pid.all(Char::isDigit)) return ClipboardTarget.Post(pid)
+    }
 
     // 2. Board link: forumdisplay.php?fid=..., forum-166-1.html
     val fid = Regex("""(?:[?&]fid=|forum-)(\d+)""", RegexOption.IGNORE_CASE)
@@ -147,8 +163,9 @@ private fun parseVefansClipboardLink(rawText: String, extraHosts: Set<String>): 
     // 3. User space link: space.php?uid=..., space.html?action=viewpro&uid=...
     val uid = Regex("""[?&]uid=(\d+)""", RegexOption.IGNORE_CASE)
         .find(url)?.groupValues?.getOrNull(1)
-    if (!uid.isNullOrBlank() && url.contains("space", ignoreCase = true)) {
-        return ClipboardTarget.User(uid)
+    val name = parsed.getQueryParameter("username").orEmpty().trim()
+    if ((!uid.isNullOrBlank() || name.isNotBlank()) && parsed.path.orEmpty().contains("space", true)) {
+        return ClipboardTarget.User(uid.orEmpty(), name)
     }
 
     return null
@@ -179,9 +196,9 @@ fun VefansAppShell(
     val session by repository.session.collectAsState()
     val unreadPmCount by repository.unreadPmCount.collectAsState()
     val unreadAtCount by repository.unreadAtCount.collectAsState()
-    val totalUnreadMessages = maxOf(unreadPmCount, session?.unreadPmCount ?: 0) + unreadAtCount
+    val totalUnreadMessages = unreadPmCount + unreadAtCount
     val activeMirror by repository.mirrorManager.activeMirror.collectAsState()
-    var portalCache by remember { mutableStateOf(repository.getCachedPortal()) }
+    var portalCache by remember(session?.username) { mutableStateOf(repository.getCachedPortal()) }
     var pendingAutoUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
 
     LaunchedEffect(Unit) {
@@ -216,10 +233,49 @@ fun VefansAppShell(
         navController.navigate("thread/$tid?title=$enc")
     }
 
-    // Auto-detect copied Vefans forum links from clipboard when app is opened or resumed (persisted so each link jumps only once)
     val appContext = LocalContext.current
+    fun openTarget(target: ClipboardTarget): Unit {
+        when (target) {
+            is ClipboardTarget.Thread -> {
+                val title = Uri.encode("主题 #" + target.tid)
+                navController.navigate("thread/" + target.tid + "?title=$title&page=" + target.page +
+                    "&pid=" + target.pid + "&last=" + target.last)
+            }
+            is ClipboardTarget.Post -> scope.launch {
+                val resolved = repository.findPostLocation(null, target.pid)
+                if (resolved != null) {
+                    openTarget(ClipboardTarget.Thread(resolved.first, resolved.second, target.pid, false))
+                } else {
+                    Toast.makeText(appContext, "无法定位该楼层", Toast.LENGTH_SHORT).show()
+                }
+            }
+            is ClipboardTarget.Board -> navigateBoard(target.fid, "板块 #" + target.fid)
+            is ClipboardTarget.User -> navController.navigate(
+                "user?uid=" + Uri.encode(target.uid) + "&name=" + Uri.encode(target.name)
+            )
+        }
+    }
+
+    fun openForumLink(url: String): Boolean {
+        val hosts = repository.mirrorManager.allMirrorUrls().mapNotNull { Uri.parse(it).host }.toSet()
+        val target = parseVefansClipboardLink(repository.mirrorManager.buildUrl(url), hosts) ?: return false
+        openTarget(target)
+        return true
+    }
+
     val lifecycleOwner = LocalLifecycleOwner.current
 
+    LaunchedEffect(lifecycleOwner, repository, session?.username) {
+        if (session == null) return@LaunchedEffect
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (isActive) {
+                repository.refreshMessageBadge()
+                delay(30_000L)
+            }
+        }
+    }
+
+    // Auto-detect forum links on resume, once per copied link.
     DisposableEffect(lifecycleOwner, repository) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -236,21 +292,8 @@ fun VefansAppShell(
                     val customHosts = repository.mirrorManager.mirrors.value.map { it.host.lowercase() }.toSet()
                     val target = parseVefansClipboardLink(clipText, customHosts) ?: return@launch
                     VefansClipboardGuard.markHandled(appContext, clipText)
-                    when (target) {
-                        is ClipboardTarget.Thread -> {
-                            Toast.makeText(appContext, "已自动打开剪贴板中的帖子", Toast.LENGTH_SHORT).show()
-                            navigateThread(target.tid, "主题 #${target.tid}")
-                        }
-                        is ClipboardTarget.Board -> {
-                            Toast.makeText(appContext, "已自动打开剪贴板中的板块", Toast.LENGTH_SHORT).show()
-                            navigateBoard(target.fid, "板块 #${target.fid}")
-                        }
-                        is ClipboardTarget.User -> {
-                            Toast.makeText(appContext, "已自动打开剪贴板中的用户主页", Toast.LENGTH_SHORT).show()
-                            val encUid = Uri.encode(target.uid)
-                            navController.navigate("user?uid=$encUid&name=")
-                        }
-                    }
+                    openTarget(target)
+                    Toast.makeText(appContext, "已打开剪贴板中的论坛链接", Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -302,32 +345,19 @@ fun VefansAppShell(
                                 Box {
                                     Icon(
                                         imageVector = tab.icon,
-                                        contentDescription = tab.label,
+                                        contentDescription = if (tab == MainTab.MESSAGES && totalUnreadMessages > 0) "消息，有未读消息" else tab.label,
                                         tint = tint,
                                         modifier = Modifier.size(21.dp)
                                     )
-                                    // Numeric red unread badge on Messages tab when there are unread PMs or @mentions
                                     if (tab == MainTab.MESSAGES && totalUnreadMessages > 0) {
-                                        val badgeLabel = if (totalUnreadMessages > 99) "99+" else totalUnreadMessages.toString()
                                         Box(
                                             modifier = Modifier
                                                 .align(Alignment.TopEnd)
-                                                .offset(x = 8.dp, y = (-5).dp)
-                                                .defaultMinSize(minWidth = 16.dp, minHeight = 16.dp)
+                                                .offset(x = 3.dp, y = (-2).dp)
+                                                .size(8.dp)
                                                 .clip(CircleShape)
                                                 .background(colors.danger)
-                                                .padding(horizontal = 4.dp),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Text(
-                                                text = badgeLabel,
-                                                fontSize = 9.5.sp,
-                                                lineHeight = 11.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = androidx.compose.ui.graphics.Color.White,
-                                                maxLines = 1
-                                            )
-                                        }
+                                        )
                                     }
                                 }
                                 Spacer(Modifier.height(2.dp))
@@ -357,50 +387,59 @@ fun VefansAppShell(
                 startDestination = MainTab.HOME.route
             ) {
                 composable(MainTab.HOME.route) {
-                    HomeScreen(
-                        repository = repository,
-                        portalData = portalCache,
-                        onPortalLoaded = { portalCache = it },
-                        activeMirror = activeMirror,
-                        onOpenSearch = { navController.navigate("search") },
-                        onOpenMirrors = { navController.navigate("mirrors") },
-                        onOpenBoard = ::navigateBoard,
-                        onOpenThread = ::navigateThread
-                    )
+                    androidx.compose.runtime.key(session?.username) {
+                        HomeScreen(
+                            repository = repository,
+                            portalData = portalCache,
+                            onPortalLoaded = { portalCache = it },
+                            activeMirror = activeMirror,
+                            onOpenSearch = { navController.navigate("search") },
+                            onOpenMirrors = { navController.navigate("mirrors") },
+                            onOpenBoard = ::navigateBoard,
+                            onOpenThread = ::navigateThread
+                        )
+                    }
                 }
 
                 composable(MainTab.BOARDS.route) {
-                    BoardsScreen(
-                        repository = repository,
-                        portalData = portalCache,
-                        session = session,
-                        settings = settings,
-                        onPortalLoaded = { portalCache = it },
-                        onTogglePinBoard = { fid -> scope.launch { preferences.togglePinnedBoard(fid) } },
-                        onMovePinnedBoard = { fid, delta -> scope.launch { preferences.movePinnedBoard(fid, delta) } },
-                        onToggleHideBoard = { fid -> scope.launch { preferences.toggleHiddenBoard(fid) } },
-                        onSetAutoHideNewbie = { enabled -> scope.launch { preferences.setAutoHideNewbieBoard(enabled) } },
-                        onOpenSearch = { navController.navigate("search") },
-                        onOpenBoard = ::navigateBoard
-                    )
+                    androidx.compose.runtime.key(session?.username) {
+                        BoardsScreen(
+                            repository = repository,
+                            portalData = portalCache,
+                            session = session,
+                            settings = settings,
+                            onPortalLoaded = { portalCache = it },
+                            onTogglePinBoard = { fid -> scope.launch { preferences.togglePinnedBoard(fid) } },
+                            onMovePinnedBoard = { fid, delta -> scope.launch { preferences.movePinnedBoard(fid, delta) } },
+                            onToggleHideBoard = { fid -> scope.launch { preferences.toggleHiddenBoard(fid) } },
+                            onSetAutoHideNewbie = { enabled -> scope.launch { preferences.setAutoHideNewbieBoard(enabled) } },
+                            onOpenSearch = { navController.navigate("search") },
+                            onOpenBoard = ::navigateBoard
+                        )
+                    }
                 }
 
                 composable(MainTab.CHAT.route) {
-                    ChatRoomScreen(
-                        repository = repository,
-                        isLoggedIn = session != null,
-                        activeMirror = activeMirror,
-                        onOpenLogin = { navController.navigate("login") }
-                    )
+                    androidx.compose.runtime.key(session?.username) {
+                        ChatRoomScreen(
+                            repository = repository,
+                            isLoggedIn = session != null,
+                            activeMirror = activeMirror,
+                            onOpenLogin = { navController.navigate("login") }
+                        )
+                    }
                 }
 
                 composable(MainTab.MESSAGES.route) {
-                    MessagesScreen(
-                        repository = repository,
-                        isLoggedIn = session != null,
-                        onOpenLogin = { navController.navigate("login") },
-                        onOpenThread = ::navigateThread
-                    )
+                    androidx.compose.runtime.key(session?.username) {
+                        MessagesScreen(
+                            onOpenForumLink = ::openForumLink,
+                            repository = repository,
+                            isLoggedIn = session != null,
+                            onOpenLogin = { navController.navigate("login") },
+                            onOpenThread = ::navigateThread
+                        )
+                    }
                 }
 
                 composable(MainTab.PROFILE.route) {
@@ -416,10 +455,12 @@ fun VefansAppShell(
                 }
 
                 composable("profile_edit") {
-                    ProfileEditScreen(
-                        repository = repository,
-                        onBack = { navController.popBackStack() }
-                    )
+                    androidx.compose.runtime.key(session?.username) {
+                        ProfileEditScreen(
+                            repository = repository,
+                            onBack = { navController.popBackStack() }
+                        )
+                    }
                 }
 
                 composable("settings") {
@@ -444,43 +485,54 @@ fun VefansAppShell(
                 ) { entry ->
                     val fid = entry.arguments?.getString("fid").orEmpty()
                     val name = entry.arguments?.getString("name").orEmpty()
-                    ForumScreen(
-                        fid = fid,
-                        initialName = name,
-                        repository = repository,
-                        onBack = { navController.popBackStack() },
-                        onOpenBoard = ::navigateBoard,
-                        onOpenThread = ::navigateThread,
-                        onCreateThread = { f, fname ->
-                            navController.navigate("create_thread/$f?name=${Uri.encode(fname)}")
-                        }
-                    )
+                    androidx.compose.runtime.key(session?.username) {
+                        ForumScreen(
+                            fid = fid,
+                            initialName = name,
+                            repository = repository,
+                            onBack = { navController.popBackStack() },
+                            onOpenBoard = ::navigateBoard,
+                            onOpenThread = ::navigateThread,
+                            onCreateThread = { f, fname ->
+                                navController.navigate("create_thread/$f?name=${Uri.encode(fname)}")
+                            }
+                        )
+                    }
                 }
 
                 composable(
-                    route = "thread/{tid}?title={title}",
+                    route = "thread/{tid}?title={title}&page={page}&pid={pid}&last={last}",
                     arguments = listOf(
                         navArgument("tid") { type = NavType.StringType },
+                        navArgument("page") { type = NavType.IntType; defaultValue = 1 },
+                        navArgument("pid") { type = NavType.StringType; defaultValue = "" },
+                        navArgument("last") { type = NavType.BoolType; defaultValue = false },
                         navArgument("title") { type = NavType.StringType; defaultValue = "" }
                     )
                 ) { entry ->
                     val tid = entry.arguments?.getString("tid").orEmpty()
                     val title = entry.arguments?.getString("title").orEmpty()
-                    ThreadScreen(
-                        tid = tid,
-                        initialTitle = title,
-                        repository = repository,
-                        isLoggedIn = session != null,
-                        onBack = { navController.popBackStack() },
-                        onOpenLogin = { navController.navigate("login") },
-                        onOpenThread = ::navigateThread,
-                        onOpenBoard = ::navigateBoard,
-                        onOpenUserProfile = { uid, name ->
-                            val encUid = Uri.encode(uid.orEmpty())
-                            val encName = Uri.encode(name)
-                            navController.navigate("user?uid=$encUid&name=$encName")
-                        }
-                    )
+                    androidx.compose.runtime.key(session?.username) {
+                        ThreadScreen(
+                            tid = tid,
+                            initialTitle = title,
+                            initialPage = entry.arguments?.getInt("page") ?: 1,
+                            initialPid = entry.arguments?.getString("pid").orEmpty(),
+                            initialLast = entry.arguments?.getBoolean("last") ?: false,
+                            onOpenForumLink = ::openForumLink,
+                            repository = repository,
+                            isLoggedIn = session != null,
+                            onBack = { navController.popBackStack() },
+                            onOpenLogin = { navController.navigate("login") },
+                            onOpenThread = ::navigateThread,
+                            onOpenBoard = ::navigateBoard,
+                            onOpenUserProfile = { uid, name ->
+                                val encUid = Uri.encode(uid.orEmpty())
+                                val encName = Uri.encode(name)
+                                navController.navigate("user?uid=$encUid&name=$encName")
+                            }
+                        )
+                    }
                 }
 
                 composable(
@@ -532,20 +584,22 @@ fun VefansAppShell(
                 ) { entry ->
                     val fid = entry.arguments?.getString("fid").orEmpty()
                     val name = entry.arguments?.getString("name").orEmpty()
-                    CreateThreadScreen(
-                        fid = fid,
-                        initialForumName = name,
-                        repository = repository,
-                        isLoggedIn = session != null,
-                        onBack = { navController.popBackStack() },
-                        onOpenLogin = { navController.navigate("login") },
-                        onThreadCreated = { newTid ->
-                            navController.popBackStack()
-                            if (!newTid.isNullOrBlank()) {
-                                navigateThread(newTid, "新主题")
+                    androidx.compose.runtime.key(session?.username) {
+                        CreateThreadScreen(
+                            fid = fid,
+                            initialForumName = name,
+                            repository = repository,
+                            isLoggedIn = session != null,
+                            onBack = { navController.popBackStack() },
+                            onOpenLogin = { navController.navigate("login") },
+                            onThreadCreated = { newTid ->
+                                navController.popBackStack()
+                                if (!newTid.isNullOrBlank()) {
+                                    navigateThread(newTid, "新主题")
+                                }
                             }
-                        }
-                    )
+                        )
+                    }
                 }
 
                 composable("mirrors") {

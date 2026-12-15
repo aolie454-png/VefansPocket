@@ -1,7 +1,6 @@
 package com.vefans.pocket.ui.screens.profile
 
 import android.net.Uri
-import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -94,7 +93,7 @@ fun ProfileEditScreen(
     // Tab 0: Basic
     var nickname by remember { mutableStateOf("") }
     var customTitle by remember { mutableStateOf("") }
-    var gender by remember { mutableStateOf("0") }
+    var gender by remember { mutableStateOf("") }
     var birthday by remember { mutableStateOf("") }
     var location by remember { mutableStateOf("") }
     var site by remember { mutableStateOf("") }
@@ -104,7 +103,7 @@ fun ProfileEditScreen(
     var avatarUrl by remember { mutableStateOf("") }
     var avatarWidth by remember { mutableStateOf("160") }
     var avatarHeight by remember { mutableStateOf("160") }
-    var pendingAvatarUpload by remember { mutableStateOf<Triple<String, String, ByteArray>?>(null) }
+    var pendingAvatarUpload by remember { mutableStateOf<com.vefans.pocket.data.model.PendingUploadFile?>(null) }
     var devicePrefix by remember { mutableStateOf("") }
     var favWork1 by remember { mutableStateOf("") }
     var favWork2 by remember { mutableStateOf("") }
@@ -141,6 +140,7 @@ fun ProfileEditScreen(
         avatarUrl = data.avatarUrl
         avatarWidth = data.avatarWidth
         avatarHeight = data.avatarHeight
+        pendingAvatarUpload?.localFile?.delete()
         pendingAvatarUpload = null
         devicePrefix = data.devicePrefix
         favWork1 = data.favWork1
@@ -163,6 +163,7 @@ fun ProfileEditScreen(
     fun load() {
         scope.launch {
             isLoading = true
+            loadedData = null
             errorMsg = null
             when (val res = repository.loadProfileEditData()) {
                 is ActionResult.Success -> applyLoaded(res.data)
@@ -174,16 +175,24 @@ fun ProfileEditScreen(
 
     LaunchedEffect(Unit) { load() }
 
+    var preparingAvatar by remember { mutableStateOf(false) }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose { pendingAvatarUpload?.localFile?.delete() }
+    }
     val avatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
-        val mime = context.contentResolver.getType(uri) ?: "image/jpeg"
-        val fileName = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-            if (c.moveToFirst()) c.getString(0) else null
-        } ?: "avatar_${System.currentTimeMillis()}.jpg"
-        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-        if (bytes != null) {
-            pendingAvatarUpload = Triple(fileName, mime, bytes)
-            Toast.makeText(context, "已选择头像：$fileName，点右上角保存生效", Toast.LENGTH_SHORT).show()
+        scope.launch {
+            preparingAvatar = true
+            try {
+                val file = repository.stageUpload(uri)
+                pendingAvatarUpload?.localFile?.delete()
+                pendingAvatarUpload = file
+                Toast.makeText(context, "已选择头像，点右上角保存生效", Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                Toast.makeText(context, "无法读取头像", Toast.LENGTH_SHORT).show()
+            } finally {
+                preparingAvatar = false
+            }
         }
     }
 
@@ -248,7 +257,7 @@ fun ProfileEditScreen(
             actions = {
                 if (loadedData != null && selectedTab != 2) {
                     TextButton(
-                        enabled = !isSaving,
+                        enabled = !isSaving && !preparingAvatar,
                         onClick = { saveCurrentTab() }
                     ) {
                         Text(
@@ -338,7 +347,8 @@ fun ProfileEditScreen(
                                                 modifier = Modifier.width(86.dp)
                                             )
                                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                                listOf("1" to "男", "2" to "女", "0" to "保密").forEach { (v, label) ->
+                                                if (data.genderOptions.isEmpty()) Text("保留原设置", color = colors.inkMuted)
+                                                data.genderOptions.forEach { (v, label) ->
                                                     val active = gender == v
                                                     Surface(
                                                         shape = RoundedCornerShape(8.dp),
@@ -407,7 +417,7 @@ fun ProfileEditScreen(
                                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                                             ) {
                                                 VefansSecondaryButton(
-                                                    text = pendingAvatarUpload?.first?.let { "已选：$it" } ?: "从相册选择上传",
+                                                    text = pendingAvatarUpload?.fileName?.let { "已选：$it" } ?: "从相册选择上传",
                                                     onClick = {
                                                         avatarPicker.launch(
                                                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
