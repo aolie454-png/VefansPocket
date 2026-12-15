@@ -50,19 +50,14 @@ class MirrorFailoverInterceptor(
                 .port(targetBase.port)
                 .build()
 
-            val isPostSubmit = original.method.equals("POST", ignoreCase = true) &&
-                origUrl.encodedPath.endsWith("post.php", ignoreCase = true)
-            val ua = if (isPostSubmit) {
-                VefansHttpClient.POST_USER_AGENT
-            } else {
-                VefansHttpClient.DESKTOP_USER_AGENT
-            }
-            val requestWithHeaders = original.newBuilder()
+            val reqBuilder = original.newBuilder()
                 .url(targetUrl)
-                .header("User-Agent", ua)
+                .header("User-Agent", VefansHttpClient.DESKTOP_USER_AGENT)
                 .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-                .header("Referer", "$mirrorBase/portal.php")
-                .build()
+            if (original.header("Referer").isNullOrBlank()) {
+                reqBuilder.header("Referer", "$mirrorBase/portal.php")
+            }
+            val requestWithHeaders = reqBuilder.build()
 
             val startNs = System.nanoTime()
             try {

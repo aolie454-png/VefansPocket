@@ -375,11 +375,19 @@ class VefansRepository(
         }
     }
 
-    private suspend fun postForm(pathOrUrl: String, fields: Map<String, String>): String = withContext(Dispatchers.IO) {
+    private suspend fun postForm(
+        pathOrUrl: String,
+        fields: Map<String, String>,
+        refererPath: String? = null
+    ): String = withContext(Dispatchers.IO) {
         val url = mirrorManager.buildUrl(pathOrUrl)
         val bodyBuilder = FormBody.Builder(Charsets.UTF_8)
         fields.forEach { (k, v) -> bodyBuilder.add(k, v) }
-        val req = Request.Builder().url(url).post(bodyBuilder.build()).build()
+        val reqBuilder = Request.Builder().url(url).post(bodyBuilder.build())
+        if (!refererPath.isNullOrBlank()) {
+            reqBuilder.header("Referer", mirrorManager.buildUrl(refererPath))
+        }
+        val req = reqBuilder.build()
         httpClient.okHttpClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
                 throw IOException("HTTP ${resp.code}: ${resp.message}")
@@ -1020,9 +1028,20 @@ class VefansRepository(
         replyTargetAuthor: String? = null,
         attachmentIds: List<String> = emptyList()
     ): ActionResult<String> = runCatching {
-        val formHash = _cachedFormHash.value ?: run {
+        var resolvedFid = fid.trim()
+        var formHash = _cachedFormHash.value.orEmpty()
+        if (formHash.isBlank() || resolvedFid.isBlank()) {
             val t = getHtml("viewthread.php?tid=$tid")
-            parser.extractFormHash(Jsoup.parse(t)).orEmpty()
+            val tDoc = Jsoup.parse(t)
+            if (formHash.isBlank()) {
+                formHash = parser.extractFormHash(tDoc).orEmpty()
+                if (formHash.isNotBlank()) _cachedFormHash.value = formHash
+            }
+            if (resolvedFid.isBlank()) {
+                resolvedFid = parser.extractFid(
+                    tDoc.selectFirst("a[href*=post.php?action=reply], a[href*=forumdisplay]")?.attr("href")
+                ).orEmpty()
+            }
         }
         if (formHash.isBlank()) return ActionResult.Error("未获取到有效会话凭证，请先登录")
 
@@ -1049,28 +1068,67 @@ class VefansRepository(
             ""
         }
 
-        val fields = mutableMapOf(
-            "formhash" to formHash,
-            "subject" to replySubject,
-            "message" to finalMessage,
-            "usesig" to "1",
-            "replysubmit" to "true"
-        )
-        attachmentIds.forEach { aid ->
-            fields["attachnew[$aid][description]"] = ""
+        suspend fun submitOnce(fh: String): String {
+            val fields = mutableMapOf(
+                "formhash" to fh,
+                "posttime" to (System.currentTimeMillis() / 1000L).toString(),
+                "subject" to replySubject,
+                "message" to finalMessage,
+                "usesig" to "1",
+                "replysubmit" to "true"
+            )
+            attachmentIds.forEach { aid ->
+                fields["attachnew[$aid][description]"] = ""
+            }
+            val action = if (resolvedFid.isNotBlank()) {
+                "post.php?action=reply&fid=$resolvedFid&tid=$tid&replysubmit=yes"
+            } else {
+                "post.php?action=reply&tid=$tid&replysubmit=yes"
+            }
+            return postForm(action, fields, refererPath = "viewthread.php?tid=$tid")
         }
 
-        val action = "post.php?action=reply&fid=$fid&tid=$tid&replysubmit=yes"
-        val respHtml = postForm(action, fields)
-        val msg = Jsoup.parse(respHtml).selectFirst("div.box.message p, div.alert_error")?.text()?.trim()
-        if (msg != null && (msg.contains("无权") || msg.contains("錯誤") || msg.contains("错误") || msg.contains("不能") || msg.contains("请先登录") || msg.contains("請先登錄"))) {
+        var respHtml = submitOnce(formHash)
+        var respDoc = Jsoup.parse(respHtml)
+        var msg = respDoc.selectFirst("div.box.message p, div.alert_error, div.alert_info")?.text()?.trim()
+
+        // If Discuz rejects due to stale formhash / referer, refresh formhash from thread and retry once
+        if (msg != null && (msg.contains("来路") || msg.contains("來路") || msg.contains("验证串") || msg.contains("驗證串") || msg.contains("formhash", true))) {
+            val freshHtml = getHtml("viewthread.php?tid=$tid")
+            val freshFh = parser.extractFormHash(Jsoup.parse(freshHtml)).orEmpty()
+            if (freshFh.isNotBlank() && freshFh != formHash) {
+                formHash = freshFh
+                _cachedFormHash.value = freshFh
+                respHtml = submitOnce(formHash)
+                respDoc = Jsoup.parse(respHtml)
+                msg = respDoc.selectFirst("div.box.message p, div.alert_error, div.alert_info")?.text()?.trim()
+            }
+        }
+
+        val isPositiveReplyMsg = msg != null && (
+            msg.contains("感谢") || msg.contains("感謝") ||
+                msg.contains("已经发布") || msg.contains("已經發佈") ||
+                msg.contains("成功") || msg.contains("正在转入") || msg.contains("正在轉入") ||
+                msg.contains("审核") || msg.contains("審核")
+            )
+        val returnedReplyForm = respDoc.selectFirst("form#postform, form[action*=action=reply]") != null &&
+            respDoc.selectFirst("table[id^=pid]") == null
+
+        if (msg != null && !isPositiveReplyMsg) {
             ActionResult.Error(msg)
+        } else if (returnedReplyForm) {
+            ActionResult.Error("回复未提交成功，请检查登录状态、字数限制或稍后重试")
         } else {
             invalidateThreadCache(tid)
-            if (fid == "43") {
+            if (resolvedFid == "43") {
                 preferences.setNewbieCheckedIn(true)
             }
-            ActionResult.Success("回复已发表")
+            val successText = if (msg != null && (msg.contains("审核") || msg.contains("審核"))) {
+                "回复已提交，等待版主审核"
+            } else {
+                "回复已发表"
+            }
+            ActionResult.Success(successText)
         }
     }.getOrElse { ActionResult.Error(it.message ?: "回复发送失败", it) }
 
@@ -1115,11 +1173,12 @@ class VefansRepository(
             fields["attachnew[$aid][description]"] = ""
         }
 
-        val respHtml = postForm(meta.actionUrl, fields)
+        val respHtml = postForm(meta.actionUrl, fields, refererPath = "post.php?action=newthread&fid=${meta.fid}")
         val doc = Jsoup.parse(respHtml)
         val newTid = parser.extractTid(doc.selectFirst("a[href*=viewthread]")?.attr("href"))
-        val err = doc.selectFirst("div.box.message p, div.alert_error")?.text()?.trim()
-        if (newTid == null && err != null && (err.contains("无权") || err.contains("错误") || err.contains("錯誤") || err.contains("不能为空") || err.contains("不能為空") || err.contains("登录"))) {
+        val err = doc.selectFirst("div.box.message p, div.alert_error, div.alert_info")?.text()?.trim()
+        val isPositive = err != null && (err.contains("感谢") || err.contains("感謝") || err.contains("已经发布") || err.contains("已經發佈") || err.contains("成功") || err.contains("审核") || err.contains("審核"))
+        if (newTid == null && err != null && !isPositive) {
             ActionResult.Error(err)
         } else {
             ActionResult.Success(newTid, "主题发布成功")

@@ -11,8 +11,8 @@ android {
         applicationId = "com.vefans.pocket"
         minSdk = 26
         targetSdk = 36
-        versionCode = 14
-        versionName = "1.0.6"
+        versionCode = 15
+        versionName = "1.0.7"
 
         ndk {
             abiFilters += "arm64-v8a"

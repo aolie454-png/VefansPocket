@@ -595,7 +595,7 @@ fun ThreadScreen(
                                                 replyingPost = null
                                                 showSmileyBar = false
                                                 uploadedAttachIds.clear()
-                                                Toast.makeText(context, "回复成功，正在刷新帖子...", Toast.LENGTH_SHORT).show()
+                                                Toast.makeText(context, res.data, Toast.LENGTH_SHORT).show()
                                                 // Auto-refresh current page (unlocks 回复可见 on page 1!)
                                                 load(currentPage, authorOnly, scrollTop = false, forceRefresh = true)
                                             }
