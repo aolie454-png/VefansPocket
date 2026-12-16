@@ -1298,6 +1298,8 @@ class VefansRepository(
         }
     }.getOrElse { ActionResult.Error(it.message ?: "保存修改失败", it) }
 
+    class UnconfirmedReply : Exception()
+
     suspend fun postReply(
         fid: String,
         tid: String,
@@ -1311,25 +1313,24 @@ class VefansRepository(
         attachmentIds: List<String> = emptyList(),
         pendingFiles: List<PendingUploadFile> = emptyList()
     ): ActionResult<String> = runCatching {
-        val postingAccount = _session.value?.username.orEmpty()
-        var resolvedFid = fid.trim()
-        var formHash = _cachedFormHash.value.orEmpty()
-        if (formHash.isBlank() || resolvedFid.isBlank()) {
-            val t = getHtml("viewthread.php?tid=$tid")
-            val tDoc = Jsoup.parse(t)
-            if (formHash.isBlank()) {
-                formHash = parser.extractFormHash(tDoc).orEmpty()
-                if (formHash.isNotBlank()) _cachedFormHash.value = formHash
-            }
-            if (resolvedFid.isBlank()) {
-                resolvedFid = parser.extractFid(
-                    tDoc.selectFirst("a[href*=post.php?action=reply], a[href*=forumdisplay]")?.attr("href")
-                ).orEmpty()
-            }
-        }
-        if (formHash.isBlank()) return ActionResult.Error("未获取到有效会话凭证，请先登录")
-
+        val generation = sessionGeneration
+        val account = _session.value ?: return ActionResult.Error("请先登录")
+        val postingAccount = account.username
         if (pendingFiles.size > 9) return ActionResult.Error("最多添加 9 个附件")
+        if (pendingFiles.any { !it.localFile.isFile || it.localFile.length() == 0L })
+            return ActionResult.Error("附件已失效，请重新选择")
+
+        // Use the unfiltered thread even when the reader has selected only the original author.
+        suspend fun fresh(page: Int): ThreadDetailData? {
+            val result = loadThread(tid, page, forceRefresh = true)
+            checkAccount(generation)
+            return (result as? ActionResult.Success)?.data?.takeIf { it.posts.isNotEmpty() }
+        }
+        val first = fresh(1)
+        val before = if (first != null && first.totalPages > 1) fresh(first.totalPages) else first
+        val resolvedFid = fid.trim().ifBlank { first?.fid.orEmpty() }
+        val formHash = first?.formHash?.takeIf { it.isNotBlank() } ?: _cachedFormHash.value.orEmpty()
+        if (formHash.isBlank()) return ActionResult.Error("未获取到有效会话凭证，请先登录")
 
         val finalMessage = buildString {
             if (!quotePid.isNullOrBlank() && !quoteAuthor.isNullOrBlank()) {
@@ -1391,27 +1392,29 @@ class VefansRepository(
             }
         }
 
-        var respHtml = submitOnce(formHash)
-        var respDoc = Jsoup.parse(respHtml)
-        var msg = respDoc.selectFirst("div.box.message p, div.alert_error, div.alert_info")?.text()?.trim()
-
-        // If Discuz rejects due to stale formhash / referer, refresh formhash from thread and retry once
-        if (msg != null && (msg.contains("来路") || msg.contains("來路") || msg.contains("验证串") || msg.contains("驗證串") || msg.contains("formhash", true))) {
-            val freshHtml = getHtml("viewthread.php?tid=$tid")
-            val freshFh = parser.extractFormHash(Jsoup.parse(freshHtml)).orEmpty()
-            if (freshFh.isNotBlank() && freshFh != formHash) {
-                formHash = freshFh
-                _cachedFormHash.value = freshFh
-                respHtml = submitOnce(formHash)
-                respDoc = Jsoup.parse(respHtml)
-                msg = respDoc.selectFirst("div.box.message p, div.alert_error, div.alert_info")?.text()?.trim()
-            }
+        // A lost response can follow a committed POST. Only GET requests may follow it.
+        checkAccount(generation)
+        val respHtml = try {
+            submitOnce(formHash)
+        } catch (_: IOException) {
+            ""
         }
-
-        Submission.REPLY.error(respHtml)?.let { return ActionResult.Error(it) }
+        checkAccount(generation)
+        val respDoc = Jsoup.parse(respHtml)
+        val error = Submission.REPLY.error(respHtml)
+        if (error != null && !error.startsWith(Submission.REPLY.unknown)) return ActionResult.Error(error)
         invalidateThreadCache(tid)
+        if (error != null) {
+            val tail = fresh(before?.currentPage ?: 1)
+            fun matches(page: ThreadDetailData?) = confirmsNewReply(before, page, account, finalMessage)
+            if (!matches(tail) && !(tail != null && tail.totalPages > tail.currentPage && matches(fresh(tail.totalPages)))) {
+                return ActionResult.Error(Submission.REPLY.unknown, UnconfirmedReply())
+            }
+            invalidateThreadCache(tid)
+        }
+        val msg = Submission.REPLY.receiptText(respHtml)
         if (resolvedFid == "43") runCatching { preferences.markNewbieCheckedIn(postingAccount) }
-        val successText = if (Submission.moderated(msg.orEmpty())) {
+        val successText = if (Submission.moderated(msg)) {
             "回复已提交，等待版主审核"
         } else {
             "回复已发表" + attachmentNotice(respDoc, tid, pendingFiles, false)

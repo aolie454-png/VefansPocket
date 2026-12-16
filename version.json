@@ -1,14 +1,14 @@
 {
-  "tag_name": "v1.1.0",
-  "name": "v1.1.0",
-  "published_at": "2026-12-15T12:09:20Z",
-  "html_url": "https://github.com/aolie454-png/VefansPocket/releases/tag/v1.1.0",
-  "body": "**第 19 版修复**\n\n已安装首版 v1.1.0 的用户，请手动下载下方带 `-19-` 的 APK 覆盖安装，无需卸载。同版本号不会触发应用内更新提示。\n\n- 进入私信会话或写私信时隐藏底部导航栏，返回列表后恢复。\n- 修复列表找不到未读私信，底栏却一直显示红点的问题。\n- 未读会话排在前面，私信列表右上角新增「全部已读」，已读状态按账号保存在本机。\n\n**v1.1.0 其他更新**\n\n- 私信列表优先显示最新一条正文，减少「Re: 站内私信」这类占位标题。未读消息暂时拿不到正文时，先显示主题或「新私信」。\n- 使用应用时，收到新私信后底栏「消息」会亮红点，不发系统通知。聊天记录也能往前翻了。\n- 帖子里可以长按选中文字，也能一键复制整层正文。\n- 发帖、回帖自动保存草稿，最多可添加 9 个附件。重做了图片上传，优化了大图处理。\n- 修复了部分链接跳错楼层、「只看楼主」翻页失效、板块名显示成编号的问题。\n- 修复了发帖、发私信和评分失败却提示成功，以及切换账号后仍显示上个账号内容的问题。",
+  "tag_name": "v1.1.1",
+  "name": "v1.1.1",
+  "published_at": "2026-12-16T01:11:33Z",
+  "html_url": "https://github.com/aolie454-png/VefansPocket/releases/tag/v1.1.1",
+  "body": "## 回帖功能修复\n\n- 修复部分回复已成功发表，但客户端仍提示无法确认提交结果的问题。\n- 修复回帖后当前页面未自动刷新、回复可见内容未及时更新的问题。\n- 优化回帖结果校验。论坛未返回明确提示时，客户端将核对原帖新增楼层的作者及正文。若仍无法确认，将保留草稿并刷新当前页面，不自动重复提交。",
   "assets": [
     {
-      "name": "VefansPocket-v1.1.0-19-release.apk",
+      "name": "VefansPocket-v1.1.1-release.apk",
       "size": 15301041,
-      "browser_download_url": "https://github.com/aolie454-png/VefansPocket/releases/download/v1.1.0/VefansPocket-v1.1.0-19-release.apk"
+      "browser_download_url": "https://github.com/aolie454-png/VefansPocket/releases/download/v1.1.1/VefansPocket-v1.1.1-release.apk"
     }
   ]
 }

@@ -648,6 +648,9 @@ fun ThreadScreen(
                                             }
                                             is ActionResult.Error -> {
                                                 Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
+                                                if (res.cause is VefansRepository.UnconfirmedReply) {
+                                                    load(currentPage, authorOnly, scrollTop = false, forceRefresh = true)
+                                                }
                                             }
                                         }
                                         isSendingReply = false

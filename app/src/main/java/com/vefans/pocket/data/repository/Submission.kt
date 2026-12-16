@@ -4,7 +4,7 @@ import org.jsoup.Jsoup
 
 internal enum class Submission(val label: String, pattern: String) {
     TOPIC("主题", "感[谢謝]您的[发發]帖|(?:主[题題]|帖子).{0,16}(?:成功|已[經经]?[发發][布佈表]|已[經经]?提交)|[发發][表佈布]成功"),
-    REPLY("回复", "感[谢謝]您的(?:回[覆复復]|[发發]帖)|(?:回[覆复復]|帖子).{0,14}(?:成功|已[經经]?[发發][布佈表])|[发發][表佈布]成功"),
+    REPLY("回复", "(?:回[覆复復]|回帖)(?:已[經经]?)?成功[发發][表佈布]|感[谢謝]您(?:的)?回帖|感[谢謝]您的(?:回[覆复復]|[发發]帖)|(?:回[覆复復]|帖子).{0,14}(?:成功|已[經经]?[发發][布佈表])|[发發][表佈布]成功"),
     PURCHASE("购买", "(?:[购購][买買]|支付|付[费費款])(?:已[經经]?)?成功|已[經经]?(?:成功)?[购購][买買]"),
     RATE("评分", "感[谢謝]您的[参參][与與]|[评評]分(?:已[經经]?)?成功|成功[为為].{0,20}[评評]分"),
     PM("私信", "(?:短消息|短訊息|私信|消息).{0,15}(?:已[經经]?(?:成功)?[发發送寄]|成功[发發送寄]|送出成功)|[发發]送成功"),
@@ -15,6 +15,16 @@ internal enum class Submission(val label: String, pattern: String) {
 
     val unknown = "未能确认" + label + "提交结果，请先查看记录，避免重复提交"
 
+    private fun receipt(page: org.jsoup.nodes.Document): String {
+        val selector = "div.box.message p, div.alert_info, #messagetext p, .alert_right"
+        val text = page.selectFirst(selector)?.text()?.trim().orEmpty()
+        if (this != REPLY || text.isNotBlank()) return text
+        return page.selectFirst("#messagetext, div.box.message, .alert_success")?.text()?.trim().orEmpty()
+    }
+
+    fun receiptText(html: String) =
+        receipt(Jsoup.parse(html.substringAfter("<![CDATA[").substringBefore("]]>")))
+
     fun error(html: String): String? {
         if (this == CHAT) {
             val response = html.trim()
@@ -22,9 +32,9 @@ internal enum class Submission(val label: String, pattern: String) {
             return response.takeIf { it.length in 1..100 && '<' !in it && rejected.containsMatchIn(it) } ?: unknown
         }
         val page = Jsoup.parse(html.substringAfter("<![CDATA[").substringBefore("]]>"))
+        if (this == REPLY && page.selectFirst("table[id^=pid] td.postcontent") != null) return unknown
         page.selectFirst(".alert_error")?.let { return it.text().take(150).ifBlank { unknown } }
-        val msg = page.selectFirst("div.box.message p, div.alert_info, #messagetext p, .alert_right")
-            ?.text()?.trim().orEmpty()
+        val msg = receipt(page)
         if (msg.isBlank()) return unknown
         if (rejected.containsMatchIn(msg)) return msg.take(150)
         if ((this == TOPIC || this == REPLY) && moderated(msg)) return null
