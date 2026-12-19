@@ -37,6 +37,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -90,7 +91,7 @@ fun UserProfileScreen(
     var isLoading by remember(uid, initialUsername) { mutableStateOf(profile == null) }
     var errorMsg by remember(uid, initialUsername) { mutableStateOf<String?>(null) }
     var showAvatarLightbox by remember { mutableStateOf(false) }
-    var showPublishedThreads by remember(uid, initialUsername) { mutableStateOf(false) }
+    var showPublishedThreads by rememberSaveable(uid, initialUsername) { mutableStateOf(false) }
 
     fun load(forceRefresh: Boolean = false) {
         scope.launch {
@@ -462,7 +463,8 @@ fun UserProfileScreen(
 }
 
 @Composable
-private fun UserPublishedThreadsOverlay(
+internal fun UserPublishedThreadsOverlay(
+    ownThreads: Boolean? = null,
     uid: String?,
     username: String,
     avatarUrl: String?,
@@ -472,37 +474,52 @@ private fun UserPublishedThreadsOverlay(
 ) {
     val colors = VefansTheme.colors
     val dimens = VefansTheme.dimens
-    val scope = rememberCoroutineScope()
-    val listState = rememberLazyListState()
-
+    val context = LocalContext.current
     var pageData by remember(uid, username) { mutableStateOf<SearchPageData?>(null) }
+    var current by rememberSaveable(uid, username) { mutableStateOf(1) }
+    var savedUrl by rememberSaveable(uid, username) { mutableStateOf<String?>(null) }
+    var target by remember(uid, username) { mutableStateOf(current) }
+    var targetUrl by remember(uid, username) { mutableStateOf(savedUrl) }
+    var request by remember(uid, username) { mutableStateOf(0) }
     var isLoading by remember(uid, username) { mutableStateOf(true) }
     var errorMsg by remember(uid, username) { mutableStateOf<String?>(null) }
 
-    fun loadPage(page: Int, url: String? = null) {
-        scope.launch {
-            isLoading = true
-            errorMsg = null
-            when (val res = repository.loadUserPublishedThreads(uid, username, page, url)) {
-                is ActionResult.Success -> {
-                    pageData = res.data
-                }
-                is ActionResult.Error -> {
-                    errorMsg = res.message
+    fun loadPage(page: Int, url: String?) {
+        if (isLoading) return
+        target = page
+        targetUrl = url
+        request++
+    }
+
+    LaunchedEffect(uid, username, request) {
+        isLoading = true
+        errorMsg = null
+        val previous = pageData
+        val res = if (ownThreads != null) repository.loadMyRecords(ownThreads, target)
+            else repository.loadUserPublishedThreads(uid, username, target, targetUrl)
+        when (res) {
+            is ActionResult.Success -> {
+                val next = res.data
+                val repeated = previous != null && target != current &&
+                    previous.results.map { it.tid } == next.results.map { it.tid }
+                if (previous != null && (next.results.isEmpty() || repeated)) {
+                    if (target > current && next.noticeMessage.isNullOrBlank()) {
+                        pageData = previous.copy(nextPageUrl = null)
+                    }
+                    android.widget.Toast.makeText(context, next.noticeMessage ?: "未取得更多主题",
+                        android.widget.Toast.LENGTH_SHORT).show()
+                } else {
+                    current = target
+                    savedUrl = targetUrl
+                    pageData = next
                 }
             }
-            isLoading = false
+            is ActionResult.Error -> {
+                if (previous == null) errorMsg = res.message
+                else android.widget.Toast.makeText(context, res.message, android.widget.Toast.LENGTH_SHORT).show()
+            }
         }
-    }
-
-    LaunchedEffect(pageData) {
-        if (pageData != null) {
-            listState.scrollToItem(0)
-        }
-    }
-
-    LaunchedEffect(uid, username) {
-        loadPage(1, null)
+        isLoading = false
     }
 
     BackHandler { onDismiss() }
@@ -520,14 +537,16 @@ private fun UserPublishedThreadsOverlay(
         ) {
             val data = pageData
             VefansTopBar(
-                title = "个人帖子搜索",
+                title = when (ownThreads) { true -> "我的主题"; false -> "我的回复"; null -> "个人帖子搜索" },
                 subtitle = if (!isLoading && data != null && data.results.isNotEmpty()) {
-                    "${username.ifBlank { "用户" }} · 第 ${data.currentPage}/${data.totalPages} 页"
+                    val total = if (data.nextPageUrl != null && data.currentPage == data.totalPages) "" else "/${data.totalPages}"
+                    "${username.ifBlank { "用户" }} · 第 ${data.currentPage}$total 页"
                 } else username.ifBlank { null },
                 onBack = onDismiss,
                 actions = {
                     IconButton(
                         onClick = { loadPage(1, null) },
+                        enabled = !isLoading,
                         modifier = Modifier.size(38.dp)
                     ) {
                         Icon(Icons.Outlined.Refresh, "刷新", tint = colors.inkSecondary, modifier = Modifier.size(20.dp))
@@ -535,11 +554,14 @@ private fun UserPublishedThreadsOverlay(
                 }
             )
 
+            if (isLoading && data != null) {
+                androidx.compose.material3.LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
             when {
-                isLoading -> LoadingStateView("正在搜索 TA 发布的主题...")
+                isLoading && data == null -> LoadingStateView("正在加载记录…")
                 errorMsg != null -> ErrorStateView(
                     message = errorMsg ?: "搜索主题失败",
-                    onRetry = { loadPage(data?.currentPage ?: 1, data?.urlForPage(data.currentPage)) }
+                    onRetry = { loadPage(1, null) }
                 )
                 data == null || data.results.isEmpty() -> Box(
                     modifier = Modifier
@@ -548,12 +570,14 @@ private fun UserPublishedThreadsOverlay(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = data?.noticeMessage?.ifBlank { null } ?: "未找到该用户发布的主题",
+                        text = data?.noticeMessage?.ifBlank { null } ?: if (ownThreads != null) "暂无记录" else "未找到该用户发布的主题",
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.inkSecondary
                     )
                 }
                 else -> {
+                    val listState = rememberLazyListState()
+                    LaunchedEffect(data.currentPage) { listState.scrollToItem(0) }
                     LazyColumn(
                         state = listState,
                         modifier = Modifier.fillMaxSize(),
@@ -576,6 +600,14 @@ private fun UserPublishedThreadsOverlay(
                                 repository = repository,
                                 onClick = { onOpenThread(item.tid, item.title) }
                             )
+                        }
+                        if (data.nextPageUrl != null && data.currentPage == data.totalPages) {
+                            item(key = "next_records") {
+                                androidx.compose.material3.TextButton(
+                                    onClick = { loadPage(data.currentPage + 1, data.nextPageUrl) },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) { Text("下一页") }
+                            }
                         }
                         if (data.totalPages > 1) {
                             item(key = "user_pub_pagination") {

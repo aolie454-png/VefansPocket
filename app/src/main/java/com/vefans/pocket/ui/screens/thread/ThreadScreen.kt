@@ -138,6 +138,7 @@ import coil.compose.AsyncImage
 import com.vefans.pocket.data.model.AttachmentItem
 import com.vefans.pocket.data.model.EditPostFormState
 import com.vefans.pocket.data.model.PostContentBlock
+import com.vefans.pocket.data.model.PostRatingItem
 import com.vefans.pocket.data.model.PostItem
 import com.vefans.pocket.data.model.RateFormState
 import com.vefans.pocket.data.model.ThreadDetailData
@@ -739,6 +740,7 @@ fun ThreadScreen(
 
                         items(thread.posts, key = { it.pid }) { post ->
                             PostFloorCard(
+                                loadRatings = { repository.loadRatingRecords(tid, post.pid) },
                                 post = post,
                                 onQuote = {
                                     replyingPost = null
@@ -1354,6 +1356,7 @@ private fun RatePostDialog(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PostFloorCard(
+    loadRatings: suspend () -> ActionResult<List<PostRatingItem>>,
     post: PostItem,
     onQuote: () -> Unit,
     onReplyFloor: () -> Unit,
@@ -2083,20 +2086,34 @@ private fun PostFloorCard(
             }
 
             // Ratings / Score Awards Section (flat surface + hairline)
-            if (post.ratings.isNotEmpty()) {
-                var ratingsExpanded by remember(post.pid) { mutableStateOf(false) }
-                val visibleRatings = if (ratingsExpanded || post.ratings.size <= 5) {
-                    post.ratings
-                } else {
-                    post.ratings.take(5)
+            if (post.ratings.isNotEmpty() || post.hasRatingLink) {
+                var ratingsExpanded by remember(post) { mutableStateOf(false) }
+                var full by remember(post) { mutableStateOf<List<PostRatingItem>?>(null) }
+                var loading by remember(post) { mutableStateOf(false) }
+                val ratings = full ?: post.ratings
+                LaunchedEffect(post, loading) {
+                    if (!loading) return@LaunchedEffect
+                    when (val result = loadRatings()) {
+                        is ActionResult.Success -> {
+                            full = result.data
+                            ratingsExpanded = true
+                        }
+                        is ActionResult.Error -> Toast.makeText(context, result.message, Toast.LENGTH_SHORT).show()
+                    }
+                    loading = false
                 }
-                val scoreSummary = remember(post.ratings) {
-                    post.ratings
+                val visibleRatings = if (ratingsExpanded || ratings.size <= 5) {
+                    ratings
+                } else {
+                    ratings.take(5)
+                }
+                val scoreSummary = remember(ratings) {
+                    ratings
                         .groupBy { it.creditName }
                         .entries
                         .mapNotNull { (name, list) ->
-                            val sum = list.sumOf { it.scoreDelta.toIntOrNull() ?: 0 }
-                            if (sum == 0) null else "$name ${if (sum > 0) "+$sum" else "$sum"}"
+                            val sum = list.sumOf { it.scoreDelta.toBigDecimalOrNull() ?: java.math.BigDecimal.ZERO }.stripTrailingZeros().toPlainString()
+                            if (sum == "0") null else "$name ${if (!sum.startsWith("-")) "+$sum" else "$sum"}"
                         }
                         .joinToString(" · ")
                 }
@@ -2111,6 +2128,13 @@ private fun PostFloorCard(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .clickable(enabled = !loading, onClickLabel = "查看完整评分记录") {
+                                if (full != null && ratings.size > 5) {
+                                    ratingsExpanded = !ratingsExpanded
+                                } else {
+                                    loading = true
+                                }
+                            }
                             .padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -2122,7 +2146,11 @@ private fun PostFloorCard(
                         )
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            text = "评分 (${post.ratings.size})",
+                            text = when {
+                                loading -> "正在加载评分…"
+                                ratings.isEmpty() -> "查看评分记录"
+                                else -> "评分 (${ratings.size})"
+                            },
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Medium,
                             color = colors.inkSecondary,
@@ -2135,6 +2163,9 @@ private fun PostFloorCard(
                     VefansHairline()
                     visibleRatings.forEachIndexed { idx, rating ->
                         val isNegative = rating.scoreDelta.startsWith("-")
+                        val profile = Modifier.clickable(enabled = !rating.raterUid.isNullOrBlank()) {
+                            onOpenUserProfile(rating.raterUid, rating.rater)
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -2144,6 +2175,7 @@ private fun PostFloorCard(
                             VefansAvatar(
                                 avatarUrl = rating.avatarUrl,
                                 name = rating.rater,
+                                modifier = profile,
                                 size = 22.dp
                             )
                             Spacer(Modifier.width(8.dp))
@@ -2159,7 +2191,7 @@ private fun PostFloorCard(
                                         color = colors.inkPrimary,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false)
+                                        modifier = profile.weight(1f, fill = false)
                                     )
                                     MonoStatText(
                                         text = "${rating.creditName} ${rating.scoreDelta}",
@@ -2195,7 +2227,7 @@ private fun PostFloorCard(
                             VefansHairline(modifier = Modifier.padding(horizontal = 12.dp))
                         }
                     }
-                    if (post.ratings.size > 5) {
+                    if (ratings.size > 5) {
                         VefansHairline()
                         Box(
                             modifier = Modifier
@@ -2205,7 +2237,7 @@ private fun PostFloorCard(
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = if (ratingsExpanded) "收起评分" else "展开其余 ${post.ratings.size - 5} 条评分",
+                                text = if (ratingsExpanded) "收起评分" else "展开其余 ${ratings.size - 5} 条评分",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = colors.inkMuted
                             )
@@ -2332,7 +2364,7 @@ private fun FloorActionButton(
 }
 
 @Composable
-private fun RichSpansText(
+internal fun RichSpansText(
     spans: List<RichSpan>,
     alignment: TextAlignMode,
     defaultColor: Color,
@@ -2452,7 +2484,7 @@ private fun resolveReadableColor(hex: String?, fallback: Color, isDarkSurface: B
 }
 
 @Composable
-private fun FastThreadImage(
+internal fun FastThreadImage(
     url: String,
     originalUrl: String? = null,
     caption: String?,

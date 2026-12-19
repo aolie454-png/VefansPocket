@@ -11,18 +11,15 @@ android {
         applicationId = "com.vefans.pocket"
         minSdk = 26
         targetSdk = 36
-        versionCode = 20
-        versionName = "1.1.1"
-
-        ndk {
-            abiFilters += "arm64-v8a"
-        }
+        versionCode = 21
+        versionName = "1.1.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildTypes {
         release {
+            ndk { abiFilters += "arm64-v8a" }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
@@ -32,6 +29,9 @@ android {
             signingConfig = signingConfigs.getByName("debug")
         }
         debug {
+            val localPreview = providers.gradleProperty("localPreview").isPresent
+            ndk { abiFilters += if (localPreview) "x86_64" else "arm64-v8a" }
+            if (localPreview) applicationIdSuffix = ".preview"
             isMinifyEnabled = false
         }
     }

@@ -1,8 +1,10 @@
 package com.vefans.pocket
 
 import com.vefans.pocket.data.model.PostContentBlock
+import com.vefans.pocket.data.model.BoardRuleBlock
 import com.vefans.pocket.data.parser.VefansHtmlParser
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -980,5 +982,192 @@ class VefansHtmlParserTest {
             dir.listFiles()?.forEach { it.delete() }
             dir.delete()
         }
+    }
+
+    @Test
+    fun parseForum_keepsFullBoardRulesWithoutDroppingText() {
+        val html = """
+            <html><body>
+            <table><tr><td id="rules">
+              <span class="headactions recommendrules"><img id="rules_img" src="images/rules.gif" /></span>
+              <h3>本版規則</h3>
+              <center><div style="background:url(history/bus3.jpg) left 320px;font-weight:bold;color:#fff">
+                <div style="float:left; width:50%"><br /><br />
+                  <span style="color:yellow">欢迎来到《巴士模拟2》日（虾）常（丸）分享大家庭 (゜-゜)つロ</span><br />
+                  .png上传限制3MB，.jpg上传限制5MB，.gif上传限制8MB；宽度小于1280px无损上传。<br />
+                  推荐切换相册视图（下方按钮），便捷观赏每一主题展示图。
+                </div>
+                <div style="float:left; width:50%"><br /><br />
+                  ① 本区仅为截图分享，并无资源下载，禁止回复「谢谢分享」，违者每帖扣除 500 下载积分。<br />
+                  ② 每人每日最多发布三篇主题；请勿连续在不同主题下回复相同内容。<br />
+                  ③ 谢绝使用隐藏代码强制回帖。
+                </div>&nbsp</div></center>
+            </td></tr></table>
+            </body></html>
+        """.trimIndent()
+
+        val forum = parser.parseForum(html, "109", 1)
+        val paragraphs = forum.rules.filterIsInstance<BoardRuleBlock.Paragraph>()
+        assertEquals(6, paragraphs.size)
+        val fullText = paragraphs.joinToString("\n") { it.plainText }
+
+        assertTrue(fullText.contains("欢迎来到《巴士模拟2》日（虾）常（丸）分享大家庭 (゜-゜)つロ"))
+        assertTrue(fullText.contains(".png上传限制3MB，.jpg上传限制5MB，.gif上传限制8MB；宽度小于1280px无损上传。"))
+        assertTrue(fullText.contains("推荐切换相册视图（下方按钮），便捷观赏每一主题展示图。"))
+        assertTrue(fullText.contains("① 本区仅为截图分享，并无资源下载，禁止回复「谢谢分享」，违者每帖扣除 500 下载积分。"))
+        assertTrue(fullText.contains("② 每人每日最多发布三篇主题；请勿连续在不同主题下回复相同内容。"))
+        assertTrue(fullText.contains("③ 谢绝使用隐藏代码强制回帖。"))
+        // 网页自带的标题和按钮不属于规则正文，不应被当成规则内容展示。
+        assertFalse(fullText.contains("本版規則"))
+        assertFalse(fullText.contains("rules_img"))
+        // 保留外层元素的加粗样式。
+        assertTrue(paragraphs.first().spans.any { it.bold })
+
+        val rich = parser.parseBoardRules(
+            """
+                <table><tr><td id="rules">
+                  <div style="display:none">隐藏广告不该出现</div>
+                  <div>点击 <a href="viewthread.php?tid=123"><b>这里</b></a><img src="images/rule.png" /></div>
+                </td></tr></table>
+            """.trimIndent()
+        )
+        val richParagraph = rich.filterIsInstance<BoardRuleBlock.Paragraph>().single()
+        assertFalse(richParagraph.plainText.contains("隐藏广告"))
+        assertEquals("点击 这里", richParagraph.plainText)
+        val linked = richParagraph.spans.first { it.text == "这里" }
+        assertEquals("https://bbs.kingto.info/viewthread.php?tid=123", linked.linkUrl)
+        assertTrue(linked.bold)
+        assertTrue(linked.underline)
+        val ruleImage = rich.filterIsInstance<BoardRuleBlock.Image>().single()
+        assertEquals("https://bbs.kingto.info/images/rule.png", ruleImage.url)
+    }
+
+    @Test
+    fun ratingDetailsKeepCreditTypesAndPagination() {
+        val html = """<div class="pages"><a href="viewthread.php?tid=7&amp;page=99">99</a></div>
+            <div class="pages"><a href="misc.php?action=viewratings&amp;page=2">2</a></div>
+            <div class="postmessage">原帖 +999</div>
+            <table summary="查看評分記錄">
+            <tr><td>下载积分 <span class="bold">+700</span> 分</td>
+            <td class="user"><a href="space.html?uid=308196">Alexander_3413</a></td>
+            <td class="time">2024-7-7 21:44</td><td>感谢分享</td></tr>
+            <tr><td>模载通汇 <span class="bold">-10</span> 先令</td>
+            <td class="user"><a href="space.php?uid=980">Lloyd Esq.</a></td>
+            <td>2026-10-25 21:05</td><td>活動操作<br>理由有第二行</td></tr></table>"""
+        val page = parser.ratingPage(html, 1)
+        assertEquals(2, page.lastPage)
+        assertEquals(listOf("下载积分", "模载通汇"), page.entries.map { it.creditName })
+        assertEquals(listOf("+700", "-10"), page.entries.map { it.scoreDelta })
+        assertEquals("308196", page.entries.first().raterUid)
+        assertTrue(page.entries.last().reason.contains("第二行"))
+        assertTrue(runCatching { parser.ratingPage("<div class='alert_error'>无权查看</div>", 1) }.isFailure)
+    }
+
+    @Test
+    fun ratingPageDoesNotFollowThreadPagination() {
+        val html = """<div class="pages"><a href="viewthread.php?tid=7&amp;page=99">99</a></div>
+            <table summary="评分记录"><tr><td>下载积分 +2 分</td><td>用户</td>
+            <td>2026-12-16</td><td>感谢</td></tr></table>"""
+        assertEquals(1, parser.ratingPage(html, 1).lastPage)
+    }
+
+    @Test
+    fun rulesOnFirstPageOnlyAndKeepStyledHeadings() {
+        val html = """<div id="rules"><h3>本版规则</h3>
+            <center><font color="#cc0033" size="5">投稿须知</font></center>
+            <center><div style="text-align:left"><ol start="3"><li>原创</li><li>转载</li></ol></div></center></div>"""
+        val lines = parser.parseForum(html, "11", 1).rules.filterIsInstance<BoardRuleBlock.Paragraph>()
+        assertEquals(listOf("投稿须知", "3. 原创", "4. 转载"), lines.map { it.plainText })
+        assertEquals("START", lines.last().align.name)
+        assertEquals("CENTER", lines.first().align.name)
+        assertEquals("#cc0033", lines.first().spans.first().colorHex)
+        assertTrue(lines.first().spans.first().fontScale > 1f)
+        assertTrue(parser.parseForum(html, "11", 2).rules.isEmpty())
+    }
+
+    @Test
+    fun boardRulesExcludeSortButtonsButRetainIllustrations() {
+        val rules = parser.parseBoardRules("""
+            <div id="rules">
+              <a href="/forumdisplay.html?fid=145&filter=0&orderby=dateline&ascdesc=DESC"><img src="/images/button2.png"></a>
+              <a href="/forumdisplay.html?fid=145&filter=0&orderby=lastpost&ascdesc=DESC"><img src="/images/button3.png"></a><br>
+              <a href="forumdisplay.html?fid=127&filter=0&orderby=replies&ascdesc=DESC"><img src="http://bbs.18wos.org/images/button3.png"></a>
+              <a href="https://bbs.kingto.info/forumdisplay.php?fid=42&amp;orderby=views">按浏览排序</a>
+              <img src="/images/button2.png?v=1">
+              <span>发帖格式</span><a href="viewthread.php?tid=12"><img src="/images/example.png"></a>
+            </div>
+        """)
+        assertEquals("发帖格式", rules.filterIsInstance<BoardRuleBlock.Paragraph>().single().plainText)
+        assertTrue(rules.filterIsInstance<BoardRuleBlock.Image>().single().url.endsWith("/images/example.png"))
+    }
+
+    @Test
+    fun myThreadsUsesPageLinksOutsideTheTable() {
+        val html = """<table><tr><td><a href="viewthread.html?tid=31">主题</a></td></tr></table>
+            <span class="pages"><strong>2</strong><a href="my.html?item=threads&amp;page=1">1</a>
+            <a class="last" href="my.html?item=threads&amp;page=12">... 12</a></span>"""
+        val page = parser.parseMyRecordsPage(html, 2, true)
+        assertEquals("31", page.results.single().tid)
+        assertEquals(12, page.totalPages)
+        assertEquals(2, page.currentPage)
+        assertTrue(page.urlForPage(8)!!.endsWith("my.html?item=threads&page=8"))
+    }
+
+    @Test
+    fun authorSearchPreservesSearchIdAndIgnoresThreadPageLinks() {
+        val html = """<div class="pages"><a href="viewthread.php?tid=15&amp;page=88">88</a></div>
+            <div class="pagination"><a href="search.html?searchid=901&amp;page=2&amp;orderby=lastpost">2</a>
+            <a href="search.html?searchid=901&amp;page=7">7</a></div>"""
+        val page = parser.parseSearchResults(html, "测试", 1, "search.php?searchid=901")
+        assertEquals(7, page.totalPages)
+        assertTrue(page.urlForPage(4)!!.endsWith("search.html?searchid=901&page=4&orderby=lastpost"))
+    }
+
+    @Test
+    fun authorRedirectKeepsRequestedPageAndSearchId() {
+        val html = """<meta http-equiv="refresh" content="0; url=?searchid=91&amp;page=1&amp;orderby=lastpost">"""
+        assertEquals("search.php?searchid=91&page=4&orderby=lastpost", parser.authorSearchRedirect(html, 4))
+        assertEquals("search.php?searchid=91&orderby=lastpost&page=3",
+            parser.authorSearchRedirect(html.replace("page=1&amp;", ""), 3))
+    }
+
+    @Test
+    fun keywordSearchRetainsExplicitNextAndLastLinks() {
+        val html = """<div class="pages"><a class="next" href="search.php?searchid=83">下一页</a>
+            <a class="last" href="search.php?searchid=83&amp;page=9">... 12</a></div>"""
+        val result = parser.parseSearchResults(html, "巴士", 1)
+        assertEquals(12, result.totalPages)
+        assertTrue(result.nextPageUrl!!.endsWith("search.php?searchid=83"))
+    }
+
+    @Test
+    fun fullPageWithoutPagerAllowsNextButShortPageStops() {
+        fun rows(n: Int) = "<table class='datatable'>" + (1..n).joinToString("") {
+            "<tr><td><a href='viewthread.php?tid=$it'>主题$it</a></td></tr>"
+        } + "</table>"
+        assertTrue(parser.parseMyRecordsPage(rows(30), 1, true).nextPageUrl!!.endsWith("item=threads&page=2"))
+        val url = "https://bbs.kingto.info/search.php?searchid=9&page=2"
+        assertEquals(url.dropLast(1) + "3", parser.parseSearchResults(rows(30), "用户", 2, url).nextPageUrl)
+        assertEquals(null, parser.parseSearchResults(rows(5), "用户", 2, url).nextPageUrl)
+    }
+
+    @Test
+    fun boardDescriptionsSkipWebShortcutsButKeepNormalLinks() {
+        val html = """
+            <div class="mainbox forumlist" id="category_66"><h3>OMSI 2</h3><table><tr>
+              <th><h2><a href="forumdisplay.html?fid=109">OMSI日常区</a></h2>
+                <p><span class="daily"><a href="forumdisplay.html?fid=148">截图大赛区入口</a></span></p>
+                <p>最後發表 <a href="viewthread.html?tid=11">新帖</a></p></th>
+              <th><h2><a href="forumdisplay.html?fid=127">OMSI国产mod区</a></h2>
+                <p><span class="daily"><a href="viewthread.html?tid=213085">购买北京DLC</a></span></p></th>
+              <th><h2><a href="forumdisplay.html?fid=169">OMSI 2 mod区</a></h2>
+                <p>子版块：<a href="forumdisplay.html?fid=145">巴士mod</a></p></th>
+              <th><h2><a href="forumdisplay.html?fid=42">OMSI庭院区</a></h2>
+                <p>游戏额外补丁下载、交流。<span class="daily"><a href="viewthread.html?tid=7">入口</a></span></p></th>
+            </tr></table></div>
+        """
+        val boards = parser.parsePortal(html).categories.single().boards
+        assertEquals(listOf("", "", "子版块：巴士mod", "游戏额外补丁下载、交流。"), boards.map { it.description })
+        assertEquals("11", boards.first().lastPostTid)
     }
 }

@@ -91,12 +91,25 @@ data class ThreadTypeFilter(
     val name: String
 )
 
+sealed interface BoardRuleBlock {
+    data class Paragraph(val spans: List<RichSpan>, val align: TextAlignMode = TextAlignMode.START) : BoardRuleBlock {
+        val plainText: String
+            get() = spans.joinToString("") { it.text }
+    }
+
+    data class Image(
+        val url: String,
+        val originalUrl: String? = null
+    ) : BoardRuleBlock
+}
+
 data class ForumPageData(
     val fid: String,
     val forumName: String,
     val subForums: List<BoardItem> = emptyList(),
     val typeFilters: List<ThreadTypeFilter> = emptyList(),
     val threads: List<ThreadSummary> = emptyList(),
+    val rules: List<BoardRuleBlock> = emptyList(),
     val currentPage: Int = 1,
     val totalPages: Int = 1,
     val formHash: String? = null,
@@ -185,6 +198,7 @@ data class PostItem(
     val isAuthor: Boolean = false,
     val blocks: List<PostContentBlock> = emptyList(),
     val ratings: List<PostRatingItem> = emptyList(),
+    val hasRatingLink: Boolean = false,
     val attachments: List<AttachmentItem> = emptyList(),
     val quoteUrl: String? = null,
     val pmUrl: String? = null,

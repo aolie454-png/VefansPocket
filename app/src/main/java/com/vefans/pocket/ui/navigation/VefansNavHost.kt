@@ -489,6 +489,7 @@ fun VefansAppShell(
                     val name = entry.arguments?.getString("name").orEmpty()
                     androidx.compose.runtime.key(session?.username) {
                         ForumScreen(
+                            onOpenForumLink = ::openForumLink,
                             fid = fid,
                             initialName = name,
                             repository = repository,

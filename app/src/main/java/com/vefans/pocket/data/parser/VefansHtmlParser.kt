@@ -5,6 +5,7 @@ import com.vefans.pocket.data.model.AttachmentItem
 import com.vefans.pocket.data.model.AuthSession
 import com.vefans.pocket.data.model.BoardCategory
 import com.vefans.pocket.data.model.BoardItem
+import com.vefans.pocket.data.model.BoardRuleBlock
 import com.vefans.pocket.data.model.ChatMessage
 import com.vefans.pocket.data.model.ChatRoomState
 import com.vefans.pocket.data.model.EditPostFormState
@@ -38,6 +39,7 @@ import com.vefans.pocket.data.model.VerifiedModBadge
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import org.jsoup.nodes.Node
 import org.jsoup.nodes.TextNode
 
 class VefansHtmlParser(
@@ -230,6 +232,14 @@ class VefansHtmlParser(
         )
     }
 
+    // Discuz places shortcut buttons in the same paragraph as the board description.
+    private fun boardDescription(paragraph: Element): String {
+        if (paragraph.selectFirst(".daily a[href], a.daily[href]") == null) return paragraph.text().trim()
+        val copy = paragraph.clone()
+        copy.select(".daily a[href], a.daily[href]").remove()
+        return copy.text().trim()
+    }
+
     fun parsePortal(html: String): PortalData {
         val doc = parseCleanDoc(html)
         val session = parseCurrentSession(doc)
@@ -345,7 +355,7 @@ class VefansHtmlParser(
                         lastTid = extractTid(lastLink?.attr("href"))
                         lastAuthor = p.selectFirst("a[href*=space]")?.text()?.trim().orEmpty()
                     } else if (desc.isBlank() && pText.isNotBlank() && !pText.startsWith("版主")) {
-                        desc = pText
+                        desc = boardDescription(p)
                     }
                 }
 
@@ -418,7 +428,7 @@ class VefansHtmlParser(
             val rawIcon = iconImg?.attr("data-src")?.takeIf { it.isNotBlank() } ?: iconImg?.attr("src")
             val today = Regex("""\d+""").find(row.selectFirst("h2 em")?.text().orEmpty())?.value.orEmpty()
             val desc = row.select("th p, td p")
-                .map { it.text().trim() }
+                .map(::boardDescription)
                 .firstOrNull { it.isNotBlank() && !it.startsWith("版主") && !it.startsWith("子版") }
                 .orEmpty()
             val lastLink = row.select("td.lastpost a[href*=redirect], td.lastpost a[href*=viewthread]")
@@ -554,11 +564,194 @@ class VefansHtmlParser(
             subForums = subForums,
             typeFilters = typeFilters,
             threads = threads.distinctBy { it.tid },
+            rules = if (currentPage == 1) parseBoardRules(doc.selectFirst("td#rules, div#rules")) else emptyList(),
             currentPage = currentPage,
             totalPages = totalPages,
             formHash = formHash,
             activeOrderBy = activeOrderBy
         )
+    }
+
+    private fun extractInlineStyle(el: Element, parent: InlineStyleState): InlineStyleState {
+        var s = parent
+        val tag = el.tagName().lowercase()
+        when (tag) {
+            "b", "strong" -> s = s.copy(bold = true)
+            "i", "em" -> s = s.copy(italic = true)
+            "u", "ins" -> s = s.copy(underline = true)
+            "s", "strike", "del" -> s = s.copy(strikethrough = true)
+            "h1" -> s = s.copy(bold = true, fontScale = 1.38f)
+            "h2" -> s = s.copy(bold = true, fontScale = 1.26f)
+            "h3" -> s = s.copy(bold = true, fontScale = 1.15f)
+            "h4" -> s = s.copy(bold = true, fontScale = 1.08f)
+            "font" -> {
+                el.attr("color").trim().takeIf { it.isNotBlank() }?.let { c ->
+                    parseCssColorToHex(c)?.let { s = s.copy(colorHex = it) }
+                }
+                el.attr("size").trim().toIntOrNull()?.let { sz ->
+                    val scale = when {
+                        sz <= 1 -> 0.85f
+                        sz == 2 -> 0.94f
+                        sz == 3 -> 1.02f
+                        sz == 4 -> 1.16f
+                        sz == 5 -> 1.30f
+                        else -> 1.42f
+                    }
+                    s = s.copy(fontScale = scale)
+                }
+            }
+        }
+
+        val styleAttr = el.attr("style")
+        if (styleAttr.isNotBlank()) {
+            if (Regex("""font-weight\s*:\s*(bold|[6-9]00)""", RegexOption.IGNORE_CASE).containsMatchIn(styleAttr)) {
+                s = s.copy(bold = true)
+            }
+            if (Regex("""font-style\s*:\s*italic""", RegexOption.IGNORE_CASE).containsMatchIn(styleAttr)) {
+                s = s.copy(italic = true)
+            }
+            if (Regex("""text-decoration[^;]*underline""", RegexOption.IGNORE_CASE).containsMatchIn(styleAttr)) {
+                s = s.copy(underline = true)
+            }
+            if (Regex("""text-decoration[^;]*line-through""", RegexOption.IGNORE_CASE).containsMatchIn(styleAttr)) {
+                s = s.copy(strikethrough = true)
+            }
+            Regex("""(?:^|;)\s*color\s*:\s*([^;]+)""", RegexOption.IGNORE_CASE).find(styleAttr)
+                ?.groupValues?.getOrNull(1)?.trim()?.let { rawColor ->
+                    parseCssColorToHex(rawColor)?.let { s = s.copy(colorHex = it) }
+                }
+            Regex("""font-size\s*:\s*([^;]+)""", RegexOption.IGNORE_CASE).find(styleAttr)
+                ?.groupValues?.getOrNull(1)?.trim()?.lowercase()?.let { rawSize ->
+                    val scale = when {
+                        rawSize.contains("xx-large") -> 1.40f
+                        rawSize.contains("x-large") -> 1.28f
+                        rawSize.contains("large") -> 1.16f
+                        rawSize.contains("small") -> 0.90f
+                        else -> Regex("""(\d+(?:\.\d+)?)px""").find(rawSize)?.groupValues?.getOrNull(1)?.toFloatOrNull()?.let { px ->
+                            (px / 15f).coerceIn(0.85f, 1.45f)
+                        }
+                    }
+                    if (scale != null) s = s.copy(fontScale = scale)
+                }
+        }
+        return s
+    }
+
+    private fun extractAlignment(el: Element, fallback: TextAlignMode): TextAlignMode {
+        if (el.tagName().equals("center", true)) return TextAlignMode.CENTER
+        val alignAttr = el.attr("align").lowercase()
+        if (alignAttr == "left") return TextAlignMode.START
+        if (alignAttr == "center") return TextAlignMode.CENTER
+        if (alignAttr == "right") return TextAlignMode.END
+        val style = el.attr("style").lowercase()
+        return when {
+            style.contains("text-align:left") || style.contains("text-align: left") -> TextAlignMode.START
+            style.contains("text-align:center") || style.contains("text-align: center") -> TextAlignMode.CENTER
+            style.contains("text-align:right") || style.contains("text-align: right") -> TextAlignMode.END
+            else -> fallback
+        }
+    }
+
+    fun parseBoardRules(html: String): List<BoardRuleBlock> =
+        parseBoardRules(parseCleanDoc(html).selectFirst("td#rules, div#rules"))
+
+    private fun parseBoardRules(cell: Element?): List<BoardRuleBlock> {
+        val root = cell?.clone() ?: return emptyList()
+        root.select("script,style,noscript,iframe,svg,button,select,input,textarea,.headactions,#rules_img,#rules_link").remove()
+        // Some boards use replies instead of lastpost. Ignore any board sort control.
+        val sortLink = Regex("""(?i)(?:^|/)forumdisplay\.(?:php|html?)\?[^#]*\borderby=""")
+        val sortImage = Regex("""(?i)(?:^|/)images/button[23]\.png(?:[?#].*)?$""")
+        root.select("a[href]").filter { sortLink.containsMatchIn(it.attr("href")) }.forEach { it.remove() }
+        root.select("img").filter { sortImage.containsMatchIn(it.attr("src")) ||
+            sortImage.containsMatchIn(it.attr("file")) }.forEach { it.remove() }
+        root.select("h3").filter { it.text().trim() in setOf("本版規則", "本版规则", "版规", "版規") }.forEach { it.remove() }
+        val result = mutableListOf<BoardRuleBlock>()
+        val line = mutableListOf<RichSpan>()
+        val hiddenStyle = Regex("""(?i)(display\s*:\s*none|visibility\s*:\s*hidden)""")
+        fun flush(align: TextAlignMode) {
+            val spans = trimRichSpans(line)
+            if (spans.any { it.text.isNotBlank() }) result.add(BoardRuleBlock.Paragraph(spans, align))
+            line.clear()
+        }
+        fun link(raw: String) = raw.trim().takeIf { it.isNotEmpty() && !it.startsWith("#") }
+            ?.let(resolveUrl)?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
+        fun visit(node: org.jsoup.nodes.Node, style: InlineStyleState, align: TextAlignMode) {
+            if (node is TextNode) {
+                val text = node.text().replace('\u00a0', ' ')
+                if (text.isNotBlank() || line.isNotEmpty()) line.add(RichSpan(text, style.bold, style.italic,
+                    style.underline, style.strikethrough, style.colorHex, style.fontScale, style.linkUrl))
+                return
+            }
+            if (node !is Element || node.hasAttr("hidden") ||
+                hiddenStyle.containsMatchIn(node.attr("style"))) return
+            val tag = node.normalName()
+            if (tag == "br" || tag == "hr") return flush(align)
+            if (tag == "img") {
+                val url = link(node.attr("file")) ?: link(node.attr("src")) ?: return
+                flush(align)
+                result.add(BoardRuleBlock.Image(url, link(node.attr("original"))))
+                return
+            }
+            val block = node.isBlock || tag == "center"
+            if (block) flush(align)
+            val alignment = extractAlignment(node, align)
+            var next = extractInlineStyle(node, style)
+            if (tag == "a") link(node.attr("href"))?.let { next = next.copy(linkUrl = it, underline = true) }
+            if (tag == "li") {
+                val prefix = if (node.parent()?.normalName() == "ol") {
+                    val start = node.parent()?.attr("start")?.toIntOrNull() ?: 1
+                    "${start + node.elementSiblingIndex()}. "
+                } else "• "
+                line.add(RichSpan(prefix))
+            }
+            node.childNodes().forEach { visit(it, next, alignment) }
+            if (block) flush(alignment)
+        }
+        root.childNodes().forEach { visit(it, InlineStyleState(), TextAlignMode.START) }
+        flush(TextAlignMode.START)
+        return result
+    }
+
+    data class RatingPage(val entries: List<PostRatingItem>, val lastPage: Int)
+
+    fun ratingPage(html: String, page: Int): RatingPage {
+        val doc = parseCleanDoc(html)
+        val table = doc.selectFirst("table[summary*=評分], table[summary*=评分]")
+            ?: doc.select("div.mainbox table").firstOrNull {
+                val head = it.selectFirst("tr")?.text().orEmpty()
+                ("用户名" in head || "用戶名" in head) && ("积分" in head || "積分" in head)
+            }
+            ?: error(doc.selectFirst("div.box.message p,.alert_error")?.text()?.take(100)
+                ?: "无法读取评分记录，请稍后重试")
+        val pattern = Regex("""^(.+?)\s*([+−-]?\s*\d+(?:\.\d+)?)\s*[\u3400-\u9fff]*$""")
+        val entries = table.select("tr").mapNotNull { row ->
+            val cells = row.children().filter { it.normalName() == "td" }
+            if (cells.size < 4 || row.parent()?.normalName() == "thead") return@mapNotNull null
+            val score = pattern.matchEntire(cells.first().text().replace('\u00a0', ' ').trim())
+                ?: if (row.selectFirst("a[href*=uid]") != null) error("无法识别评分数值") else return@mapNotNull null
+            val user = row.selectFirst("td.user") ?: cells[1]
+            val anchor = user.selectFirst("a[href*=uid],a[href*=space]")
+            val uid = extractUid(anchor?.attr("href"))
+            val delta = score.groupValues[2].replace(" ", "").replace('−', '-')
+            PostRatingItem(
+                rater = (anchor?.text() ?: user.text()).ifBlank { "匿名" },
+                raterUid = uid,
+                avatarUrl = uid?.let { resolveUrl("customavatars/$it.jpg") },
+                creditName = score.groupValues[1].trim(),
+                scoreDelta = if (delta.first().isDigit()) "+$delta" else delta,
+                time = (row.selectFirst("td.time") ?: cells[2]).text(),
+                reason = cells.last().text()
+            )
+        }
+        // The receipt may include the original post and its own navigation.
+        val pageParam = Regex("""(?:^|[?&])page=(\d+)(?:[&#]|$)""")
+        val last = doc.select("div.pages a[href]").mapNotNull { a ->
+            val href = a.attr("href")
+            if (href.contains("action=viewratings") || href.startsWith("?page=")) {
+                pageParam.find(href)?.groupValues?.get(1)?.toIntOrNull()
+            } else null
+        }.maxOrNull() ?: page
+        return RatingPage(entries, maxOf(page, last))
     }
 
     fun parseThread(html: String, tid: String, currentPage: Int): ThreadDetailData {
@@ -772,6 +965,9 @@ class VefansHtmlParser(
                     isAuthor = (uid != null && uid == threadAuthorUid) || (currentPage == 1 && index == 0),
                     blocks = blocks,
                     ratings = ratings,
+                    hasRatingLink = contentCell.select("a[href*=viewratings]").any { link ->
+                        link.attr("href").substringAfter("pid=", "").takeWhile { it.isDigit() } == pid
+                    },
                     attachments = remainingAttachments,
                     quoteUrl = quoteUrl,
                     pmUrl = pmUrl,
@@ -852,84 +1048,6 @@ class VefansHtmlParser(
             if (el.hasClass("t_attach") || el.id().startsWith("attach_") && el.id().endsWith("_menu")) return true
             if (el.tagName().equals("span", true) && el.id().startsWith("attach_")) return true
             return false
-        }
-
-        fun extractInlineStyle(el: Element, parent: InlineStyleState): InlineStyleState {
-            var s = parent
-            val tag = el.tagName().lowercase()
-            when (tag) {
-                "b", "strong" -> s = s.copy(bold = true)
-                "i", "em" -> s = s.copy(italic = true)
-                "u", "ins" -> s = s.copy(underline = true)
-                "s", "strike", "del" -> s = s.copy(strikethrough = true)
-                "h1" -> s = s.copy(bold = true, fontScale = 1.38f)
-                "h2" -> s = s.copy(bold = true, fontScale = 1.26f)
-                "h3" -> s = s.copy(bold = true, fontScale = 1.15f)
-                "h4" -> s = s.copy(bold = true, fontScale = 1.08f)
-                "font" -> {
-                    el.attr("color").trim().takeIf { it.isNotBlank() }?.let { c ->
-                        parseCssColorToHex(c)?.let { s = s.copy(colorHex = it) }
-                    }
-                    el.attr("size").trim().toIntOrNull()?.let { sz ->
-                        val scale = when {
-                            sz <= 1 -> 0.85f
-                            sz == 2 -> 0.94f
-                            sz == 3 -> 1.02f
-                            sz == 4 -> 1.16f
-                            sz == 5 -> 1.30f
-                            else -> 1.42f
-                        }
-                        s = s.copy(fontScale = scale)
-                    }
-                }
-            }
-
-            val styleAttr = el.attr("style")
-            if (styleAttr.isNotBlank()) {
-                if (Regex("""font-weight\s*:\s*(bold|[6-9]00)""", RegexOption.IGNORE_CASE).containsMatchIn(styleAttr)) {
-                    s = s.copy(bold = true)
-                }
-                if (Regex("""font-style\s*:\s*italic""", RegexOption.IGNORE_CASE).containsMatchIn(styleAttr)) {
-                    s = s.copy(italic = true)
-                }
-                if (Regex("""text-decoration[^;]*underline""", RegexOption.IGNORE_CASE).containsMatchIn(styleAttr)) {
-                    s = s.copy(underline = true)
-                }
-                if (Regex("""text-decoration[^;]*line-through""", RegexOption.IGNORE_CASE).containsMatchIn(styleAttr)) {
-                    s = s.copy(strikethrough = true)
-                }
-                Regex("""(?:^|;)\s*color\s*:\s*([^;]+)""", RegexOption.IGNORE_CASE).find(styleAttr)
-                    ?.groupValues?.getOrNull(1)?.trim()?.let { rawColor ->
-                        parseCssColorToHex(rawColor)?.let { s = s.copy(colorHex = it) }
-                    }
-                Regex("""font-size\s*:\s*([^;]+)""", RegexOption.IGNORE_CASE).find(styleAttr)
-                    ?.groupValues?.getOrNull(1)?.trim()?.lowercase()?.let { rawSize ->
-                        val scale = when {
-                            rawSize.contains("xx-large") -> 1.40f
-                            rawSize.contains("x-large") -> 1.28f
-                            rawSize.contains("large") -> 1.16f
-                            rawSize.contains("small") -> 0.90f
-                            else -> Regex("""(\d+(?:\.\d+)?)px""").find(rawSize)?.groupValues?.getOrNull(1)?.toFloatOrNull()?.let { px ->
-                                (px / 15f).coerceIn(0.85f, 1.45f)
-                            }
-                        }
-                        if (scale != null) s = s.copy(fontScale = scale)
-                    }
-            }
-            return s
-        }
-
-        fun extractAlignment(el: Element, fallback: TextAlignMode): TextAlignMode {
-            if (el.tagName().equals("center", true)) return TextAlignMode.CENTER
-            val alignAttr = el.attr("align").lowercase()
-            if (alignAttr == "center") return TextAlignMode.CENTER
-            if (alignAttr == "right") return TextAlignMode.END
-            val style = el.attr("style").lowercase()
-            return when {
-                style.contains("text-align:center") || style.contains("text-align: center") -> TextAlignMode.CENTER
-                style.contains("text-align:right") || style.contains("text-align: right") -> TextAlignMode.END
-                else -> fallback
-            }
         }
 
         fun walk(node: org.jsoup.nodes.Node, style: InlineStyleState) {
@@ -1764,7 +1882,7 @@ class VefansHtmlParser(
         return items
     }
 
-    fun parseSearchResults(html: String, keyword: String, currentPage: Int): SearchPageData {
+    fun parseSearchResults(html: String, keyword: String, currentPage: Int, resultUrl: String? = null): SearchPageData {
         val doc = Jsoup.parse(html)
         val results = mutableListOf<SearchResultItem>()
 
@@ -1809,6 +1927,10 @@ class VefansHtmlParser(
             doc.selectFirst("div.box.message p, div.alert_info, div.alert_error")?.text()?.trim()
         } else null
 
+        if (resultUrl != null) {
+            return topicPage(doc, keyword, results.distinctBy { it.tid }, currentPage, notice, resultUrl)
+        }
+        // Keep keyword searches compatible with the forum's explicit next/last links.
         val nextUrl = doc.selectFirst("div.pages a.next")?.attr("href")?.let(resolveUrl)
         val samplePageHref = doc.selectFirst("div.pages a[href*=page=]")?.attr("href")?.let(resolveUrl)
             ?: nextUrl
@@ -1828,6 +1950,57 @@ class VefansHtmlParser(
             nextPageUrl = nextUrl,
             pageUrlTemplate = pageUrlTemplate,
             noticeMessage = notice
+        )
+    }
+
+    fun authorSearchRedirect(html: String, page: Int): String? {
+        val content = Jsoup.parse(html).selectFirst("meta[http-equiv=refresh]")?.attr("content") ?: return null
+        val raw = Regex("""(?i)url\s*=\s*(.+)""").find(content)?.groupValues?.get(1)
+            ?.trim(' ', '\'', '"')?.substringBefore('#') ?: return null
+        if (!Regex("""(?i)[?&]searchid=""").containsMatchIn(raw)) return null
+        val url = if (raw.startsWith("?")) "search.php$raw" else raw
+        if (page <= 1) return url
+        val param = Regex("""(?i)([?&])page=\d+(?=&|$)""")
+        return if (param.containsMatchIn(url)) param.replace(url, "$1page=$page") else "$url&page=$page"
+    }
+
+    fun parseMyRecordsPage(html: String, page: Int, threads: Boolean): SearchPageData {
+        val doc = Jsoup.parse(html)
+        val records = parseUserThreadRecords(doc).map {
+            SearchResultItem(tid = it.tid, title = it.title, forumName = it.forumName, lastPostTime = it.postTime)
+        }
+        val item = if (threads) "threads" else "posts"
+        val notice = doc.selectFirst("div.box.message p, div.alert_info, div.alert_error")?.text()
+        return topicPage(doc, item, records, page, notice, "my.php?item=$item")
+    }
+
+    private fun topicPage(
+        doc: Document, keyword: String, rows: List<SearchResultItem>, current: Int,
+        notice: String?, resultUrl: String
+    ): SearchPageData {
+        val param = Regex("""(?i)([?&])page=(\d+)(?=&|$)""")
+        val own = resultUrl.startsWith("my.php?item=")
+        val links = doc.select(".pages a[href], .pagination a[href], .pg a[href], a[rel=next], a[rel=prev]")
+            .map { it.attr("href").trim().substringBefore('#') }
+            .filter { href ->
+                val path = href.substringBefore('?').substringAfterLast('/').substringBefore('.')
+                (path.isEmpty() || path == (if (own) "my" else "search")) && param.containsMatchIn(href)
+            }
+        val last = links.mapNotNull { param.find(it)?.groupValues?.get(2)?.toIntOrNull() }.maxOrNull() ?: current
+        // A bare ?page= link must retain the original searchid or my.php item.
+        val base = links.firstOrNull { it.contains("searchid=", true) || it.contains("item=") }
+            ?: resultUrl
+        val template = base.substringBefore('#').let { url ->
+            val absolute = resolveUrl(if (url.startsWith("?")) "search.php$url" else url)
+            if (param.containsMatchIn(absolute)) param.replace(absolute, "$1page={page}")
+            else absolute + (if ('?' in absolute) "&" else "?") + "page={page}"
+        }
+        val hasNext = last > current || (links.isEmpty() && rows.size == 30)
+        return SearchPageData(
+            keyword = keyword, results = rows, currentPage = current,
+            totalPages = maxOf(current, last),
+            nextPageUrl = if (hasNext) template.replace("{page}", (current + 1).toString()) else null,
+            pageUrlTemplate = template, noticeMessage = notice
         )
     }
 
@@ -2156,8 +2329,9 @@ class VefansHtmlParser(
         )
     }
 
-    fun parseUserThreadRecords(html: String): List<UserThreadRecord> {
-        val doc = Jsoup.parse(html)
+    fun parseUserThreadRecords(html: String) = parseUserThreadRecords(Jsoup.parse(html))
+
+    private fun parseUserThreadRecords(doc: Document): List<UserThreadRecord> {
         return doc.select("table tr").mapNotNull { row ->
             val link = row.selectFirst("a[href*=viewthread]") ?: return@mapNotNull null
             val tid = extractTid(link.attr("href")) ?: return@mapNotNull null

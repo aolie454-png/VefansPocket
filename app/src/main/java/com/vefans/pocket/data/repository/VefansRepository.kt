@@ -28,6 +28,7 @@ import com.vefans.pocket.data.model.PmItem
 import com.vefans.pocket.data.model.PortalData
 import com.vefans.pocket.data.model.ProfileEditData
 import com.vefans.pocket.data.model.PostContentBlock
+import com.vefans.pocket.data.model.PostRatingItem
 import com.vefans.pocket.data.model.RateFormState
 import com.vefans.pocket.data.model.SearchPageData
 import com.vefans.pocket.data.model.ThreadDetailData
@@ -415,14 +416,16 @@ class VefansRepository(
         threadCache.snapshot().keys.filter { it.startsWith("$tid:") }.forEach { threadCache.remove(it) }
     }
 
-    private suspend fun getHtml(pathOrUrl: String): String = withContext(Dispatchers.IO) {
+    private suspend fun getHtml(pathOrUrl: String): String = getPage(pathOrUrl).first
+
+    private suspend fun getPage(pathOrUrl: String): Pair<String, String> = withContext(Dispatchers.IO) {
         val url = mirrorManager.buildUrl(pathOrUrl)
         val req = Request.Builder().url(url).get().build()
         httpClient.okHttpClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
                 throw IOException("HTTP ${resp.code}: ${resp.message}")
             }
-            resp.body?.string().orEmpty()
+            resp.body?.string().orEmpty() to resp.request.url.toString()
         }
     }
 
@@ -822,6 +825,31 @@ class VefansRepository(
         ActionResult.Success(data)
     }.getOrElse { ActionResult.Error(it.message ?: "加载帖子失败", it) }
 
+    suspend fun loadRatingRecords(tid: String, pid: String): ActionResult<List<PostRatingItem>> = runCatching {
+        val generation = sessionGeneration
+        val rows = mutableListOf<PostRatingItem>()
+        val seen = mutableSetOf<List<PostRatingItem>>()
+        var page = 1
+        var last = 1
+        while (page <= last) {
+            checkAccount(generation)
+            val suffix = if (page == 1) "" else "&page=$page"
+            val html = getHtml("misc.php?action=viewratings&tid=$tid&pid=$pid$suffix")
+            val part = withContext(Dispatchers.Default) { parser.ratingPage(html, page) }
+            check(seen.add(part.entries) && part.entries.isNotEmpty()) {
+                "未获取到完整评分记录，请稍后重试"
+            }
+            rows.addAll(part.entries)
+            last = maxOf(last, part.lastPage)
+            page++
+        }
+        checkAccount(generation)
+        ActionResult.Success(rows.toList())
+    }.getOrElse {
+        if (it is kotlinx.coroutines.CancellationException) throw it
+        ActionResult.Error(it.message ?: "加载评分记录失败", it)
+    }
+
     suspend fun searchThreads(keyword: String, page: Int = 1, nextPageUrl: String? = null): ActionResult<SearchPageData> =
         runCatching {
             var html = if (!nextPageUrl.isNullOrBlank()) {
@@ -1123,10 +1151,21 @@ class VefansRepository(
     ): ActionResult<SearchPageData> = runCatching {
         val cleanUid = uid?.trim().orEmpty()
         val cleanName = username.trim()
+        val generation = sessionGeneration
+        var resultUrl: String? = null
+        suspend fun resultPage(url: String): String {
+            val search = mirrorManager.buildUrl(url).toHttpUrlOrNull()
+            require(search != null && mirrorManager.isMirrorHost(search.host) &&
+                search.pathSegments.last() in setOf("search.php", "search.html")) { "个人主题分页链接无效" }
+            val (body, finalUrl) = getPage(search.toString())
+            checkAccount(generation)
+            resultUrl = finalUrl
+            return body
+        }
         var html = if (!nextPageUrl.isNullOrBlank()) {
-            getHtml(nextPageUrl)
+            resultPage(nextPageUrl)
         } else if (cleanUid.isNotBlank()) {
-            getHtml("search.php?srchuid=$cleanUid&srchfid=all&srchfrom=0&searchsubmit=yes")
+            resultPage("search.php?srchuid=$cleanUid&srchfid=all&srchfrom=0&searchsubmit=yes")
         } else if (cleanName.isNotBlank()) {
             val formHash = _cachedFormHash.value?.takeIf { it.isNotBlank() } ?: run {
                 val searchHtml = getHtml("search.php")
@@ -1153,35 +1192,19 @@ class VefansRepository(
             return ActionResult.Error("缺少用户信息，无法搜索个人主题")
         }
 
-        val metaRefreshUrl = Regex(
-            """<meta[^>]*http-equiv=["']?refresh["']?[^>]*content=["'][^"']*url=([^"'\s>]+)["']""",
-            RegexOption.IGNORE_CASE
-        ).find(html)?.groupValues?.getOrNull(1)?.replace("&amp;", "&")?.trim()
-        if (!metaRefreshUrl.isNullOrBlank() && metaRefreshUrl.contains("searchid=", ignoreCase = true)) {
-            html = getHtml(metaRefreshUrl)
-        }
-
-        val parsed = parser.parseSearchResults(html, cleanName.ifBlank { "UID:$cleanUid" }, page)
-        if (parsed.results.isEmpty()) {
-            val boxMsg = Jsoup.parse(html)
-                .selectFirst("div.box.message p, div.alert_error, div.alert_info")
-                ?.text()?.trim()
-            if (!boxMsg.isNullOrBlank()) {
-                return ActionResult.Success(parsed.copy(noticeMessage = boxMsg))
-            }
-        }
+        parser.authorSearchRedirect(html, page)?.let { html = resultPage(it) }
+        checkAccount(generation)
+        val parsed = parser.parseSearchResults(html, cleanName.ifBlank { "UID:$cleanUid" }, page, resultUrl ?: "search.php")
         ActionResult.Success(parsed)
     }.getOrElse { ActionResult.Error(it.message ?: "搜索该用户主题失败", it) }
 
-    suspend fun loadMyThreads(): ActionResult<List<UserThreadRecord>> = runCatching {
-        val html = getHtml("my.php?item=threads")
-        ActionResult.Success(parser.parseUserThreadRecords(html))
-    }.getOrElse { ActionResult.Error(it.message ?: "加载我的主题失败", it) }
-
-    suspend fun loadMyReplies(): ActionResult<List<UserThreadRecord>> = runCatching {
-        val html = getHtml("my.php?item=posts")
-        ActionResult.Success(parser.parseUserThreadRecords(html))
-    }.getOrElse { ActionResult.Error(it.message ?: "加载我的回复失败", it) }
+    suspend fun loadMyRecords(threads: Boolean, page: Int): ActionResult<SearchPageData> = runCatching {
+        val generation = sessionGeneration
+        val item = if (threads) "threads" else "posts"
+        val html = getHtml("my.php?item=$item&page=$page")
+        checkAccount(generation)
+        ActionResult.Success(parser.parseMyRecordsPage(html, page, threads))
+    }.getOrElse { ActionResult.Error(it.message ?: "加载记录失败", it) }
 
     suspend fun fetchRateForm(tid: String, pid: String): ActionResult<RateFormState> = runCatching {
         val raw = getHtml("misc.php?action=rate&tid=$tid&pid=$pid&inajax=1")

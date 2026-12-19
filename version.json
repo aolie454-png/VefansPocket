@@ -1,14 +1,14 @@
 {
-  "tag_name": "v1.1.1",
-  "name": "v1.1.1",
-  "published_at": "2026-12-16T01:11:33Z",
-  "html_url": "https://github.com/aolie454-png/VefansPocket/releases/tag/v1.1.1",
-  "body": "## 回帖功能修复\n\n- 修复部分回复已成功发表，但客户端仍提示无法确认提交结果的问题。\n- 修复回帖后当前页面未自动刷新、回复可见内容未及时更新的问题。\n- 优化回帖结果校验。论坛未返回明确提示时，客户端将核对原帖新增楼层的作者及正文。若仍无法确认，将保留草稿并刷新当前页面，不自动重复提交。",
+  "tag_name": "v1.1.2",
+  "name": "v1.1.2",
+  "published_at": "2026-12-19T10:00:33Z",
+  "html_url": "https://github.com/aolie454-png/VefansPocket/releases/tag/v1.1.2",
+  "body": "## 主题与回复\n\n- 修复「我的主题」「我的回复」及个人资料页「搜索主题」缺少翻页入口的问题。论坛未提供总页数时，满 30 条的列表可继续加载下一页。\n- 修复个人主题搜索跳转后可能返回第一页的问题。翻页失败时保留当前列表和浏览位置。\n\n## 板块浏览\n\n- 在板块首页的置顶主题上方新增「版规与发帖须知」，默认收起，点击可查看正文、图片及链接。\n- 修复部分版规误显示网页排序按钮、板块简介误显示快捷入口文字的问题。\n\n## 评分记录\n\n- 保留楼层内的评分列表，点击评分标题可加载完整记录，点击评分用户的头像或名称可查看个人资料。\n- 修复含小数的评分未计入汇总的问题。",
   "assets": [
     {
-      "name": "VefansPocket-v1.1.1-release.apk",
-      "size": 15301041,
-      "browser_download_url": "https://github.com/aolie454-png/VefansPocket/releases/download/v1.1.1/VefansPocket-v1.1.1-release.apk"
+      "name": "VefansPocket-v1.1.2-release.apk",
+      "size": 15317425,
+      "browser_download_url": "https://github.com/aolie454-png/VefansPocket/releases/download/v1.1.2/VefansPocket-v1.1.2-release.apk"
     }
   ]
 }

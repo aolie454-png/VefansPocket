@@ -1,5 +1,7 @@
 package com.vefans.pocket.ui.screens.forum
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -59,6 +61,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
@@ -94,6 +97,7 @@ private enum class ForumSortOrder(val apiValue: String, val label: String) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ForumScreen(
+    onOpenForumLink: (String) -> Boolean,
     fid: String,
     initialName: String,
     repository: VefansRepository,
@@ -104,6 +108,7 @@ fun ForumScreen(
 ) {
     val colors = VefansTheme.colors
     val dimens = VefansTheme.dimens
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val avatarCache by repository.avatarCache.collectAsState()
@@ -244,6 +249,14 @@ fun ForumScreen(
         initialName
     } else {
         data?.forumName?.takeIf { it.isNotBlank() } ?: initialName.ifBlank { "板块" }
+    }
+
+    fun handleRuleLinkClick(url: String) {
+        val uri = Uri.parse(url)
+        if (uri.scheme !in listOf("http", "https")) return
+        if (!onOpenForumLink(url)) runCatching {
+            context.startActivity(Intent(Intent.ACTION_VIEW, uri))
+        }
     }
 
     Scaffold(
@@ -562,6 +575,12 @@ fun ForumScreen(
                                     }
                                 }
                                 VefansHairline()
+                            }
+
+                            if (forum.currentPage == 1 && forum.rules.isNotEmpty()) {
+                                item(key = "board_rules_${forum.fid}") {
+                                    BoardRules(forum.rules, ::handleRuleLinkClick)
+                                }
                             }
 
                             if (forum.threads.isEmpty()) {
