@@ -1355,7 +1355,7 @@ class VefansRepository(
         }
     }.getOrElse { ActionResult.Error(it.message ?: "保存修改失败", it) }
 
-    class UnconfirmedReply : Exception()
+    class UnconfirmedReply(val checkedPage: ThreadDetailData?) : Exception()
 
     suspend fun postReply(
         fid: String,
@@ -1462,10 +1462,14 @@ class VefansRepository(
         if (error != null && !error.startsWith(Submission.REPLY.unknown)) return ActionResult.Error(error)
         invalidateThreadCache(tid)
         if (error != null) {
-            val tail = fresh(before?.currentPage ?: 1)
-            fun matches(page: ThreadDetailData?) = confirmsNewReply(before, page, account, finalMessage)
-            if (!matches(tail) && !(tail != null && tail.totalPages > tail.currentPage && matches(fresh(tail.totalPages)))) {
-                return ActionResult.Error(Submission.REPLY.unknown, UnconfirmedReply())
+            val smileys = smileyPackCache.values.flatMap { it.items }
+            var checkedPage: ThreadDetailData? = null
+            val confirmed = verifyNewReply(before, account, finalMessage, smileys) { page ->
+                checkAccount(generation)
+                fresh(page)?.also { checkedPage = it }
+            }
+            if (!confirmed) {
+                return ActionResult.Error(Submission.REPLY.unknown, UnconfirmedReply(checkedPage))
             }
             invalidateThreadCache(tid)
         }
@@ -1474,10 +1478,13 @@ class VefansRepository(
         val successText = if (Submission.moderated(msg)) {
             "回复已提交，等待版主审核"
         } else {
-            "回复已发表" + attachmentNotice(respDoc, tid, pendingFiles, false)
+            attachmentNotice(respDoc, tid, pendingFiles, false).removePrefix("，")
         }
         ActionResult.Success(successText)
-    }.getOrElse { ActionResult.Error(it.message ?: "回复发送失败", it) }
+    }.getOrElse {
+        if (it is kotlinx.coroutines.CancellationException) throw it
+        ActionResult.Error(it.message ?: "回复发送失败", it)
+    }
 
     // A post receipt alone cannot confirm that Discuz accepted its files.
     private suspend fun attachmentNotice(

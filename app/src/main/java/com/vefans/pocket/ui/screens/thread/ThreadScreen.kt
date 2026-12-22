@@ -576,7 +576,7 @@ fun ThreadScreen(
                         }
 
                         // Real Forum Smiley Picker (本地表情 / QQ表情 / 皮揣子猫 / 悠嘻猴)
-                        if (showSmileyBar) {
+                        if (showSmileyBar && !isSendingReply) {
                             ForumSmileyPicker(
                                 repository = repository,
                                 onSelectSmiley = { code ->
@@ -595,6 +595,7 @@ fun ThreadScreen(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             IconButton(
+                                enabled = !isSendingReply,
                                 onClick = { showSmileyBar = !showSmileyBar },
                                 modifier = Modifier.size(36.dp)
                             ) {
@@ -660,41 +661,49 @@ fun ThreadScreen(
                                         onOpenLogin()
                                         return@IconButton
                                     }
+                                    if (isSendingReply) return@IconButton
                                     val fid = data?.fid.orEmpty()
+                                    val sentText = replyText
+                                    val sentFiles = pendingReplyFiles.toList()
+                                    val quote = quotingPost
+                                    val reply = replyingPost
+                                    isSendingReply = true
                                     scope.launch {
-                                        isSendingReply = true
-                                        val excerpt = quotingPost?.blocks
+                                        val excerpt = quote?.blocks
                                             ?.filterIsInstance<PostContentBlock.RichParagraph>()
                                             ?.firstOrNull()?.plainText
-                                        when (val res = repository.postReply(
-                                            fid = fid,
-                                            tid = tid,
-                                            message = replyText,
-                                            quotePid = quotingPost?.pid,
-                                            quoteAuthor = quotingPost?.author,
-                                            quoteTime = quotingPost?.postTime,
-                                            quoteExcerpt = excerpt,
-                                            replyTargetFloor = replyingPost?.floorNumber,
-                                            replyTargetAuthor = replyingPost?.author,
-                                            pendingFiles = pendingReplyFiles.toList()
-                                        )) {
-                                            is ActionResult.Success -> {
-                                                quotingPost = null
-                                                replyingPost = null
-                                                showSmileyBar = false
-                                                draft.clear()
-                                                Toast.makeText(context, res.data, Toast.LENGTH_LONG).show()
-                                                // Auto-refresh current page (unlocks 回复可见 on page 1!)
-                                                load(currentPage, authorOnly, scrollTop = false, forceRefresh = true)
-                                            }
-                                            is ActionResult.Error -> {
-                                                Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
-                                                if (res.cause is VefansRepository.UnconfirmedReply) {
+                                        try {
+                                            when (val res = repository.postReply(
+                                                fid = fid,
+                                                tid = tid,
+                                                message = sentText,
+                                                quotePid = quote?.pid,
+                                                quoteAuthor = quote?.author,
+                                                quoteTime = quote?.postTime,
+                                                quoteExcerpt = excerpt,
+                                                replyTargetFloor = reply?.floorNumber,
+                                                replyTargetAuthor = reply?.author,
+                                                pendingFiles = sentFiles
+                                            )) {
+                                                is ActionResult.Success -> {
+                                                    if (quotingPost == quote) quotingPost = null
+                                                    if (replyingPost == reply) replyingPost = null
+                                                    showSmileyBar = false
+                                                    if (draft.body == sentText && draft.files.toList() == sentFiles) draft.clear()
+                                                    if (res.data.isNotBlank()) Toast.makeText(context, res.data, Toast.LENGTH_LONG).show()
+                                                    // Auto-refresh current page (unlocks 回复可见 on page 1!)
                                                     load(currentPage, authorOnly, scrollTop = false, forceRefresh = true)
                                                 }
+                                                is ActionResult.Error -> {
+                                                    Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
+                                                    // Reuse the page that was actually checked, not an extra unverified reload.
+                                                    val checked = (res.cause as? VefansRepository.UnconfirmedReply)?.checkedPage
+                                                    if (!authorOnly && checked?.currentPage == currentPage) data = checked
+                                                }
                                             }
+                                        } finally {
+                                            isSendingReply = false
                                         }
-                                        isSendingReply = false
                                     }
                                 }
                             ) {

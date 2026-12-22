@@ -1,6 +1,9 @@
 package com.vefans.pocket
 
 import com.vefans.pocket.data.model.AuthSession
+import com.vefans.pocket.data.model.ForumSmileyItem
+import com.vefans.pocket.data.repository.verifyNewReply
+import kotlinx.coroutines.runBlocking
 import com.vefans.pocket.data.parser.VefansHtmlParser
 import com.vefans.pocket.data.repository.Submission
 import com.vefans.pocket.data.repository.confirmsNewReply
@@ -38,5 +41,48 @@ class ReplyConfirmationTest {
         assertNull(Submission.REPLY.error("<div class='alert_success'>您的回覆已成功發表</div>"))
         assertEquals("字数不足", Submission.REPLY.error("<div class='alert_error'>字数不足</div>"))
         assertNotNull(Submission.REPLY.error("<div class='box message'><p>正在转入</p></div>"))
+    }
+
+    @Test fun delayedFloorAfterStaleAndUnavailablePageIsConfirmed() = runBlocking {
+        val waits = mutableListOf<Long>()
+        var reads = 0
+        val confirmed = verifyNewReply(before, account, "感谢分享", emptyList(), { waits.add(it) }) {
+            assertEquals(1, it)
+            when (++reads) {
+                1 -> before
+                2 -> null
+                else -> parser.parseThread(row(101), "9", 1)
+            }
+        }
+        assertTrue(confirmed)
+        assertEquals(3, reads)
+        assertEquals(listOf(600L, 1500L), waits)
+    }
+
+    @Test fun newLastPageIsCheckedWithoutFurtherRetries() = runBlocking {
+        val reads = mutableListOf<Int>()
+        val confirmed = verifyNewReply(before, account, "感谢分享", emptyList(), { fail("unexpected retry") }) { page ->
+            reads.add(page)
+            if (page == 1) before.copy(totalPages = 2) else parser.parseThread(row(101), "9", 2)
+        }
+        assertTrue(confirmed)
+        assertEquals(listOf(1, 2), reads)
+    }
+
+    @Test fun repeatedOldFloorNeverClearsDraftAsSuccess() = runBlocking {
+        var reads = 0
+        assertFalse(verifyNewReply(before, account, "感谢分享", emptyList(), {}) { reads++; before })
+        assertEquals(3, reads)
+        assertFalse(verifyNewReply(null, account, "感谢分享", emptyList(), {}) { error("no baseline") })
+    }
+
+    @Test fun renderedSmileyMatchesOnlyTheOriginalCodeAcrossMirrors() {
+        val img = """<img src="images/smilies/general/az.jpg" smilieid="491" border="0" alt="" />"""
+        val after = parser.parseThread(row(101, text = "感谢分享$img"), "9", 1)
+        val codes = listOf(ForumSmileyItem(":az:", "https://bbs.vefans.com/images/smilies/general/az.jpg"))
+        assertTrue(confirmsNewReply(before, after, account, "感谢分享 :az:", codes))
+        assertFalse(confirmsNewReply(before, after, account, "感谢分享 :other:", codes))
+        assertFalse(confirmsNewReply(before, after, account, "感谢分享", codes))
+        assertTrue(confirmsNewReply(before, parser.parseThread(row(101, text = img), "9", 1), account, ":az:", codes))
     }
 }
