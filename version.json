@@ -1,14 +1,14 @@
 {
-  "tag_name": "v1.1.2",
-  "name": "v1.1.2",
-  "published_at": "2026-12-19T10:00:33Z",
-  "html_url": "https://github.com/aolie454-png/VefansPocket/releases/tag/v1.1.2",
-  "body": "## 主题与回复\n\n- 修复「我的主题」「我的回复」及个人资料页「搜索主题」缺少翻页入口的问题。论坛未提供总页数时，满 30 条的列表可继续加载下一页。\n- 修复个人主题搜索跳转后可能返回第一页的问题。翻页失败时保留当前列表和浏览位置。\n\n## 板块浏览\n\n- 在板块首页的置顶主题上方新增「版规与发帖须知」，默认收起，点击可查看正文、图片及链接。\n- 修复部分版规误显示网页排序按钮、板块简介误显示快捷入口文字的问题。\n\n## 评分记录\n\n- 保留楼层内的评分列表，点击评分标题可加载完整记录，点击评分用户的头像或名称可查看个人资料。\n- 修复含小数的评分未计入汇总的问题。",
+  "tag_name": "v1.2",
+  "name": "掌上Vefans v1.2",
+  "published_at": "2026-12-22T07:56:53Z",
+  "html_url": "https://github.com/aolie454-png/VefansPocket/releases/tag/v1.2",
+  "body": "## 论坛投票\n\n- 支持发布投票主题、参与单选或多选投票。可设置每人最多可选项数及投票期限，具体以板块和账号权限为准。\n- 投票帖显示发起人信息、剩余时间、投票规则及参与人数。提交前可核对已选项，提交后自动刷新并显示论坛公开的票数和占比。\n- 截图大赛、摄影大赛等主题支持在选项下方展示对应作品，点击图片可放大查看。编号缺失或重复时，图片保留在正文中。\n\n## 个人主题\n\n- 修复「我的主题」仅显示部分发帖记录的问题。改用论坛作者搜索获取主题列表，翻页时保留搜索条件和排序方式。\n- 修复部分搜索结果页码不完整时，客户端提前停止翻页的问题。",
   "assets": [
     {
-      "name": "VefansPocket-v1.1.2-release.apk",
-      "size": 15317425,
-      "browser_download_url": "https://github.com/aolie454-png/VefansPocket/releases/download/v1.1.2/VefansPocket-v1.1.2-release.apk"
+      "name": "VefansPocket-v1.2-release.apk",
+      "size": 15333809,
+      "browser_download_url": "https://github.com/aolie454-png/VefansPocket/releases/download/v1.2/VefansPocket-v1.2-release.apk"
     }
   ]
 }

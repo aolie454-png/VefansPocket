@@ -22,6 +22,7 @@ import com.vefans.pocket.data.model.ForumPageData
 import com.vefans.pocket.data.model.ForumSmileyPack
 import com.vefans.pocket.data.model.LoginFormState
 import com.vefans.pocket.data.model.NewThreadFormMeta
+import com.vefans.pocket.data.model.PollDraft
 import com.vefans.pocket.data.model.PendingUploadFile
 import com.vefans.pocket.data.model.PmConversation
 import com.vefans.pocket.data.model.PmItem
@@ -450,11 +451,13 @@ class VefansRepository(
     private suspend fun postForm(
         pathOrUrl: String,
         fields: Map<String, String>,
-        refererPath: String? = null
+        refererPath: String? = null,
+        extraFields: List<Pair<String, String>> = emptyList()
     ): String = withContext(Dispatchers.IO) {
         val url = mirrorManager.buildUrl(pathOrUrl)
         val bodyBuilder = FormBody.Builder(Charsets.UTF_8)
         fields.forEach { (k, v) -> bodyBuilder.add(k, v) }
+        extraFields.forEach { (k, v) -> bodyBuilder.add(k, v) }
         val reqBuilder = Request.Builder().url(url).post(bodyBuilder.build())
         if (!refererPath.isNullOrBlank()) {
             reqBuilder.header("Referer", mirrorManager.buildUrl(refererPath))
@@ -565,12 +568,14 @@ class VefansRepository(
         pathOrUrl: String,
         fields: Map<String, String>,
         files: List<PendingUploadFile>,
-        refererPath: String? = null
+        refererPath: String? = null,
+        extraFields: List<Pair<String, String>> = emptyList()
     ): String = withContext(Dispatchers.IO) {
         val url = mirrorManager.buildUrl(pathOrUrl)
         if (files.any { !it.localFile.isFile || it.localFile.length() == 0L }) throw IOException("附件已失效，请重新选择")
         val mp = MultipartBody.Builder().setType(MultipartBody.FORM)
         fields.forEach { (k, v) -> mp.addFormDataPart(k, v) }
+        extraFields.forEach { (k, v) -> mp.addFormDataPart(k, v) }
         files.forEachIndexed { idx, file ->
             val localId = (idx + 1).toString()
             mp.addFormDataPart("localid[]", localId)
@@ -824,6 +829,35 @@ class VefansRepository(
         data.formHash?.let { _cachedFormHash.value = it }
         ActionResult.Success(data)
     }.getOrElse { ActionResult.Error(it.message ?: "加载帖子失败", it) }
+
+    suspend fun vote(thread: ThreadDetailData, selected: Set<String>): ActionResult<Unit> = runCatching {
+        val generation = sessionGeneration
+        check(_session.value != null) { "请先登录" }
+        val poll = requireNotNull(thread.poll) { "未找到投票" }
+        val tid = thread.tid
+        val fid = thread.fid
+        require(tid.toLongOrNull() != null && fid.toLongOrNull() != null) { "投票地址无效，请刷新" }
+        val answers = poll.answers(selected)
+        checkAccount(generation)
+        invalidateThreadCache(tid)
+        val html = postForm(
+            "misc.php?action=votepoll&fid=$fid&tid=$tid",
+            mapOf("formhash" to poll.formHash, "pollsubmit" to poll.submitValue),
+            refererPath = "viewthread.php?tid=$tid",
+            extraFields = answers
+        )
+        checkAccount(generation)
+        val msg = Jsoup.parse(html).selectFirst("div.box.message p, #messagetext, .alert_error, .alert_right, .alert_info")
+            ?.text()?.trim().orEmpty()
+        if (Regex("""投票成功|投票已(?:经|經)?(?:成功|提交|记录|記錄)|感[谢謝]您?的?投票""").containsMatchIn(msg)) {
+            ActionResult.Success(Unit)
+        } else {
+            ActionResult.Error(msg.take(180).ifBlank { "未能确认投票结果，请查看刷新后的投票状态" })
+        }
+    }.getOrElse {
+        if (it is kotlinx.coroutines.CancellationException) throw it
+        ActionResult.Error(if (it is IOException) "未能确认投票结果，请刷新查看" else it.message ?: "投票失败", it)
+    }
 
     suspend fun loadRatingRecords(tid: String, pid: String): ActionResult<List<PostRatingItem>> = runCatching {
         val generation = sessionGeneration
@@ -1474,15 +1508,20 @@ class VefansRepository(
         }.getOrDefault(unknown)
     }
 
-    suspend fun fetchNewThreadForm(fid: String): ActionResult<NewThreadFormMeta> = runCatching {
-        val html = getHtml("post.php?action=newthread&fid=$fid")
+    suspend fun fetchNewThreadForm(fid: String, poll: Boolean = false): ActionResult<NewThreadFormMeta> = runCatching {
+        val generation = sessionGeneration
+        val html = getHtml("post.php?action=newthread&fid=$fid" + if (poll) "&special=1" else "")
+        checkAccount(generation)
         val doc = Jsoup.parse(html)
         val hasForm = doc.selectFirst("form#postform, form[action*=newthread]") != null
         if (!hasForm) {
             val err = doc.selectFirst("div.box.message p, div.alert_error")?.text()?.trim()
             return ActionResult.Error(err ?: "当前账号无权在该板块发帖，请先登录")
         }
-        val meta = parser.parseNewThreadFormMeta(html, fid)
+        val meta = parser.parseNewThreadFormMeta(html, fid, poll)
+        if (poll && (meta.pollFields == null || meta.formHash.isBlank())) {
+            return ActionResult.Error("当前板块或账号未开放投票发帖，或论坛未返回投票表单")
+        }
         if (meta.formHash.isNotBlank()) _cachedFormHash.value = meta.formHash
         ActionResult.Success(meta)
     }.getOrElse { ActionResult.Error(it.message ?: "加载发帖表单失败", it) }
@@ -1493,8 +1532,20 @@ class VefansRepository(
         message: String,
         typeId: String?,
         attachmentIds: List<String> = emptyList(),
-        pendingFiles: List<PendingUploadFile> = emptyList()
+        pendingFiles: List<PendingUploadFile> = emptyList(),
+        poll: PollDraft? = null
     ): ActionResult<String?> = runCatching {
+        require((poll != null) == (meta.pollFields != null)) { "请重新加载发帖表单" }
+        val extra = poll?.let { requireNotNull(meta.pollFields).encode(it) }.orEmpty()
+        val referer = "post.php?action=newthread&fid=${meta.fid}" + if (poll != null) "&special=1" else ""
+        val target = if (poll == null) meta.actionUrl else {
+            val url = mirrorManager.buildUrl(meta.actionUrl).toHttpUrlOrNull()
+            require(url != null && mirrorManager.isMirrorHost(url.host) &&
+                url.pathSegments.last() in setOf("post.php", "post.html") &&
+                url.queryParameter("action") == "newthread" &&
+                (url.queryParameter("fid") ?: meta.fid) == meta.fid) { "投票表单地址无效" }
+            url.newBuilder().setQueryParameter("special", "1").build().toString()
+        }
         if (pendingFiles.size > 9) return ActionResult.Error("最多添加 9 个附件")
         val trimmedMsg = message.trim()
         val body = buildString {
@@ -1528,13 +1579,10 @@ class VefansRepository(
 
         val respHtml = if (pendingFiles.isNotEmpty()) {
             postMultipartPostForm(
-                meta.actionUrl,
-                fields,
-                pendingFiles,
-                refererPath = "post.php?action=newthread&fid=${meta.fid}"
+                target, fields, pendingFiles, refererPath = referer, extraFields = extra
             )
         } else {
-            postForm(meta.actionUrl, fields, refererPath = "post.php?action=newthread&fid=${meta.fid}")
+            postForm(target, fields, refererPath = referer, extraFields = extra)
         }
         val doc = Jsoup.parse(respHtml)
         Submission.TOPIC.error(respHtml)?.let { return ActionResult.Error(it) }

@@ -138,7 +138,8 @@ data class ThreadSummary(
     val titleColorHex: String? = null,
     val titleBold: Boolean = false,
     val titleItalic: Boolean = false,
-    val titleUnderline: Boolean = false
+    val titleUnderline: Boolean = false,
+    val isPoll: Boolean = false
 )
 
 data class ThreadDetailData(
@@ -154,6 +155,7 @@ data class ThreadDetailData(
     val formHash: String? = null,
     val quickReplyAction: String? = null,
     val replyNotice: String? = null,
+    val poll: ThreadPoll? = null,
     val accessDeniedMessage: String? = null
 )
 
@@ -441,7 +443,8 @@ data class NewThreadFormMeta(
     val canUploadAttach: Boolean = true,
     val postTime: String = "",
     val uid: String = "",
-    val hash: String = ""
+    val hash: String = "",
+    val pollFields: PollFields? = null
 )
 
 data class ForumSmileyItem(

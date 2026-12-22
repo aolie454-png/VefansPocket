@@ -98,7 +98,9 @@ fun CreateThreadScreen(
     var isPublishing by remember { mutableStateOf(false) }
     val pendingFiles = draft.files
 
-    LaunchedEffect(fid, isLoggedIn) {
+    var retry by remember { mutableStateOf(0) }
+    LaunchedEffect(fid, isLoggedIn, draft, draft.pollEnabled, retry) {
+        formMeta = null
         if (!isLoggedIn) {
             isLoading = false
             loadError = "发表新主题需要先登录模载账号"
@@ -106,7 +108,7 @@ fun CreateThreadScreen(
         }
         isLoading = true
         loadError = null
-        when (val res = repository.fetchNewThreadForm(fid)) {
+        when (val res = repository.fetchNewThreadForm(fid, draft.pollEnabled)) {
             is ActionResult.Success -> {
                 formMeta = res.data
                 if (res.data.typeOptions.none { it.typeId == selectedTypeId }) selectedTypeId = res.data.typeOptions.firstOrNull()?.typeId
@@ -135,17 +137,20 @@ fun CreateThreadScreen(
             subtitle = (formMeta?.forumName ?: initialForumName).removeSurrounding("「", "」"),
             onBack = onBack,
             actions = {
-                if (formMeta != null) {
+                if (formMeta != null && !isLoading && (formMeta?.pollFields != null) == draft.pollEnabled) {
                     VefansPrimaryButton(
                         text = "发布",
                         loading = isPublishing,
                         enabled = subject.isNotBlank() && body.isNotBlank() && !isPublishing && !isUploading,
                         onClick = {
                             val meta = formMeta ?: return@VefansPrimaryButton
+                            val poll = draft.poll.takeIf { draft.pollEnabled }
+                            if ((meta.pollFields != null) != (poll != null) || isPublishing) return@VefansPrimaryButton
+                            isPublishing = true
                             scope.launch {
-                                isPublishing = true
                                 when (val res = repository.createNewThread(
                                     meta = meta,
+                                    poll = poll,
                                     subject = subject,
                                     message = body,
                                     typeId = selectedTypeId,
@@ -173,21 +178,15 @@ fun CreateThreadScreen(
             isLoading -> LoadingStateView("正在准备发帖表单...")
             loadError != null -> ErrorStateView(
                 message = loadError!!,
-                onRetry = {
-                    if (!isLoggedIn) onOpenLogin() else {
-                        scope.launch {
-                            isLoading = true
-                            loadError = null
-                            when (val res = repository.fetchNewThreadForm(fid)) {
-                                is ActionResult.Success -> formMeta = res.data
-                                is ActionResult.Error -> loadError = res.message
-                            }
-                            isLoading = false
-                        }
-                    }
+                onRetry = { if (!isLoggedIn) onOpenLogin() else retry++ },
+                secondaryActionText = when {
+                    !isLoggedIn -> "去登录"
+                    draft.pollEnabled -> "返回普通主题"
+                    else -> null
                 },
-                secondaryActionText = if (!isLoggedIn) "去登录" else null,
-                onSecondaryAction = if (!isLoggedIn) onOpenLogin else null
+                onSecondaryAction = if (!isLoggedIn) onOpenLogin else if (draft.pollEnabled) {
+                    { draft.pollEnabled = false }
+                } else null
             )
             formMeta != null -> {
                 val meta = formMeta!!
@@ -198,6 +197,37 @@ fun CreateThreadScreen(
                         .padding(dimens.screenHorizontalPadding),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("发起投票", Modifier.weight(1f), color = colors.inkPrimary)
+                        androidx.compose.material3.Switch(
+                            checked = draft.pollEnabled, enabled = !isPublishing,
+                            onCheckedChange = { draft.pollEnabled = it }
+                        )
+                    }
+                    meta.pollFields?.let { fields ->
+                        val poll = draft.poll
+                        OutlinedTextField(
+                            value = poll.text, onValueChange = { draft.poll = draft.poll.copy(text = it) },
+                            label = { Text("投票选项，每行一项") },
+                            supportingText = {
+                                val count = poll.text.lineSequence().count { it.isNotBlank() }
+                                Text("已填写 $count 项，至少 2 项" + (fields.limit?.let { "，最多 $it 项" } ?: ""))
+                            },
+                            minLines = 3, enabled = !isPublishing, modifier = Modifier.fillMaxWidth()
+                        )
+                        val numbers = androidx.compose.foundation.text.KeyboardOptions(
+                            keyboardType = androidx.compose.ui.text.input.KeyboardType.Number)
+                        if (fields.hasMaxChoices) OutlinedTextField(
+                            value = poll.choices, onValueChange = { draft.poll = draft.poll.copy(choices = it.filter(Char::isDigit)) },
+                            label = { Text("每人最多可选（1 为单选）") },
+                            keyboardOptions = numbers, singleLine = true, enabled = !isPublishing, modifier = Modifier.fillMaxWidth()
+                        )
+                        if (fields.hasExpiration) OutlinedTextField(
+                            value = poll.days, onValueChange = { draft.poll = draft.poll.copy(days = it.filter(Char::isDigit)) },
+                            label = { Text("投票天数（0 为不限期）") },
+                            keyboardOptions = numbers, singleLine = true, enabled = !isPublishing, modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                     // Thread Type Selector
                     if (meta.typeOptions.isNotEmpty()) {
                         Text("主题分类", style = MaterialTheme.typography.labelMedium, color = colors.inkSecondary)

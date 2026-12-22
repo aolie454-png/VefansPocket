@@ -495,7 +495,8 @@ internal fun UserPublishedThreadsOverlay(
         isLoading = true
         errorMsg = null
         val previous = pageData
-        val res = if (ownThreads != null) repository.loadMyRecords(ownThreads, target)
+        // The forum's "my threads" page only lists a subset. Use author search for both profiles.
+        val res = if (ownThreads == false) repository.loadMyRecords(ownThreads, target)
             else repository.loadUserPublishedThreads(uid, username, target, targetUrl)
         when (res) {
             is ActionResult.Success -> {

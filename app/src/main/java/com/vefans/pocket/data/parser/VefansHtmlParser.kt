@@ -468,6 +468,9 @@ class VefansHtmlParser(
         // 3. Threads
         val threads = mutableListOf<ThreadSummary>()
         val threadBodies = doc.select("tbody[id^=stickthread_], tbody[id^=normalthread_]")
+        // Desktop and mobile rows may share a tid. Only the desktop row carries the poll icon.
+        val pollIds = threadBodies.filter { it.selectFirst("img[src*=pollsmall], td.icon img[alt=投票]") != null }
+            .map { it.id().substringAfter("_") }.toSet()
         for (tbody in threadBodies) {
             val idAttr = tbody.id()
             val isSticky = idAttr.startsWith("stickthread_")
@@ -531,6 +534,7 @@ class VefansHtmlParser(
 
             threads.add(
                 ThreadSummary(
+                    isPoll = tid in pollIds,
                     tid = tid,
                     title = title,
                     typeName = typeName,
@@ -759,7 +763,10 @@ class VefansHtmlParser(
         val formHash = extractFormHash(doc)
 
         val postTables = doc.select("table[id^=pid]")
-        if (postTables.isEmpty()) {
+        val poll = parseThreadPoll(doc, tid, resolveUrl) { message ->
+            buildList { parseMessageElement(message, tid, this) }
+        }
+        if (postTables.isEmpty() && poll == null) {
             val msg = doc.selectFirst("div.box.message p, div.alert_info, div.alert_error")?.text()?.trim()
             return ThreadDetailData(
                 tid = tid,
@@ -774,11 +781,12 @@ class VefansHtmlParser(
         val fid = extractFid(lastBoardLink?.attr("href")).orEmpty()
         val forumName = lastBoardLink?.text()?.trim().orEmpty()
 
-        val title = doc.selectFirst("div.postmessage h2, #nav h1, div.mainbox.viewthread h1")?.text()?.trim()
+        val title = (if (poll != null) doc.selectFirst(".pollthread h1") else null)?.text()
+            ?: doc.selectFirst("div.postmessage h2, #nav h1, div.mainbox.viewthread h1")?.text()?.trim()
             ?.takeIf { it.isNotBlank() }
             ?: doc.title().substringBefore(" - ").trim()
 
-        var threadAuthorUid: String? = null
+        var threadAuthorUid: String? = poll?.opener?.authorUid
         val posts = mutableListOf<PostItem>()
 
         for ((index, table) in postTables.withIndex()) {
@@ -789,7 +797,8 @@ class VefansHtmlParser(
             val authorLink = authorCell?.selectFirst("cite a[href*=space], cite a")
             val author = authorLink?.text()?.trim().orEmpty().ifBlank { "匿名" }
             val uid = extractUid(authorLink?.attr("href"))
-            if (currentPage == 1 && index == 0) {
+            val firstFloor = currentPage == 1 && index == 0 && poll == null
+            if (firstFloor) {
                 threadAuthorUid = uid
             }
 
@@ -847,7 +856,7 @@ class VefansHtmlParser(
             val postInfo = contentCell.selectFirst("div.postinfo")
             val floorStrong = postInfo?.selectFirst("strong")?.text()?.trim().orEmpty()
             val floorNum = Regex("""(\d+)""").find(floorStrong)?.groupValues?.getOrNull(1)?.toIntOrNull()
-                ?: ((currentPage - 1) * 15 + index + 1)
+                ?: ((currentPage - 1) * 15 + index + if (poll == null) 1 else 2)
             val floorLabel = floorStrong.ifBlank { "#$floorNum" }
 
             val postInfoText = postInfo?.text().orEmpty()
@@ -962,7 +971,8 @@ class VefansHtmlParser(
                     postTime = postTime,
                     lastEditInfo = lastEditInfo,
                     lastEditTime = lastEditTime,
-                    isAuthor = (uid != null && uid == threadAuthorUid) || (currentPage == 1 && index == 0),
+                    isAuthor = (uid != null && uid == threadAuthorUid) || firstFloor ||
+                        (threadAuthorUid == null && author == poll?.opener?.author),
                     blocks = blocks,
                     ratings = ratings,
                     hasRatingLink = contentCell.select("a[href*=viewratings]").any { link ->
@@ -992,6 +1002,7 @@ class VefansHtmlParser(
             authorUid = threadAuthorUid,
             posts = posts,
             formHash = formHash,
+            poll = poll,
             quickReplyAction = quickReplyAction
         )
     }
@@ -1995,10 +2006,17 @@ class VefansHtmlParser(
             if (param.containsMatchIn(absolute)) param.replace(absolute, "$1page={page}")
             else absolute + (if ('?' in absolute) "&" else "?") + "page={page}"
         }
-        val hasNext = last > current || (links.isEmpty() && rows.size == 30)
+        // Discuz may show only a window of page links. Use its result count on full author pages.
+        val count = if (!own && rows.size == 30) {
+            doc.select(".pages em, .pagination em").firstOrNull { em ->
+                em.closest("table tr") == null
+            }?.text()?.trim()?.replace(",", "")?.toIntOrNull()
+        } else null
+        val total = maxOf(current, last, count?.let { (it - 1) / 30 + 1 } ?: current)
+        val hasNext = total > current || (count == null && links.isEmpty() && rows.size == 30)
         return SearchPageData(
             keyword = keyword, results = rows, currentPage = current,
-            totalPages = maxOf(current, last),
+            totalPages = total,
             nextPageUrl = if (hasNext) template.replace("{page}", (current + 1).toString()) else null,
             pageUrlTemplate = template, noticeMessage = notice
         )
@@ -2495,7 +2513,7 @@ class VefansHtmlParser(
         return extractSpaceAvatarUrl(doc)
     }
 
-    fun parseNewThreadFormMeta(html: String, fid: String): NewThreadFormMeta {
+    fun parseNewThreadFormMeta(html: String, fid: String, poll: Boolean = false): NewThreadFormMeta {
         val doc = Jsoup.parse(html)
         val form = doc.selectFirst("form#postform, form[action*=post]")
         val formHash = form?.selectFirst("input[name=formhash]")?.attr("value") ?: extractFormHash(doc).orEmpty()
@@ -2512,6 +2530,7 @@ class VefansHtmlParser(
         val hash = form?.selectFirst("input[name=hash]")?.attr("value").orEmpty()
 
         return NewThreadFormMeta(
+            pollFields = if (poll && form != null) pollFields(form) else null,
             fid = fid,
             forumName = forumName,
             formHash = formHash,

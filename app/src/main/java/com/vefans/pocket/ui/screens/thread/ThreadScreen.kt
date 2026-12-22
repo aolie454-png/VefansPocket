@@ -230,7 +230,13 @@ fun ThreadScreen(
 
     var originalAuthor by remember(tid) { mutableStateOf(data?.authorUid) }
     var requestNumber by remember(tid) { mutableIntStateOf(0) }
-    fun load(targetPage: Int, onlyAuthor: Boolean, scrollTop: Boolean = true, forceRefresh: Boolean = false, locate: Boolean = false) {
+    var voteConfirmed by remember(tid, isLoggedIn) { mutableStateOf(false) }
+    var votePending by remember(tid, isLoggedIn) { mutableStateOf(false) }
+    var voteError by remember(tid) { mutableStateOf<String?>(null) }
+    fun load(
+        targetPage: Int, onlyAuthor: Boolean, scrollTop: Boolean = true, forceRefresh: Boolean = false,
+        locate: Boolean = false, voteResult: ActionResult<Unit>? = null
+    ) {
         requestNumber++
         val request = requestNumber
         val authorUid = if (onlyAuthor) (originalAuthor ?: return) else null
@@ -244,6 +250,14 @@ fun ThreadScreen(
             errorMsg = null
             val res = repository.loadThread(tid, targetPage, authorUid, forceRefresh = forceRefresh)
             if (request != requestNumber) return@launch
+            val refreshedPoll = (res as? ActionResult.Success)?.data?.poll
+            voteError = when {
+                voteResult == null -> null
+                voteResult is ActionResult.Success && refreshedPoll == null -> "票数加载失败，请刷新页面"
+                voteResult is ActionResult.Error && refreshedPoll?.status != "已参与投票" &&
+                    !(refreshedPoll?.canVote == false && refreshedPoll.options.any { it.votes != null }) -> voteResult.message
+                else -> null
+            }
             when (res) {
                 is ActionResult.Success -> {
                     if (targetPage == 1 && !onlyAuthor) originalAuthor = res.data.authorUid
@@ -259,7 +273,7 @@ fun ThreadScreen(
                         isLoading = false
                         if (index >= 0) {
                             androidx.compose.runtime.withFrameNanos { }
-                            if (request == requestNumber) listState.scrollToItem(index + 1)
+                            if (request == requestNumber) listState.scrollToItem(index + 1 + (res.data.poll?.let { it.options.size + it.intro.size + 2 + (if (it.opener != null) 1 else 0) } ?: 0))
                         } else {
                             Toast.makeText(context, "未找到指定楼层，已打开帖子", Toast.LENGTH_SHORT).show()
                         }
@@ -322,6 +336,30 @@ fun ThreadScreen(
                     .build()
             )
         }
+    }
+
+    fun sendPm(post: PostItem) {
+        if (!isLoggedIn) {
+            Toast.makeText(context, "请先登录后再发送私信", Toast.LENGTH_SHORT).show()
+            onOpenLogin()
+        } else {
+            pmTargetAuthor = post.author
+        }
+    }
+
+    fun copyPostLink(post: PostItem) {
+        val linkUrl = if (post.floorNumber == 1) {
+            repository.mirrorManager.buildUrl("viewthread.php?tid=$tid")
+        } else {
+            repository.mirrorManager.buildUrl("redirect.php?goto=findpost&ptid=$tid&pid=${post.pid}")
+        }
+        clipboardManager.setText(AnnotatedString(linkUrl))
+        com.vefans.pocket.ui.navigation.VefansClipboardGuard.markHandled(context, linkUrl)
+        Toast.makeText(
+            context,
+            if (post.floorNumber == 1) "已复制帖子链接" else "已复制 #${post.floorNumber} 回复链接",
+            Toast.LENGTH_SHORT
+        ).show()
     }
 
     fun handleLinkClick(url: String) {
@@ -410,7 +448,9 @@ fun ThreadScreen(
             )
         },
         bottomBar = {
-            if (data != null && data?.accessDeniedMessage == null) {
+            val detail = data
+            if (detail != null && detail.accessDeniedMessage == null &&
+                (detail.poll == null || detail.posts.isNotEmpty() || detail.quickReplyAction != null)) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -693,6 +733,32 @@ fun ThreadScreen(
                 )
                 data != null -> {
                     val thread = data!!
+                    val poll = thread.poll
+                    val selection = remember(tid, poll, isLoggedIn) { PollSelection() }
+                    val photos = remember(poll) {
+                        poll?.intro?.filterIsInstance<PostContentBlock.Image>()?.map { it.originalUrl ?: it.url }.orEmpty() +
+                            poll?.options?.flatMap { it.images }.orEmpty()
+                    }
+                    if (poll != null) PollDialogs(poll, selection, photos) {
+                        if (votePending || voteConfirmed || !isLoggedIn || isLoading) return@PollDialogs
+                        val answers = selection.checked
+                        votePending = true
+                        voteError = null
+                        scope.launch {
+                            try {
+                                val result = repository.vote(thread, answers)
+                                if (result is ActionResult.Success) {
+                                    voteConfirmed = true
+                                    selection.checked = emptySet()
+                                }
+                                if (data?.poll != null) {
+                                    load(currentPage, authorOnly, scrollTop = false, forceRefresh = true, voteResult = result)
+                                }
+                            } finally {
+                                votePending = false
+                            }
+                        }
+                    }
                     LazyColumn(
                         state = listState,
                         modifier = Modifier.fillMaxSize(),
@@ -702,7 +768,7 @@ fun ThreadScreen(
                             top = 10.dp,
                             bottom = 72.dp
                         ),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                        verticalArrangement = Arrangement.spacedBy(if (poll == null) 10.dp else 0.dp)
                     ) {
                         item(key = "thread_header") {
                             val cleanForum = thread.forumName.removeSurrounding("「", "」")
@@ -738,7 +804,14 @@ fun ThreadScreen(
                             }
                         }
 
+                        if (poll != null) {
+                            pollContent(poll, selection, isLoggedIn, onOpenLogin, ::handleLinkClick, photos,
+                                isLoading || votePending, voteConfirmed, voteError) { opener ->
+                                PostAuthorHeader(opener, onOpenUserProfile, { sendPm(opener) }, { copyPostLink(opener) })
+                            }
+                        }
                         items(thread.posts, key = { it.pid }) { post ->
+                            if (poll != null) Spacer(Modifier.height(10.dp))
                             PostFloorCard(
                                 loadRatings = { repository.loadRatingRecords(tid, post.pid) },
                                 post = post,
@@ -810,34 +883,15 @@ fun ThreadScreen(
                                 },
                                 onOpenUserProfile = onOpenUserProfile,
                                 onEdit = post.editUrl?.let { { editingPost = post } },
-                                onSendPm = {
-                                    if (!isLoggedIn) {
-                                        Toast.makeText(context, "请先登录后再发送私信", Toast.LENGTH_SHORT).show()
-                                        onOpenLogin()
-                                    } else {
-                                        pmTargetAuthor = post.author
-                                    }
-                                },
-                                onCopyLink = {
-                                    val linkUrl = if (post.floorNumber == 1) {
-                                        repository.mirrorManager.buildUrl("viewthread.php?tid=$tid")
-                                    } else {
-                                        repository.mirrorManager.buildUrl("redirect.php?goto=findpost&ptid=$tid&pid=${post.pid}")
-                                    }
-                                    clipboardManager.setText(AnnotatedString(linkUrl))
-                                    com.vefans.pocket.ui.navigation.VefansClipboardGuard.markHandled(context, linkUrl)
-                                    Toast.makeText(
-                                        context,
-                                        if (post.floorNumber == 1) "已复制帖子链接" else "已复制 #${post.floorNumber} 回复链接",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                }
+                                onSendPm = { sendPm(post) },
+                                onCopyLink = { copyPostLink(post) }
                             )
                         }
 
                         // Pagination Bar (< 1 2 3 ··· N >)
                         if (thread.totalPages > 1) {
                             item(key = "thread_pagination") {
+                                if (poll != null) Spacer(Modifier.height(10.dp))
                                 VefansPaginationBar(
                                     currentPage = thread.currentPage,
                                     totalPages = thread.totalPages,
@@ -925,7 +979,7 @@ fun ThreadScreen(
     // Share thread as PNG poster with embedded QR code
     if (showSharePoster) {
         val currentData = data
-        val firstPost = currentData?.posts?.firstOrNull()
+        val firstPost = currentData?.poll?.opener ?: currentData?.posts?.firstOrNull()
         val firstImgUrl = firstPost?.blocks?.filterIsInstance<PostContentBlock.Image>()
             ?.firstOrNull()?.let { it.originalUrl ?: it.url }
         val shareUrl = repository.mirrorManager.buildUrl("viewthread.php?tid=$tid")
@@ -947,7 +1001,8 @@ fun ThreadScreen(
     pmTargetAuthor?.let { targetAuthor ->
         val avatarCache by repository.avatarCache.collectAsState()
         val currentSession by repository.session.collectAsState()
-        val peerPost = data?.posts?.firstOrNull { it.author.equals(targetAuthor, ignoreCase = true) }
+        val peerPost = data?.poll?.opener?.takeIf { it.author.equals(targetAuthor, ignoreCase = true) }
+            ?: data?.posts?.firstOrNull { it.author.equals(targetAuthor, ignoreCase = true) }
         val peerAvatar = peerPost?.avatarUrl?.takeIf { it.isNotBlank() }
             ?: avatarCache[targetAuthor]?.takeIf { it.isNotBlank() }
         PmConversationChatSheet(
@@ -1355,6 +1410,129 @@ private fun RatePostDialog(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
+private fun PostAuthorHeader(
+    post: PostItem,
+    onOpenUserProfile: (uid: String?, username: String) -> Unit,
+    onSendPm: () -> Unit,
+    onCopyLink: () -> Unit
+) {
+    val colors = VefansTheme.colors
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 14.dp, end = 14.dp, top = 14.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        VefansAvatar(
+            avatarUrl = post.avatarUrl,
+            name = post.author,
+            size = 38.dp,
+            modifier = Modifier.clickable { onOpenUserProfile(post.authorUid, post.author) }
+        )
+        Spacer(Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = post.author,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.inkPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .clickable { onOpenUserProfile(post.authorUid, post.author) }
+                )
+                if (post.isAuthor) {
+                    VefansBadge(
+                        text = "楼主",
+                        backgroundColor = colors.stickyBg,
+                        contentColor = colors.stickyInk
+                    )
+                }
+                if (post.userGroup.isNotBlank()) {
+                    UserGroupBadge(userGroup = post.userGroup)
+                }
+            }
+            Spacer(Modifier.height(2.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                val metaStyle = MaterialTheme.typography.labelSmall.copy(lineHeight = 16.sp)
+                Text(
+                    text = "#${post.floorNumber}",
+                    style = metaStyle.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Medium
+                    ),
+                    color = colors.primary,
+                    modifier = Modifier.align(Alignment.CenterVertically)
+                )
+                if (post.postTime.isNotBlank()) {
+                    Text(
+                        text = post.postTime,
+                        style = metaStyle,
+                        color = colors.inkMuted,
+                        modifier = Modifier.align(Alignment.CenterVertically)
+                    )
+                }
+                post.locationTag?.takeIf { it.isNotBlank() }?.let {
+                    Text(
+                        text = "· $it",
+                        style = metaStyle,
+                        color = colors.inkMuted,
+                        modifier = Modifier.align(Alignment.CenterVertically)
+                    )
+                }
+            }
+        }
+        IconButton(
+            onClick = onSendPm,
+            modifier = Modifier.size(32.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.MailOutline,
+                contentDescription = "发私信",
+                tint = colors.inkMuted,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+        val copyText = remember(post.blocks) { copyablePostText(post.blocks) }
+        if (copyText.isNotBlank()) {
+            IconButton(
+                onClick = {
+                    clipboard.setText(AnnotatedString(copyText))
+                    com.vefans.pocket.ui.navigation.VefansClipboardGuard.lastSelfCopiedUrl = copyText
+                    if (android.os.Build.VERSION.SDK_INT < 33) {
+                        Toast.makeText(context, "已复制本楼正文", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                modifier = Modifier.size(32.dp)
+            ) {
+                Icon(Icons.Outlined.ContentCopy, "复制本楼正文", tint = colors.inkMuted, modifier = Modifier.size(18.dp))
+            }
+        }
+        IconButton(
+            onClick = onCopyLink,
+            modifier = Modifier.size(32.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.AttachFile,
+                contentDescription = "复制链接",
+                tint = colors.inkMuted,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun PostFloorCard(
     loadRatings: suspend () -> ActionResult<List<PostRatingItem>>,
     post: PostItem,
@@ -1380,116 +1558,7 @@ private fun PostFloorCard(
 
     VefansCard(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 14.dp, end = 14.dp, top = 14.dp, bottom = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                VefansAvatar(
-                    avatarUrl = post.avatarUrl,
-                    name = post.author,
-                    size = 38.dp,
-                    modifier = Modifier.clickable { onOpenUserProfile(post.authorUid, post.author) }
-                )
-                Spacer(Modifier.width(10.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Text(
-                            text = post.author,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = colors.inkPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier
-                                .clickable { onOpenUserProfile(post.authorUid, post.author) }
-                        )
-                        if (post.isAuthor) {
-                            VefansBadge(
-                                text = "楼主",
-                                backgroundColor = colors.stickyBg,
-                                contentColor = colors.stickyInk
-                            )
-                        }
-                        if (post.userGroup.isNotBlank()) {
-                            UserGroupBadge(userGroup = post.userGroup)
-                        }
-                    }
-                    Spacer(Modifier.height(2.dp))
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                    ) {
-                        val metaStyle = MaterialTheme.typography.labelSmall.copy(lineHeight = 16.sp)
-                        Text(
-                            text = "#${post.floorNumber}",
-                            style = metaStyle.copy(
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Medium
-                            ),
-                            color = colors.primary,
-                            modifier = Modifier.align(Alignment.CenterVertically)
-                        )
-                        if (post.postTime.isNotBlank()) {
-                            Text(
-                                text = post.postTime,
-                                style = metaStyle,
-                                color = colors.inkMuted,
-                                modifier = Modifier.align(Alignment.CenterVertically)
-                            )
-                        }
-                        post.locationTag?.takeIf { it.isNotBlank() }?.let {
-                            Text(
-                                text = "· $it",
-                                style = metaStyle,
-                                color = colors.inkMuted,
-                                modifier = Modifier.align(Alignment.CenterVertically)
-                            )
-                        }
-                    }
-                }
-                IconButton(
-                    onClick = onSendPm,
-                    modifier = Modifier.size(32.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.MailOutline,
-                        contentDescription = "发私信",
-                        tint = colors.inkMuted,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-                val copyText = remember(post.blocks) { copyablePostText(post.blocks) }
-                if (copyText.isNotBlank()) {
-                    IconButton(
-                        onClick = {
-                            clipboard.setText(AnnotatedString(copyText))
-                            com.vefans.pocket.ui.navigation.VefansClipboardGuard.lastSelfCopiedUrl = copyText
-                            if (android.os.Build.VERSION.SDK_INT < 33) {
-                                Toast.makeText(context, "已复制本楼正文", Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        modifier = Modifier.size(32.dp)
-                    ) {
-                        Icon(Icons.Outlined.ContentCopy, "复制本楼正文", tint = colors.inkMuted, modifier = Modifier.size(18.dp))
-                    }
-                }
-                IconButton(
-                    onClick = onCopyLink,
-                    modifier = Modifier.size(32.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.AttachFile,
-                        contentDescription = "复制链接",
-                        tint = colors.inkMuted,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-            }
+            PostAuthorHeader(post, onOpenUserProfile, onSendPm, onCopyLink)
 
             // Desktop Credits, Medals & Verified Mod Info (calm tonal inset strip, no border/shadow)
             val hasDesktopMeta = post.authorStats.isNotEmpty() || post.medals.isNotEmpty() || post.verifiedBadges.isNotEmpty()

@@ -694,7 +694,7 @@ fun ForumScreen(
                                                             )
                                                         }
                                                         ThreadTitleWithModTag(
-                                                            rawTitle = thread.title,
+                                                            rawTitle = if (thread.isPoll) "[投票] ${thread.title}" else thread.title,
                                                             titleColorHex = thread.titleColorHex,
                                                             titleBold = thread.titleBold,
                                                             titleItalic = thread.titleItalic,
@@ -958,7 +958,7 @@ private fun ThreadSummaryRow(
 
             // Row 2: Thread Title (extracts [原]/[转]/[改] badge & preserves moderator highlight color/bold/italic/underline)
             ThreadTitleWithModTag(
-                rawTitle = thread.title,
+                rawTitle = if (thread.isPoll) "[投票] ${thread.title}" else thread.title,
                 titleColorHex = thread.titleColorHex,
                 titleBold = thread.titleBold,
                 titleItalic = thread.titleItalic,

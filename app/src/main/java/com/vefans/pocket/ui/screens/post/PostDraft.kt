@@ -19,6 +19,10 @@ internal class PostDraft(context: Context, private val key: String) {
     var subject by mutableStateOf(saved.optString("subject"))
     var body by mutableStateOf(saved.optString("body"))
     var type by mutableStateOf<String?>(saved.optString("type").takeIf { it.isNotBlank() })
+    var pollEnabled by mutableStateOf(saved.optBoolean("pollEnabled"))
+    var poll by mutableStateOf(com.vefans.pocket.data.model.PollDraft(
+        saved.optString("options"), saved.optString("choices", "1"), saved.optString("days", "0")
+    ))
     val files = mutableStateListOf<PendingUploadFile>()
     var loading by mutableStateOf(false)
 
@@ -35,7 +39,7 @@ internal class PostDraft(context: Context, private val key: String) {
 
     fun persist() {
         val edit = prefs.edit()
-        if (subject.isEmpty() && body.isEmpty() && files.isEmpty()) {
+        if (subject.isEmpty() && body.isEmpty() && files.isEmpty() && !pollEnabled) {
             edit.remove(key).apply()
             return
         }
@@ -44,6 +48,8 @@ internal class PostDraft(context: Context, private val key: String) {
             attachments.put(JSONObject().put("name", it.fileName).put("mime", it.mimeType).put("local", it.localFile.name))
         }
         val json = JSONObject().put("subject", subject).put("body", body).put("type", type.orEmpty()).put("files", attachments)
+        if (pollEnabled) json.put("pollEnabled", true).put("options", poll.text)
+            .put("choices", poll.choices).put("days", poll.days)
         edit.putString(key, json.toString()).apply()
     }
 
@@ -57,6 +63,8 @@ internal class PostDraft(context: Context, private val key: String) {
         subject = ""
         body = ""
         type = null
+        pollEnabled = false
+        poll = com.vefans.pocket.data.model.PollDraft()
         val old = files.toList()
         files.clear()
         persist()
@@ -72,7 +80,7 @@ internal fun rememberPostDraft(repository: VefansRepository, target: String): Po
     val draft = remember(owner, target) { PostDraft(context, "$target:$owner") }
     LaunchedEffect(draft) {
         if (owner.isNotEmpty()) {
-            snapshotFlow { Triple(draft.subject, draft.body, draft.type) }.collect { draft.persist() }
+            snapshotFlow { listOf(draft.subject, draft.body, draft.type, draft.pollEnabled, draft.poll) }.collect { draft.persist() }
         }
     }
     DisposableEffect(draft) {

@@ -17,6 +17,8 @@ class AppUpdateManagerTest {
 
     @Test
     fun isRemoteVersionNewer_comparesSemverCorrectly() {
+        assertTrue(AppUpdateManager.isRemoteVersionNewer("1.1.2", "v1.2"))
+        assertFalse(AppUpdateManager.isRemoteVersionNewer("1.2", "v1.2.0"))
         assertTrue(AppUpdateManager.isRemoteVersionNewer("1.4.0", "1.4.1"))
         assertTrue(AppUpdateManager.isRemoteVersionNewer("1.4.0", "v1.5.0"))
         assertTrue(AppUpdateManager.isRemoteVersionNewer("1.4.0", "2.0.0"))

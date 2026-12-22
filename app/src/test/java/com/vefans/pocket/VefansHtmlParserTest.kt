@@ -1114,6 +1114,40 @@ class VefansHtmlParserTest {
     }
 
     @Test
+    fun authorSearchKeepsSevenPagesAndLastPostOrderingAcrossNavigation() {
+        val base = "search.php?searchid=277&orderby=lastpost&ascdesc=desc&searchsubmit=yes"
+        val escaped = base.replace("&", "&amp;")
+        val redirect = """<meta http-equiv="refresh" content="0; url=$escaped">"""
+        val url = requireNotNull(parser.authorSearchRedirect(redirect, 1))
+        val pager = """<div class="pages"><em>&nbsp;184&nbsp;</em><strong>1</strong>
+            <a href="$escaped&amp;page=2">2</a><a href="$escaped&amp;page=7">7</a>
+            <a class="next" href="$escaped&amp;page=2">››</a></div>"""
+        val row = """<div class="threadlist"><table><tr><td><a href="viewthread.php?tid=42">主题</a>
+            <a href="viewthread.php?tid=42&amp;page=17">17</a></td></tr></table></div>"""
+        val first = parser.parseSearchResults(pager + row, "作者", 1, url)
+        assertEquals("42", first.results.single().tid)
+        assertEquals(7, first.totalPages)
+        assertTrue(first.nextPageUrl!!.endsWith("$base&page=2"))
+        assertTrue(first.urlForPage(7)!!.endsWith("$base&page=7"))
+        val last = parser.parseSearchResults("""<div class="pages"><a href="?page=6">6</a><strong>7</strong></div>""" + row,
+            "作者", 7, first.urlForPage(7))
+        assertTrue(last.urlForPage(6)!!.endsWith("$base&page=6"))
+        assertEquals(null, last.nextPageUrl)
+    }
+
+    @Test
+    fun authorSearchUsesResultCountWhenOnlyPreviousPageIsLinked() {
+        val rows = (31..60).joinToString("") { "<tr><td><a href='viewthread.php?tid=$it'>主题$it</a></td></tr>" }
+        val html = """<div class="pages"><em>&nbsp;184&nbsp;</em><a href="?page=1">1</a><strong>2</strong></div>
+            <table class="datatable">$rows</table>"""
+        val url = "search.php?searchid=389&orderby=lastpost&ascdesc=desc&searchsubmit=yes&page=2"
+        val page = parser.parseSearchResults(html, "作者", 2, url)
+        assertEquals(7, page.totalPages)
+        assertTrue(page.nextPageUrl!!.endsWith(url.dropLast(1) + "3"))
+        assertEquals(null, parser.parseSearchResults(html.replace("184", "60"), "作者", 2, url).nextPageUrl)
+    }
+
+    @Test
     fun authorSearchPreservesSearchIdAndIgnoresThreadPageLinks() {
         val html = """<div class="pages"><a href="viewthread.php?tid=15&amp;page=88">88</a></div>
             <div class="pagination"><a href="search.html?searchid=901&amp;page=2&amp;orderby=lastpost">2</a>
@@ -1169,5 +1203,196 @@ class VefansHtmlParserTest {
         val boards = parser.parsePortal(html).categories.single().boards
         assertEquals(listOf("", "", "子版块：巴士mod", "游戏额外补丁下载、交流。"), boards.map { it.description })
         assertEquals("11", boards.first().lastPostTid)
+    }
+
+    private fun pollHtml(
+        pictures: String = "（2）<img src='two.jpg'><br>（1）<img src='one.jpg'>",
+        header: String = "多選: 最多可選 2 項"
+    ) = """
+        <div id="foruminfo"><div id="nav"><a href="forumdisplay.html?fid=148">截图活动区</a></div></div>
+        <div class="mainbox viewthread specialthread pollthread"><table><tr><td class="postcontent">
+        <label>距結束還有: <strong>8 天</strong></label><h1>截图大赛投票</h1>
+        <div class="postmessage"><font>$pictures</font>
+        <form id="poll" action="misc.html?action=votepoll&amp;fid=148&amp;tid=256724">
+        <input type="hidden" name="formhash" value="example">
+        <div class="box pollpanel"><h4><span>投票項目 ( $header )</span><a>參與人數 9</a></h4>
+        <table summary="poll panel"><tr>
+        <td>1. &nbsp;（1）</td><td><input type="checkbox" name="pollanswers[]" value="81"></td><td>3 票 (25%)</td></tr>
+        <tr><td>2. &nbsp;（2）</td><td><input type="checkbox" name="pollanswers[]" value="83"></td><td>9 票 (75%)</td></tr>
+        <tr><td colspan="3"><button name="pollsubmit">投票</button></td></tr></table>
+        </div></form></div></td></tr></table></div>
+    """.trimIndent()
+
+    @Test
+    fun contestPollWithoutPidPairsByWorkNumberAndPreservesForumResults() {
+        val thread = parser.parseThread(pollHtml(), "256724", 1)
+        assertEquals(null, thread.accessDeniedMessage)
+        assertEquals("148", thread.fid)
+        val poll = requireNotNull(thread.poll)
+        assertEquals(9, poll.participants)
+        assertEquals(2, poll.maxChoices)
+        assertTrue(poll.canVote)
+        assertEquals(3, poll.options[0].votes)
+        assertEquals(25f, poll.options[0].percent)
+        assertTrue(poll.options[0].images.single().endsWith("one.jpg"))
+        assertTrue(poll.options[1].images.single().endsWith("two.jpg"))
+        assertTrue(poll.intro.none { it is PostContentBlock.Image })
+        assertEquals(listOf("pollanswers[]" to "81", "pollanswers[]" to "83"), poll.answers(setOf("81","83")))
+        assertTrue(runCatching { poll.answers(setOf("100")) }.isFailure)
+    }
+
+    @Test
+    fun ambiguousPicturesStayInBodyAndClosedPollCannotSubmit() {
+        val html = pollHtml("（2）<img src='a.jpg'>（2）<img src='b.jpg'>").replace("距結束還有", "投票已經結束")
+        val poll = requireNotNull(parser.parseThread(html, "256724", 1).poll)
+        assertFalse(poll.canVote)
+        assertTrue(poll.options.all { it.images.isEmpty() })
+        assertEquals(2, poll.intro.filterIsInstance<PostContentBlock.Image>().size)
+        val missing = requireNotNull(parser.parseThread(pollHtml("（2）<img src='b.jpg'>"), "256724", 1).poll)
+        assertTrue(missing.options[0].images.isEmpty())
+        assertTrue(missing.options[1].images.single().endsWith("b.jpg"))
+    }
+
+    @Test
+    fun ordinaryPollDoesNotMovePhotosAndRestrictsSingleVote() {
+        val html = pollHtml(header = "单选").replace("截图大赛", "普通").replace("checkbox", "radio")
+        val poll = requireNotNull(parser.parseThread(html, "256724", 1).poll)
+        assertTrue(poll.options.all { it.images.isEmpty() })
+        assertTrue(runCatching { poll.answers(setOf("81", "83")) }.isFailure)
+        assertFalse(requireNotNull(parser.parseThread(html, "999", 1).poll).canVote)
+        assertFalse(requireNotNull(parser.parseThread(html.replace("pollanswers[]", "other"), "256724", 1).poll).canVote)
+    }
+
+    @Test
+    fun pollEditorUsesActualFieldsAndKeepsOrdinaryPostSeparate() {
+        val html = """<form id="postform" action="post.php?action=newthread&amp;fid=148">
+            <input name="formhash" value="test"><input name="polloptions[]">
+            <input type="checkbox" name="multiple" value="1"><input name="maxchoices"><input name="expiration"></form>"""
+        assertEquals(null, parser.parseNewThreadFormMeta(html, "148").pollFields)
+        val fields = requireNotNull(parser.parseNewThreadFormMeta(html, "148", true).pollFields)
+        val draft = com.vefans.pocket.data.model.PollDraft("甲\n乙\n丙", "2", "7")
+        val encoded = fields.encode(draft)
+        assertEquals(3, encoded.count { it.first == "polloptions[]" })
+        assertEquals("2", encoded.toMap()["maxchoices"])
+        assertEquals("7", encoded.toMap()["expiration"])
+        assertTrue(runCatching { fields.encode(draft.copy(choices = "4")) }.isFailure)
+        assertTrue(runCatching { fields.encode(draft.copy(text = "甲\n甲")) }.isFailure)
+        val bulk = requireNotNull(parser.parseNewThreadFormMeta(html.replace("polloptions[]", "polloptions"), "148", true).pollFields)
+        assertEquals("甲\r\n乙\r\n丙", bulk.encode(draft).toMap()["polloptions"])
+    }
+
+    @Test
+    fun photoContestUsesNumberBeforeCaptionAndCanCalculateVoteShares() {
+        val html = pollHtml("第 2 号<img src='bike.jpg'><br>第 1 号<img src='bus.jpg'>")
+            .replace("截图大赛", "摄影大赛").replace("（1）", "第 1 号 公交").replace("（2）", "第 2 号 单车")
+            .replace("(25%)", "").replace("(75%)", "")
+        val poll = requireNotNull(parser.parseThread(html, "256724", 1).poll)
+        assertTrue(poll.options.first().images.single().endsWith("bus.jpg"))
+        assertEquals(75f, poll.options.last().percent)
+    }
+
+    @Test
+    fun mobileForumRowUsesDesktopPollIconForSameThreadOnly() {
+        val html = """<table><tbody id="stickthread_256724"><tr><th><a href="viewthread.html?tid=256724">比赛</a></th></tr></tbody>
+            <tbody id="stickthread_256724"><tr><td class="icon"><img src="images/pollsmall.gif" alt="投票"></td></tr></tbody>
+            <tbody id="normalthread_91"><tr><th><a href="viewthread.html?tid=91">普通帖子</a></th></tr></tbody></table>"""
+        val threads = parser.parseForum(html, "148", 1).threads
+        assertTrue(threads.first { it.tid == "256724" }.isPoll)
+        assertFalse(threads.first { it.tid == "91" }.isPoll)
+    }
+
+    @Test
+    fun pollEnforcesLongFormChoiceLimit() {
+        val html = pollHtml(header = "多選：最多可選擇 1 項")
+        val poll = requireNotNull(parser.parseThread(html, "256724", 1).poll)
+        assertEquals(1, poll.maxChoices)
+        assertTrue(runCatching { poll.answers(setOf("81", "83")) }.isFailure)
+    }
+
+    @Test
+    fun pollFooterIsNotAnOptionEvenWithMultipleCells() {
+        val html = pollHtml().replace(
+            """<td colspan="3"><button name="pollsubmit">投票</button></td>""",
+            """<td></td><td colspan="2"><button type="submit" name="pollsubmit">提交</button></td>"""
+        )
+        for (page in listOf(html, html.replace("pollanswers[]", "other"))) {
+            val poll = requireNotNull(parser.parseThread(page, "256724", 1).poll)
+            assertEquals(listOf("（1）", "（2）"), poll.options.map { it.label })
+        }
+        val realOption = html.replace("（2）</td>", "提交</td>")
+        val poll = requireNotNull(parser.parseThread(realOption, "256724", 1).poll)
+        assertEquals("提交", poll.options.last().label)
+        assertEquals(listOf("pollanswers[]" to "83"), poll.answers(setOf("83")))
+    }
+
+    @Test
+    fun pollOpenerUsesSpecialThreadProfileAndDoesNotBecomeAReply() {
+        val author = """<td class="postauthor">
+            <div class="admingr"><div class="avatar"><img class="pic" src="customavatars/405108.png"></div></div>
+            <dl><dt>發起人</dt><dd><a href="space.html?username=host">host</a></dd>
+            <dt><font color="wheat">模载版主委员会</font></dt><dd>&nbsp;</dd>
+            <dt><img src="images/star_level3.gif"></dt><dd>&nbsp;</dd>
+            <dt>開始時間</dt><dd>2026-12-20 16:35</dd></dl></td>"""
+        val html = pollHtml().replace("</form></div></td>", "</form></div></td>$author")
+        val thread = parser.parseThread(html, "256724", 1)
+        val host = requireNotNull(thread.poll?.opener)
+        assertEquals("host", host.author)
+        assertTrue(host.isAuthor)
+        assertEquals(1, host.floorNumber)
+        assertEquals("模载版主委员会", host.userGroup)
+        assertEquals("2026-12-20 16:35", host.postTime)
+        assertTrue(host.avatarUrl!!.endsWith("customavatars/405108.png"))
+        assertTrue(thread.posts.isEmpty())
+        val replyHtml = """<table id="pid42"><tr><td class="postauthor"><cite><a href="space.php?uid=8">reader</a></cite></td>
+            <td class="postcontent"><div class="postmessage">reply</div></td></tr></table>"""
+        val replied = parser.parseThread(html.replace("username=host", "uid=7") + replyHtml, "256724", 1)
+        assertEquals("7", replied.authorUid)
+        assertFalse(replied.posts.single().isAuthor)
+        assertEquals(2, replied.posts.single().floorNumber)
+    }
+
+    @Test
+    fun pollDeadlineCountsDownFromForumDurationAndHandlesClosedOrUnknown() {
+        fun pollWith(label: String) = requireNotNull(parser.parseThread(
+            pollHtml().replace("距結束還有: <strong>8 天</strong>", label), "256724", 1
+        ).poll)
+        val poll = pollWith("距結束還有: <strong>8 天 1 小時 23 分鐘</strong>")
+        assertEquals("距投票结束 8 天 1 小时 23 分钟", poll.deadlineLabel(0))
+        assertEquals("距投票结束 7 天 23 小时 59 分钟", poll.deadlineLabel(84))
+        assertEquals("距投票结束 1 分钟", pollWith("剩余 1 小时").deadlineLabel(59))
+        assertTrue(poll.deadlineLabel(20000).contains("刷新确认"))
+        assertEquals("投票已结束", pollWith("投票已經結束").deadlineLabel())
+        assertEquals("未提供投票截止时间", pollWith("").deadlineLabel())
+    }
+
+    @Test
+    fun readOnlyPollShowsResultsIncludingZeroVotes() {
+        val html = pollHtml().replace(Regex("""<input type="checkbox"[^>]*>"""), "")
+            .replace("3 票 (25%)", "0 票 (0%)").replace("9 票 (75%)", "9 票 (100%)")
+        val results = requireNotNull(parser.parseThread(html, "256724", 1).poll)
+        assertFalse(results.canVote)
+        assertEquals("投票结果", results.status)
+        assertEquals(listOf(0, 9), results.options.map { it.votes })
+        assertEquals(listOf(0f, 100f), results.options.map { it.percent })
+        val voted = html.replace("投票項目", "您已經參與投票")
+        assertEquals("已参与投票", parser.parseThread(voted, "256724", 1).poll?.status)
+    }
+
+    @Test
+    fun guestContestShowsAllWorksWithoutInventingVotes() {
+        val pictures = (1..18).joinToString("<br>") { "（$it）<img src='attachments/$it.png'>" }
+        val rows = (1..18).joinToString("") { "<tr><td>$it. &nbsp;（$it）</td><td></td><td></td></tr>" }
+        val html = pollHtml(pictures, "多選: 最多可選 9 項").substringBefore("<table summary=") +
+            "<table summary='poll panel'>$rows</table></div></form></div></td></tr></table></div>"
+        val poll = requireNotNull(parser.parseThread(html, "256724", 1).poll)
+        assertEquals(9, poll.maxChoices)
+        assertEquals(18, poll.options.size)
+        assertFalse(poll.canVote)
+        assertTrue(poll.intro.isEmpty())
+        poll.options.forEachIndexed { index, option ->
+            assertTrue(option.images.single().endsWith("/${index + 1}.png"))
+            assertEquals(null, option.votes)
+            assertEquals(null, option.percent)
+        }
     }
 }
