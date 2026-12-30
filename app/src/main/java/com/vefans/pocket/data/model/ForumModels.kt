@@ -434,6 +434,19 @@ data class ChatRoomState(
     val requiresLoginToSend: Boolean = true
 )
 
+data class NewThreadPostOptions(
+    val usesig: Boolean = true,
+    val parseUrlOff: Boolean = false,
+    val smileyOff: Boolean = false,
+    val bbcodeOff: Boolean = false,
+    val emailNotify: Boolean = false,
+    val addToBlog: Boolean = false,
+    val isAnonymous: Boolean = false,
+    val readPerm: String = "",
+    val price: String = "",
+    val tags: String = ""
+)
+
 data class NewThreadFormMeta(
     val fid: String,
     val forumName: String,
@@ -444,13 +457,31 @@ data class NewThreadFormMeta(
     val postTime: String = "",
     val uid: String = "",
     val hash: String = "",
-    val pollFields: PollFields? = null
+    val pollFields: PollFields? = null,
+    val hasAttachPerm: Boolean = false,
+    val hasAttachPrice: Boolean = false,
+    val hasReadPerm: Boolean = false,
+    val hasPrice: Boolean = false,
+    val hasTags: Boolean = false,
+    val hasEmailNotify: Boolean = false,
+    val hasAddToBlog: Boolean = false,
+    val hasAnonymous: Boolean = false,
+    val defaultUseSig: Boolean = true,
+    val maxAttachSizeKb: Int? = null,
+    val allowedAttachExts: List<String> = emptyList(),
+    val maxPrice: Int? = null,
+    val priceUnit: String = "模载通汇"
 )
+
+internal fun String.smileyPath() = substringBefore('?').substringBefore('#')
+    .substringAfter("/smilies/").removePrefix("./")
 
 data class ForumSmileyItem(
     val code: String,
     val imageUrl: String
-)
+) {
+    internal val path = imageUrl.smileyPath()
+}
 
 data class ForumSmileyPack(
     val stypeId: String,
@@ -498,6 +529,7 @@ data class EditPostFormState(
     val message: String = "",
     val typeId: String? = null,
     val hiddenFields: Map<String, String> = emptyMap(),
+    val existingAttachments: List<AttachmentItem> = emptyList(),
     val errorMessage: String? = null
 )
 
@@ -515,7 +547,10 @@ data class PendingUploadFile(
     val id: String = java.util.UUID.randomUUID().toString(),
     val fileName: String,
     val mimeType: String,
-    val localFile: java.io.File
+    val localFile: java.io.File,
+    val description: String = "",
+    val readPerm: String = "0",
+    val price: String = "0"
 ) {
     val previewUri: String get() = localFile.toURI().toString()
     val isImage: Boolean get() = mimeType.startsWith("image/", ignoreCase = true)

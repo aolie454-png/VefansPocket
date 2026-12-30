@@ -1,5 +1,8 @@
 package com.vefans.pocket.ui.screens.profile
 
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.vefans.pocket.ui.components.PageFeedback
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -121,7 +124,7 @@ fun UserProfileScreen(
             actions = {
                 IconButton(
                     onClick = { load(forceRefresh = true) },
-                    modifier = Modifier.size(38.dp)
+                    modifier = Modifier.size(48.dp)
                 ) {
                     Icon(Icons.Outlined.Refresh, "刷新", tint = colors.inkSecondary, modifier = Modifier.size(20.dp))
                 }
@@ -462,6 +465,12 @@ fun UserProfileScreen(
     }
 }
 
+internal class PublishedPageState : ViewModel() {
+    var loadedAt = 0L
+    var page by mutableStateOf<SearchPageData?>(null)
+    var url by mutableStateOf<String?>(null)
+}
+
 @Composable
 internal fun UserPublishedThreadsOverlay(
     ownThreads: Boolean? = null,
@@ -475,9 +484,12 @@ internal fun UserPublishedThreadsOverlay(
     val colors = VefansTheme.colors
     val dimens = VefansTheme.dimens
     val context = LocalContext.current
-    var pageData by remember(uid, username) { mutableStateOf<SearchPageData?>(null) }
-    var current by rememberSaveable(uid, username) { mutableStateOf(1) }
-    var savedUrl by rememberSaveable(uid, username) { mutableStateOf<String?>(null) }
+    val listState = rememberLazyListState()
+    val owner = repository.session.value?.username
+    val retained: PublishedPageState = viewModel(key = "published:$owner:$ownThreads:$uid:$username")
+    var pageData by retained::page
+    var current by rememberSaveable(uid, username) { mutableStateOf(pageData?.currentPage ?: 1) }
+    var savedUrl by rememberSaveable(uid, username) { mutableStateOf(retained.url) }
     var target by remember(uid, username) { mutableStateOf(current) }
     var targetUrl by remember(uid, username) { mutableStateOf(savedUrl) }
     var request by remember(uid, username) { mutableStateOf(0) }
@@ -492,8 +504,14 @@ internal fun UserPublishedThreadsOverlay(
     }
 
     LaunchedEffect(uid, username, request) {
+        if (request == 0 && pageData?.currentPage == current &&
+            android.os.SystemClock.elapsedRealtime() - retained.loadedAt < 60_000L) {
+            isLoading = false
+            return@LaunchedEffect
+        }
         isLoading = true
         errorMsg = null
+        if (target == 1) targetUrl = null
         val previous = pageData
         // The forum's "my threads" page only lists a subset. Use author search for both profiles.
         val res = if (ownThreads == false) repository.loadMyRecords(ownThreads, target)
@@ -503,22 +521,23 @@ internal fun UserPublishedThreadsOverlay(
                 val next = res.data
                 val repeated = previous != null && target != current &&
                     previous.results.map { it.tid } == next.results.map { it.tid }
-                if (previous != null && (next.results.isEmpty() || repeated)) {
+                if (previous != null && ((next.results.isEmpty() && (target != current || !next.noticeMessage.isNullOrBlank())) || repeated)) {
                     if (target > current && next.noticeMessage.isNullOrBlank()) {
                         pageData = previous.copy(nextPageUrl = null)
                     }
                     android.widget.Toast.makeText(context, next.noticeMessage ?: "未取得更多主题",
                         android.widget.Toast.LENGTH_SHORT).show()
                 } else {
+                    val changedPage = current != target
                     current = target
+                    retained.loadedAt = android.os.SystemClock.elapsedRealtime()
+                    retained.url = targetUrl
                     savedUrl = targetUrl
                     pageData = next
+                    if (changedPage) listState.requestScrollToItem(0)
                 }
             }
-            is ActionResult.Error -> {
-                if (previous == null) errorMsg = res.message
-                else android.widget.Toast.makeText(context, res.message, android.widget.Toast.LENGTH_SHORT).show()
-            }
+            is ActionResult.Error -> errorMsg = "第 ${target} 页加载失败，${res.message}"
         }
         isLoading = false
     }
@@ -546,23 +565,21 @@ internal fun UserPublishedThreadsOverlay(
                 onBack = onDismiss,
                 actions = {
                     IconButton(
-                        onClick = { loadPage(1, null) },
+                        onClick = { loadPage(current, savedUrl) },
                         enabled = !isLoading,
-                        modifier = Modifier.size(38.dp)
+                        modifier = Modifier.size(48.dp)
                     ) {
                         Icon(Icons.Outlined.Refresh, "刷新", tint = colors.inkSecondary, modifier = Modifier.size(20.dp))
                     }
                 }
             )
 
-            if (isLoading && data != null) {
-                androidx.compose.material3.LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-            }
+            if (data != null) PageFeedback(isLoading, errorMsg) { loadPage(target, targetUrl) }
             when {
                 isLoading && data == null -> LoadingStateView("正在加载记录…")
-                errorMsg != null -> ErrorStateView(
+                errorMsg != null && data == null -> ErrorStateView(
                     message = errorMsg ?: "搜索主题失败",
-                    onRetry = { loadPage(1, null) }
+                    onRetry = { loadPage(target, targetUrl) }
                 )
                 data == null || data.results.isEmpty() -> Box(
                     modifier = Modifier
@@ -577,8 +594,6 @@ internal fun UserPublishedThreadsOverlay(
                     )
                 }
                 else -> {
-                    val listState = rememberLazyListState()
-                    LaunchedEffect(data.currentPage) { listState.scrollToItem(0) }
                     LazyColumn(
                         state = listState,
                         modifier = Modifier.fillMaxSize(),

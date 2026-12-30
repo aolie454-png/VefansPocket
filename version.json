@@ -1,14 +1,14 @@
 {
-  "tag_name": "v1.2",
-  "name": "掌上Vefans v1.2",
-  "published_at": "2026-12-22T08:05:26Z",
-  "html_url": "https://github.com/aolie454-png/VefansPocket/releases/tag/v1.2",
-  "body": "## 论坛投票\n\n- 支持发布投票主题、参与单选或多选投票。可设置每人最多可选项数及投票期限，具体以板块和账号权限为准。\n- 投票帖显示发起人信息、剩余时间、投票规则及参与人数。提交前可核对已选项，提交后自动刷新并显示论坛公开的票数和占比。\n- 截图大赛、摄影大赛等主题支持在选项下方展示对应作品，点击图片可放大查看。编号缺失或重复时，图片保留在正文中。\n\n## 个人主题\n\n- 修复「我的主题」仅显示部分发帖记录的问题。改用论坛作者搜索获取主题列表，翻页时保留搜索条件和排序方式。\n- 修复部分搜索结果页码不完整时，客户端提前停止翻页的问题。\n\n## 回帖\n\n- 修复部分回复已发表但仍提示未能确认、输入框保留已发送内容的问题。论坛未返回明确结果时，客户端将分次核对新增楼层，不会重复提交。\n- 确认发表后自动清空对应草稿、引用和待发送附件，并刷新当前页面。提交失败或仍无法确认时保留草稿。",
+  "tag_name": "v1.3",
+  "name": "掌上Vefans v1.3",
+  "published_at": "2026-12-30T14:16:22Z",
+  "html_url": "https://github.com/aolie454-png/VefansPocket/releases/tag/v1.3",
+  "body": "## 发帖和回帖\n\n- 遇到超时或没收到明确提示，应用会自动查找刚发的主题或回复。仍无法确认时会保留草稿，点「重新核实」只查记录，不会再发一次。\n- 修复纯图片回复、带删除线的文字已发出却仍提示未确认的问题。\n- 发帖和编辑时可以直接调整文字样式、插入图片和表格，发布前可预览。退出后再回来，能继续写草稿。\n\n## 浏览和搜索\n\n- 从帖子返回搜索结果或板块时，保留关键词、页码和阅读位置。翻页失败时可以直接重试。\n- 「继续上次阅读」会重新查找原来的楼层，减少翻页变化造成的跳错位置。\n\n## 私信和聊天室\n\n- 修复连续发送同标题私信时，消息可能少一条的问题。\n- 保留私信和聊天草稿。暂停聊天室刷新后，切走再回来仍保持暂停。",
   "assets": [
     {
-      "name": "VefansPocket-v1.2-release.apk",
-      "size": 15333809,
-      "browser_download_url": "https://github.com/aolie454-png/VefansPocket/releases/download/v1.2/VefansPocket-v1.2-release.apk"
+      "name": "VefansPocket-v1.3-release.apk",
+      "size": 15432897,
+      "browser_download_url": "https://github.com/aolie454-png/VefansPocket/releases/download/v1.3/VefansPocket-v1.3-release.apk"
     }
   ]
 }

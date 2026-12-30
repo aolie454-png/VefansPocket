@@ -718,6 +718,12 @@ class VefansHtmlParserTest {
         val state = parser.parseChatRoomHtml(html, "慕黑")
         assertEquals(3, state.messages.size)
 
+        // Removing the oldest row must not change the list keys of the remaining messages.
+        val shifted = parser.parseChatRoomHtml(html.lines().drop(1).joinToString("\n"), "慕黑")
+        assertEquals(state.messages.drop(1).map { it.id }, shifted.messages.map { it.id })
+        val repeated = parser.parseChatRoomHtml(html + html, "慕黑").messages
+        assertEquals(6, repeated.map { it.id }.distinct().size)
+
         val imgMsg = state.messages[0]
         assertEquals("SELLPIAN", imgMsg.author)
         assertEquals("220300", imgMsg.uid)
@@ -734,6 +740,13 @@ class VefansHtmlParserTest {
         assertEquals("Better01: 存了下载积分进去找不到咋取出来了：（", quoteTextReply.quoteText)
         assertEquals(null, quoteTextReply.quoteImageUrl)
         assertEquals("小游戏", quoteTextReply.content)
+        for (i in 1..16) {
+            val variant = html.replace("1797178008_727.png", "file$i.png").replace("SELLPIAN", "user$i")
+            val reply = parser.parseChatRoomHtml(variant, null).messages[1]
+            assertEquals("user$i: [图片]", reply.quoteText)
+            assertTrue(reply.quoteImageUrl!!.endsWith("/file$i.png"))
+            assertEquals(quoteImgReply.content, reply.content)
+        }
     }
 
     @Test
@@ -791,6 +804,12 @@ class VefansHtmlParserTest {
         assertTrue("Expected medals parsed", parsed.medals.isNotEmpty())
         assertTrue("Expected creditsSummary non-empty", parsed.creditsSummary.any { it.second == "4822" || it.second == "150" })
         assertTrue("Expected profileDetails non-empty", parsed.profileDetails.any { it.second.contains("2024-9-9") })
+        val prefix = truncatedHtml.substringBefore("下载积分")
+        for (cut in prefix.length..truncatedHtml.length) {
+            val partial = parser.parseUserProfile(truncatedHtml.take(cut), isViewingOtherUser = true)
+            assertEquals("cut=$cut", "李小泽ovo", partial?.username)
+            assertTrue(partial!!.userGroup.contains("SVIP"))
+        }
     }
 
     @Test
@@ -828,6 +847,21 @@ class VefansHtmlParserTest {
         assertEquals(1, inlineAttachments.size)
         assertEquals("PaidMod_v1.0.rar", inlineAttachments[0].item.fileName)
         assertEquals(false, inlineAttachments[0].item.needsPurchase)
+        val locked = html.replace("showhide", "notice").replace("本帖隐藏的内容", "回帖后才可看到")
+        val hidden = parser.parseThread(locked, "7", 1).posts.single()
+        assertTrue(hidden.blocks.any { it is PostContentBlock.HiddenReplyRequired })
+        assertTrue(hidden.blocks.none { it is PostContentBlock.Attachment })
+        for (id in 100001..100024) for (wrapper in listOf("showhide", "notice", "plain")) {
+            val variant = html.replace("998877", id.toString()).replace("showhide", wrapper)
+                .replace("PaidMod_v1.0.rar", "mod$id.zip")
+                .let { if (wrapper == "notice") it.replace("本帖隐藏的内容", "您已可查看本帖隐藏的内容") else it }
+            val floor = parser.parseThread(variant, "7", 1).posts.single()
+            val file = floor.blocks.filterIsInstance<PostContentBlock.Attachment>().single().item
+            assertEquals(id.toString(), file.aid)
+            assertEquals("mod$id.zip", file.fileName)
+            assertFalse(file.needsPurchase)
+            assertTrue(floor.attachments.none { it.aid == file.aid })
+        }
     }
 
     @Test
@@ -1061,6 +1095,13 @@ class VefansHtmlParserTest {
         assertEquals("308196", page.entries.first().raterUid)
         assertTrue(page.entries.last().reason.contains("第二行"))
         assertTrue(runCatching { parser.ratingPage("<div class='alert_error'>无权查看</div>", 1) }.isFailure)
+        for (last in 2..20) {
+            val variant = html.replace("viewratings&amp;page=2", "viewratings&amp;page=$last")
+                .replace(">2</a>", ">$last</a>").replace("+700", "+$last")
+            val result = parser.ratingPage(variant, 1)
+            assertEquals(last, result.lastPage)
+            assertEquals(listOf("+$last", "-10"), result.entries.map { it.scoreDelta })
+        }
     }
 
     @Test
@@ -1393,6 +1434,60 @@ class VefansHtmlParserTest {
             assertTrue(option.images.single().endsWith("/${index + 1}.png"))
             assertEquals(null, option.votes)
             assertEquals(null, option.percent)
+        }
+    }
+
+    @Test fun pageLinksKeepTheirOwnIdsAndIgnoreUnrelatedPages() {
+        for (n in 2..40) {
+            val redirect = """<meta http-equiv="refresh" content="0; url=?searchid=$n&amp;page=1&amp;orderby=lastpost">"""
+            assertEquals("search.php?searchid=$n&page=$n&orderby=lastpost", parser.authorSearchRedirect(redirect, n))
+            val pm = """<div class="pages"><a href="pm.php?folder=track&amp;page=$n">$n</a></div>"""
+            assertEquals(n, parser.nextPmPage(pm, n - 1))
+            assertEquals(null, parser.nextPmPage(pm, n))
+            val records = """<table><tr><td><a href="viewthread.html?tid=31&amp;page=99">主题</a></td></tr></table>
+                <span class="pages"><a class="last" href="my.html?item=threads&amp;page=$n">... $n</a></span>"""
+            val page = parser.parseMyRecordsPage(records, 1, true)
+            assertEquals(n, page.totalPages)
+            assertTrue(page.urlForPage(n)!!.endsWith("my.html?item=threads&page=$n"))
+        }
+    }
+
+    @Test fun pmQuoteSuffixAndBase64TransportPreserveBody() {
+        for (n in 1..32) {
+            val body = "私信$n 好的"
+            val encoded = java.util.Base64.getEncoder().encodeToString(body.toByteArray())
+            for (raw in listOf("NOTIF_B64:$encoded", "$body<b>原始短消息:</b>旧内容$n",
+                "$body<br><strong>原始短消息：</strong><div class='quote'>原文</div>")) {
+                assertEquals(body, parser.parsePmDetailBody("<div class='pmmessage'>$raw</div>"))
+            }
+        }
+    }
+
+    @Test fun forumTitleColorsAreValidRgbAndPollIconsStayOnTheirThread() {
+        fun row(id: Int, color: String, icon: String = "") = """
+            <tbody id="normalthread_$id"><tr><td class="icon">$icon</td>
+            <th><span id="thread_$id"><a style="color:$color" href="viewthread.php?tid=$id">主题$id</a></span></th>
+            </tr></tbody>"""
+        for (r in 0..255 step 5) {
+            val rows = row(71, "rgba($r, 16, 255, 0.8)", "<img src='pollsmall.gif'>") + row(72, "#ggg")
+            val threads = parser.parseForum("<table>$rows</table>", "8", 1).threads
+            assertEquals("#%02x10ff".format(r), threads.first().titleColorHex)
+            assertEquals(null, threads.last().titleColorHex)
+            assertEquals(listOf(true, false), threads.map { it.isPoll })
+        }
+    }
+
+    @Test fun contestMatchingIsIndependentOfImageOrderAndVoteLimitIsStrict() {
+        for (order in listOf(listOf(1, 2), listOf(2, 1))) for (n in 1..12) {
+            val pictures = order.joinToString("<br>") { "（$it）<img src='$n-$it.jpg'>" }
+            val poll = requireNotNull(parser.parseThread(pollHtml(pictures), "256724", 1).poll)
+            assertEquals(listOf("$n-1.jpg", "$n-2.jpg"), poll.options.map { it.images.single().substringAfterLast('/') })
+            for (max in 1..2) for (mask in 0..7) {
+                val ids = listOf("81", "83", "99").filterIndexed { i, _ -> mask and (1 shl i) != 0 }.toSet()
+                val result = runCatching { poll.copy(maxChoices = max).answers(ids) }
+                assertEquals(ids.size in 1..max && "99" !in ids, result.isSuccess)
+                if (result.isSuccess) assertEquals(ids.map { "pollanswers[]" to it }, result.getOrThrow())
+            }
         }
     }
 }

@@ -1,5 +1,6 @@
 package com.vefans.pocket.ui.screens.forum
 
+import com.vefans.pocket.ui.components.PageFeedback
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.BorderStroke
@@ -168,6 +169,7 @@ fun ForumScreen(
     }
 
     var requestNumber by remember(fid) { mutableIntStateOf(0) }
+    var retryPage by remember(fid) { mutableStateOf<(() -> Unit)?>(null) }
     fun load(
         targetPage: Int,
         typeId: String?,
@@ -180,19 +182,22 @@ fun ForumScreen(
         requestNumber++
         val request = requestNumber
         val apiOrder = order?.apiValue.orEmpty()
+        retryPage = { load(targetPage, typeId, digest, order, true, targetFid, scrollTop) }
+        isRefreshing = refresh
+        isLoading = true
+        errorMsg = null
         scope.launch {
-            if (refresh) {
-                isRefreshing = true
-            } else {
-                val cached = repository.getCachedForum(targetFid, targetPage, typeId, digest, apiOrder)
-                if (cached != null) data = cached else isLoading = true
-            }
-            errorMsg = null
             val res = repository.loadForum(targetFid, targetPage, typeId, digest, apiOrder, forceRefresh = refresh)
             if (request != requestNumber) return@launch
             when (res) {
                 is ActionResult.Success -> {
                     val loaded = res.data
+                    if (data != null && loaded.accessDeniedMessage != null && targetFid != data?.fid) {
+                        errorMsg = loaded.accessDeniedMessage
+                        isLoading = false
+                        isRefreshing = false
+                        return@launch
+                    }
                     // Auto-open first sub-forum in place when entering a container board with no threads of its own
                     if (targetFid == fid &&
                         activeSubFid == null &&
@@ -203,16 +208,14 @@ fun ForumScreen(
                     ) {
                         val firstSub = loaded.subForums.first()
                         parentSubForums = loaded.subForums
-                        activeSubFid = firstSub.fid
-                        val cachedSub = repository.getCachedForum(firstSub.fid, 1, null, false, "")
-                        if (cachedSub != null) data = cachedSub
                         val subRes = repository.loadForum(firstSub.fid, 1, null, false, "", forceRefresh = refresh)
                         if (request != requestNumber) return@launch
                         when (subRes) {
                             is ActionResult.Success -> {
+                                activeSubFid = firstSub.fid
                                 data = subRes.data
                                 page = 1
-                                if (scrollTop) listState.scrollToItem(0)
+                                if (scrollTop) listState.requestScrollToItem(0)
                             }
                             is ActionResult.Error -> {
                                 data = loaded
@@ -220,12 +223,17 @@ fun ForumScreen(
                             }
                         }
                     } else {
+                        if (targetFid != effectiveFid) stickyExpanded = false
+                        activeSubFid = targetFid.takeUnless { it == fid }
+                        selectedTypeId = typeId
+                        digestOnly = digest
+                        userSortOverrideName = order?.name
                         data = loaded
                         page = targetPage
-                        if (scrollTop) listState.scrollToItem(0)
+                        if (scrollTop) listState.requestScrollToItem(0)
                     }
                 }
-                is ActionResult.Error -> errorMsg = res.message
+                is ActionResult.Error -> errorMsg = "第 ${targetPage} 页加载失败，${res.message}"
             }
             isLoading = false
             isRefreshing = false
@@ -263,28 +271,31 @@ fun ForumScreen(
         containerColor = colors.canvas,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
-            VefansTopBar(
-                title = title.removeSurrounding("「", "」"),
-                subtitle = data?.let { "第 ${it.currentPage}/${it.totalPages} 页" },
-                onBack = onBack,
-                actions = {
-                    IconButton(
-                        onClick = {
-                            val postBoardName = data?.forumName?.takeIf { it.isNotBlank() } ?: title
-                            onCreateThread(effectiveFid, postBoardName)
-                        },
-                        modifier = Modifier.size(38.dp)
-                    ) {
-                        Icon(Icons.Outlined.Create, "发帖", tint = colors.inkPrimary, modifier = Modifier.size(20.dp))
+            Column {
+                VefansTopBar(
+                    title = title.removeSurrounding("「", "」"),
+                    subtitle = data?.let { "第 ${it.currentPage}/${it.totalPages} 页" },
+                    onBack = onBack,
+                    actions = {
+                        IconButton(
+                            onClick = {
+                                val postBoardName = data?.forumName?.takeIf { it.isNotBlank() } ?: title
+                                onCreateThread(effectiveFid, postBoardName)
+                            },
+                            modifier = Modifier.size(38.dp)
+                        ) {
+                            Icon(Icons.Outlined.Create, "发帖", tint = colors.inkPrimary, modifier = Modifier.size(20.dp))
+                        }
+                        IconButton(
+                            onClick = { load(page, selectedTypeId, digestOnly, refresh = true) },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(Icons.Outlined.Refresh, "刷新", tint = colors.inkSecondary, modifier = Modifier.size(20.dp))
+                        }
                     }
-                    IconButton(
-                        onClick = { load(page, selectedTypeId, digestOnly, refresh = true) },
-                        modifier = Modifier.size(38.dp)
-                    ) {
-                        Icon(Icons.Outlined.Refresh, "刷新", tint = colors.inkSecondary, modifier = Modifier.size(20.dp))
-                    }
-                }
-            )
+                )
+                if (data != null) PageFeedback(isLoading, errorMsg) { retryPage?.invoke() }
+            }
         }
     ) { innerPadding ->
         Box(
@@ -296,11 +307,11 @@ fun ForumScreen(
                 isLoading && data == null -> ThreadListSkeleton(count = 7)
                 errorMsg != null && data == null -> ErrorStateView(
                     message = errorMsg ?: "加载失败",
-                    onRetry = { load(page, selectedTypeId, digestOnly, refresh = true) }
+                    onRetry = { retryPage?.invoke() }
                 )
                 data?.accessDeniedMessage != null -> ErrorStateView(
                     message = data!!.accessDeniedMessage!!,
-                    onRetry = { load(page, selectedTypeId, digestOnly, refresh = true) }
+                    onRetry = { retryPage?.invoke() }
                 )
                 data != null -> {
                     val forum = data!!
@@ -335,14 +346,9 @@ fun ForumScreen(
                                                 color = if (isActiveSub) colors.primary else colors.surface,
                                                 border = if (isActiveSub) null else BorderStroke(0.75.dp, colors.hairline),
                                                 modifier = Modifier
-                                                    .height(32.dp)
+                                                    .height(48.dp)
                                                     .clickable {
                                                         if (sub.fid != activeSubFid) {
-                                                            activeSubFid = sub.fid
-                                                            selectedTypeId = null
-                                                            digestOnly = false
-                                                            userSortOverrideName = null
-                                                            stickyExpanded = false
                                                             load(1, null, false, null, refresh = false, targetFid = sub.fid)
                                                         }
                                                     }
@@ -508,8 +514,6 @@ fun ForumScreen(
                                                 label = "全部",
                                                 selected = selectedTypeId == null && !digestOnly,
                                                 onClick = {
-                                                    selectedTypeId = null
-                                                    digestOnly = false
                                                     load(1, null, false, userSortOverride)
                                                 }
                                             )
@@ -519,8 +523,6 @@ fun ForumScreen(
                                                 label = "精华",
                                                 selected = digestOnly,
                                                 onClick = {
-                                                    selectedTypeId = null
-                                                    digestOnly = true
                                                     load(1, null, true, userSortOverride)
                                                 }
                                             )
@@ -531,8 +533,6 @@ fun ForumScreen(
                                                 label = tf.name,
                                                 selected = selectedTypeId == tf.typeId,
                                                 onClick = {
-                                                    selectedTypeId = tf.typeId
-                                                    digestOnly = false
                                                     load(1, tf.typeId, false, userSortOverride)
                                                 }
                                             )
@@ -565,7 +565,6 @@ fun ForumScreen(
                                                 modifier = Modifier
                                                     .clickable {
                                                         if (effectiveSortOrder != order) {
-                                                            userSortOverrideName = order.name
                                                             load(1, selectedTypeId, digestOnly, order)
                                                         }
                                                     }
@@ -825,22 +824,6 @@ private fun forumTagPalette(label: String, isDark: Boolean): Pair<androidx.compo
     val palette = if (isDark) darkPalette else lightPalette
     val idx = (clean.hashCode() and Int.MAX_VALUE) % palette.size
     return palette[idx]
-}
-
-private fun resolveThreadTitleColor(
-    hex: String?,
-    fallback: androidx.compose.ui.graphics.Color,
-    isDark: Boolean
-): androidx.compose.ui.graphics.Color {
-    if (hex.isNullOrBlank()) return fallback
-    val parsed = runCatching { androidx.compose.ui.graphics.Color(android.graphics.Color.parseColor(hex)) }.getOrNull()
-        ?: return fallback
-    val lum = 0.299f * parsed.red + 0.587f * parsed.green + 0.114f * parsed.blue
-    return when {
-        !isDark && lum > 0.84f -> fallback
-        isDark && lum < 0.18f -> fallback
-        else -> parsed
-    }
 }
 
 @Composable

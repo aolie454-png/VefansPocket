@@ -153,10 +153,21 @@ internal fun pollFields(form: Element): PollFields? {
     val option = form.select("input[name], textarea[name]").firstOrNull {
         it.attr("name") in setOf("polloptions", "polloptions[]") && !it.hasAttr("disabled")
     } ?: return null
-    val multiple = form.selectFirst("input[name=multiple][type=checkbox], input[name=multiple][value=1]")
+    val multiple = form.selectFirst(
+        "input[name=multiplepoll][type=checkbox], input[name=multiple][type=checkbox], input[name=multiple][value=1]"
+    )
+    val visible = form.selectFirst(
+        "input[name=visiblepoll][type=checkbox], input[name=visibilitypoll][type=checkbox]"
+    )
     val limit = Regex("""最多\s*(?:可)?(?:填写|填寫|设置|設置|允许|允許|添加)?\s*(\d+)\s*(?:个|個)?(?:投票)?[选選][项項]""")
         .find(form.text())?.groupValues?.get(1)?.toIntOrNull()
-    return PollFields(option.attr("name"), multiple?.attr("name"), multiple?.attr("value").orEmpty().ifBlank { "1" },
-        form.selectFirst("[name=maxchoices]:not([disabled])") != null,
-        form.selectFirst("[name=expiration]:not([disabled])") != null, limit)
+    return PollFields(
+        optionName = option.attr("name"),
+        multipleName = multiple?.attr("name"),
+        multipleValue = multiple?.attr("value").orEmpty().ifBlank { "1" },
+        hasMaxChoices = form.selectFirst("[name=maxchoices]:not([disabled])") != null,
+        hasExpiration = form.selectFirst("[name=expiration]:not([disabled])") != null,
+        limit = limit,
+        visiblePollName = visible?.attr("name")
+    )
 }

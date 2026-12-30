@@ -1,5 +1,6 @@
 package com.vefans.pocket.ui.screens.home
 
+import androidx.compose.runtime.saveable.rememberSaveable
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
@@ -114,9 +115,9 @@ fun HomeScreen(
     var isLoading by remember { mutableStateOf(portalData == null) }
     var isRefreshing by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
-    var selectedModTab by remember { mutableIntStateOf(-1) } // -1 = 折叠, 0 = OMSI最新发布mod, 1 = 欧卡2最新发布mod
-    var modsShowAll by remember { mutableStateOf(false) }
-    var selectedFeedTab by remember { mutableIntStateOf(0) }
+    var selectedModTab by rememberSaveable { mutableIntStateOf(-1) } // -1 = 折叠, 0 = OMSI最新发布mod, 1 = 欧卡2最新发布mod
+    var modsShowAll by rememberSaveable { mutableStateOf(false) }
+    var selectedFeedTab by rememberSaveable { mutableIntStateOf(0) }
 
     fun load(refresh: Boolean = false) {
         scope.launch {
@@ -187,7 +188,7 @@ fun HomeScreen(
                         )
                     }
                 }
-                IconButton(onClick = onOpenMirrors, modifier = Modifier.size(38.dp)) {
+                IconButton(onClick = onOpenMirrors, modifier = Modifier.size(48.dp)) {
                     Icon(Icons.Outlined.Dns, "切换线路", tint = colors.inkPrimary, modifier = Modifier.size(20.dp))
                 }
             }

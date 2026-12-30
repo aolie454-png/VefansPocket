@@ -1,5 +1,16 @@
 package com.vefans.pocket.ui.screens.chat
 
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.vefans.pocket.ui.screens.messages.followsNewMessages
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.activity.compose.BackHandler
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import com.vefans.pocket.ui.components.PageFeedback
+import androidx.compose.material3.TextButton
+import com.vefans.pocket.ui.screens.messages.rememberMessageDraft
+import androidx.compose.runtime.saveable.rememberSaveable
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -88,6 +99,31 @@ private val VEFANS_CHAT_SMILIES = listOf(
     "wofu.gif", "wth.gif", "min.gif", "mo.gif", "xdd.gif"
 )
 
+internal class ChatSnapshot : androidx.lifecycle.ViewModel() {
+    var page by mutableStateOf<ChatRoomState?>(null)
+}
+
+// Preserve the surviving suffix when the oldest of several identical rows expires.
+internal fun alignChatRows(old: List<ChatMessage>, incoming: List<ChatMessage>): List<ChatMessage> {
+    if (old.isEmpty() || incoming.isEmpty()) return incoming
+    val overlap = (minOf(old.size, incoming.size) downTo 1).firstOrNull { size ->
+        (0 until size).all { i ->
+            val a = old[old.size - size + i]
+            val b = incoming[i]
+            if (a.id.startsWith("server_") || b.id.startsWith("server_")) a.id == b.id
+            else a.copy(id = b.id) == b
+        }
+    } ?: 0
+    val reserved = old.mapTo(hashSetOf()) { it.id }
+    return incoming.mapIndexed { i, row ->
+        when {
+            i < overlap -> row.copy(id = old[old.size - overlap + i].id)
+            row.id.startsWith("server_") || row.id !in reserved -> row
+            else -> row.copy(id = java.util.UUID.randomUUID().toString())
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ChatRoomScreen(
@@ -103,30 +139,43 @@ fun ChatRoomScreen(
     val listState = rememberLazyListState()
     val avatarMap by repository.avatarCache.collectAsState()
 
-    var chatState by remember { mutableStateOf<ChatRoomState?>(null) }
-    var isLoading by remember { mutableStateOf(true) }
-    var autoRefresh by remember { mutableStateOf(true) }
-    var inputText by remember { mutableStateOf("") }
+    val account by repository.session.collectAsState()
+    val retained: ChatSnapshot = viewModel(key = "chat:" + account?.username)
+    var chatState by retained::page
+    var isLoading by remember { mutableStateOf(false) }
+    var autoRefresh by rememberSaveable { mutableStateOf(true) }
+    var inputText by rememberMessageDraft(repository, "chat")
     var isSending by remember { mutableStateOf(false) }
     var isUploadingImage by remember { mutableStateOf(false) }
     var showEmojiPanel by remember { mutableStateOf(false) }
+    val keyboard = LocalSoftwareKeyboardController.current
+    BackHandler(enabled = showEmojiPanel) { showEmojiPanel = false }
     var lightboxImage by remember { mutableStateOf<String?>(null) }
 
+    var pendingNew by rememberSaveable { mutableStateOf(false) }
+    var refreshError by remember { mutableStateOf<String?>(null) }
+    var requestNumber by remember { mutableStateOf(0) }
     suspend fun fetchMessages(silent: Boolean = false) {
+        val request = ++requestNumber
         if (!silent) isLoading = true
-        when (val res = repository.loadChatRoom()) {
+        val res = repository.loadChatRoom()
+        if (request != requestNumber) return
+        when (res) {
             is ActionResult.Success -> {
                 val prevLastId = chatState?.messages?.lastOrNull()?.id
-                val newLastId = res.data.messages.lastOrNull()?.id
-                chatState = res.data
-                // With reverseLayout = true, initial load opens directly at the bottom (index 0).
-                // Only smoothly scroll to index 0 when a brand-new message arrives while user is near bottom.
-                if (prevLastId != null && newLastId != null && newLastId != prevLastId && listState.firstVisibleItemIndex <= 1) {
-                    listState.animateScrollToItem(0)
+                val rows = alignChatRows(chatState?.messages.orEmpty(), res.data.messages)
+                val newLastId = rows.lastOrNull()?.id
+                val follow = followsNewMessages(listState.canScrollBackward, listState.isScrollInProgress)
+                refreshError = null
+                chatState = res.data.copy(messages = rows)
+                if (prevLastId != null && newLastId != null && newLastId != prevLastId) {
+                    pendingNew = !follow
+                    if (follow) listState.requestScrollToItem(0)
                 }
             }
             is ActionResult.Error -> {
-                if (!silent) {
+                if (chatState != null) refreshError = res.message
+                else if (!silent) {
                     chatState = ChatRoomState(statusNote = res.message, requiresLoginToSend = !isLoggedIn)
                 }
             }
@@ -154,8 +203,15 @@ fun ChatRoomScreen(
         }
     }
 
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.canScrollBackward }.collect { if (!it) pendingNew = false }
+    }
     LaunchedEffect(autoRefresh, isLoggedIn, activeMirror) {
-        fetchMessages(silent = false)
+        if (autoRefresh) fetchMessages(silent = false)
+        else {
+            isLoading = false
+            if (chatState == null) chatState = ChatRoomState(statusNote = "已暂停，点击刷新查看消息")
+        }
         while (isActive && autoRefresh) {
             delay(4_000L)
             if (chatState?.requiresLogin != true) {
@@ -182,7 +238,7 @@ fun ChatRoomScreen(
             title = "聊天室",
             subtitle = subtitle,
             actions = {
-                IconButton(onClick = { autoRefresh = !autoRefresh }, modifier = Modifier.size(38.dp)) {
+                IconButton(onClick = { autoRefresh = !autoRefresh }, modifier = Modifier.size(48.dp)) {
                     Icon(
                         imageVector = if (autoRefresh) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
                         contentDescription = if (autoRefresh) "暂停刷新" else "恢复刷新",
@@ -196,6 +252,9 @@ fun ChatRoomScreen(
             }
         )
 
+        if (chatState != null) PageFeedback(isLoading, refreshError) {
+            scope.launch { fetchMessages() }
+        }
         Box(modifier = Modifier.weight(1f)) {
             when {
                 isLoading && chatState == null -> LoadingStateView("加载中...")
@@ -275,6 +334,12 @@ fun ChatRoomScreen(
             }
         }
 
+        if (pendingNew && listState.canScrollBackward) {
+            TextButton(onClick = {
+                pendingNew = false
+                listState.requestScrollToItem(0)
+            }, modifier = Modifier.fillMaxWidth()) { Text("查看新消息") }
+        }
         VefansHairline()
         Column(
             modifier = Modifier
@@ -283,7 +348,7 @@ fun ChatRoomScreen(
         ) {
             if (showEmojiPanel) {
                 FlowRow(
-                    modifier = Modifier
+                    modifier = Modifier.heightIn(max = 180.dp).verticalScroll(rememberScrollState())
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -323,8 +388,8 @@ fun ChatRoomScreen(
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 IconButton(
-                    onClick = { showEmojiPanel = !showEmojiPanel },
-                    modifier = Modifier.size(36.dp)
+                    onClick = { if (!showEmojiPanel) keyboard?.hide(); showEmojiPanel = !showEmojiPanel },
+                    modifier = Modifier.size(48.dp)
                 ) {
                     Icon(
                         Icons.Outlined.EmojiEmotions,

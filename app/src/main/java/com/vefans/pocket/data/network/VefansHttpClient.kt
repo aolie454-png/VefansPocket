@@ -1,5 +1,7 @@
 package com.vefans.pocket.data.network
 
+import okhttp3.RequestBody
+import okio.BufferedSink
 import android.content.Context
 import android.os.Build
 import coil.ImageLoader
@@ -12,9 +14,18 @@ import okhttp3.Dispatcher
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.Response
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+
+// A retryable HTTP status must never replay a write, even within OkHttp.
+internal fun RequestBody.singleSubmission(): RequestBody = object : RequestBody() {
+    override fun contentType() = this@singleSubmission.contentType()
+    override fun contentLength() = this@singleSubmission.contentLength()
+    override fun isOneShot() = true
+    override fun writeTo(sink: BufferedSink) = this@singleSubmission.writeTo(sink)
+}
 
 class MirrorFailoverInterceptor(
     private val mirrorManager: MirrorManager
@@ -39,63 +50,65 @@ class MirrorFailoverInterceptor(
             listOf(mirrorManager.activeMirror.value)
         }
 
-        var lastException: IOException? = null
-        var lastResponse: Response? = null
-
-        for ((index, mirrorBase) in candidates.withIndex()) {
-            val targetBase = mirrorBase.toHttpUrlOrNull() ?: continue
-            val targetUrl = origUrl.newBuilder()
-                .scheme(targetBase.scheme)
-                .host(targetBase.host)
-                .port(targetBase.port)
-                .build()
-
-            val reqBuilder = original.newBuilder()
-                .url(targetUrl)
-                .header("User-Agent", VefansHttpClient.DESKTOP_USER_AGENT)
-                .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-            if (original.header("Referer").isNullOrBlank()) {
-                reqBuilder.header("Referer", "$mirrorBase/portal.php")
-            }
-            val requestWithHeaders = reqBuilder.build()
-
-            val startNs = System.nanoTime()
-            try {
-                lastResponse?.close()
-                val response = chain.proceed(requestWithHeaders)
-                val latencyMs = (System.nanoTime() - startNs) / 1_000_000L
-
-                val isSafeMethod = original.method.equals("GET", ignoreCase = true) ||
-                    original.method.equals("HEAD", ignoreCase = true)
-                val isKnownPartial500 = origUrl.encodedPath.endsWith("space.php", ignoreCase = true) &&
-                    origUrl.query?.contains("viewpro", ignoreCase = true) == true
-                if (response.code in 500..599 && isSafeMethod && !isKnownPartial500 && index < candidates.lastIndex) {
-                    mirrorManager.markMirrorResult(mirrorBase, online = false)
-                    lastResponse = response
-                    continue
-                }
-
-                if (response.code < 500) {
-                    mirrorManager.markMirrorResult(mirrorBase, online = true, latencyMs = latencyMs)
-                }
-                if (index > 0 && response.code < 500) {
-                    mirrorManager.selectMirror(mirrorBase, notifyUser = true)
-                }
-                return response
-            } catch (io: IOException) {
-                if (!original.method.equals("GET", ignoreCase = true) &&
-                    !original.method.equals("HEAD", ignoreCase = true)
-                ) {
-                    throw io
-                }
-                mirrorManager.markMirrorResult(mirrorBase, online = false)
-                lastException = io
-            }
+        return tryMirrors(original, candidates, chain::proceed, mirrorManager::markMirrorResult) {
+            mirrorManager.selectMirror(it, notifyUser = true)
         }
-
-        lastResponse?.let { return it }
-        throw lastException ?: IOException("所有镜像线路均无法连接，请检查网络或在「我的 → 设置 → 站点线路」中添加可用域名")
     }
+}
+
+internal fun tryMirrors(
+    original: Request,
+    candidates: List<String>,
+    proceed: (Request) -> Response,
+    report: (String, Boolean, Long?) -> Unit,
+    select: (String) -> Unit
+): Response {
+    var lastException: IOException? = null
+    val origUrl = original.url
+    val safe = original.method.equals("GET", true) || original.method.equals("HEAD", true)
+    val partialProfile = origUrl.encodedPath.endsWith("space.php", true) &&
+        origUrl.query?.contains("viewpro", true) == true
+    val routes = candidates.mapNotNull { base -> base.toHttpUrlOrNull()?.let { base to it } }
+
+    for ((index, route) in routes.withIndex()) {
+        val (mirrorBase, targetBase) = route
+        val targetUrl = origUrl.newBuilder()
+            .scheme(targetBase.scheme)
+            .host(targetBase.host)
+            .port(targetBase.port)
+            .build()
+
+        val reqBuilder = original.newBuilder()
+            .url(targetUrl)
+            .header("User-Agent", VefansHttpClient.DESKTOP_USER_AGENT)
+            .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+        if (original.header("Referer").isNullOrBlank()) {
+            reqBuilder.header("Referer", "$mirrorBase/portal.php")
+        }
+        val requestWithHeaders = reqBuilder.build()
+
+        val startNs = System.nanoTime()
+        try {
+            val response = proceed(requestWithHeaders)
+            val latencyMs = (System.nanoTime() - startNs) / 1_000_000L
+
+            if (response.code in 500..599 && safe && !partialProfile && index < routes.lastIndex) {
+                response.close()
+                report(mirrorBase, false, null)
+                continue
+            }
+            if (response.code < 500) {
+                report(mirrorBase, true, latencyMs)
+                if (index > 0) select(mirrorBase)
+            }
+            return response
+        } catch (io: IOException) {
+            if (!safe) throw io
+            report(mirrorBase, false, null)
+            lastException = io
+        }
+    }
+    throw lastException ?: IOException("所有镜像线路均无法连接，请检查网络或在「我的 → 设置 → 站点线路」中添加可用域名")
 }
 
 class VefansHttpClient(
@@ -130,6 +143,14 @@ class VefansHttpClient(
 
     val submitClient: OkHttpClient = okHttpClient.newBuilder()
         .retryOnConnectionFailure(false)
+        .addInterceptor { chain ->
+            val req = chain.request()
+            val body = req.body
+            chain.proceed(if (req.method == "POST" && body != null)
+                req.newBuilder().post(body.singleSubmission()).build() else req)
+        }
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
         .build()
 
     // Dedicated high-concurrency client for images/avatars/medals so they never queue behind HTML requests
@@ -170,8 +191,5 @@ class VefansHttpClient(
     companion object {
         const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-
-        val POST_USER_AGENT: String
-            get() = "Mozilla/5.0 (Linux; Android ${Build.VERSION.RELEASE}; VefansPocket Build/VefansPocket) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
     }
 }

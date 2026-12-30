@@ -474,8 +474,9 @@ class VefansHtmlParser(
         for (tbody in threadBodies) {
             val idAttr = tbody.id()
             val isSticky = idAttr.startsWith("stickthread_")
-            val tid = idAttr.substringAfter("_").takeIf { it.all(Char::isDigit) }
+            val tid = idAttr.substringAfter("_").takeIf { (it.toLongOrNull() ?: 0L) > 0 }
                 ?: extractTid(tbody.selectFirst("a[href*=viewthread]")?.attr("href"))
+                    ?.takeIf { (it.toLongOrNull() ?: 0L) > 0 }
                 ?: continue
 
             val titleSpan = tbody.selectFirst("span[id=thread_$tid]") ?: tbody.selectFirst("th")
@@ -1476,6 +1477,7 @@ class VefansHtmlParser(
         val c = raw?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
         if (c.startsWith("#")) {
             val hex = c.removePrefix("#")
+            if (hex.any { it !in '0'..'9' && it !in 'a'..'f' }) return null
             return when (hex.length) {
                 3 -> "#${hex[0]}${hex[0]}${hex[1]}${hex[1]}${hex[2]}${hex[2]}"
                 6 -> "#$hex"
@@ -2529,6 +2531,30 @@ class VefansHtmlParser(
         val uid = form?.selectFirst("input[name=uid]")?.attr("value").orEmpty()
         val hash = form?.selectFirst("input[name=hash]")?.attr("value").orEmpty()
 
+        val canUploadAttach = form?.selectFirst("input[name='attach[]'], #attachbody") != null
+        val hasAttachPerm = form?.selectFirst("[name='attachperm[]']") != null
+        val hasAttachPrice = form?.selectFirst("[name='attachprice[]']") != null
+        val hasReadPerm = form?.selectFirst("[name=readperm]") != null
+        val hasPrice = form?.selectFirst("[name=price]") != null
+        val hasTags = form?.selectFirst("[name=tags]") != null
+        val hasEmailNotify = form?.selectFirst("input[name=emailnotify]") != null
+        val hasAddToBlog = form?.selectFirst("input[name=addtoblog]") != null
+        val hasAnonymous = form?.selectFirst("input[name=isanonymous]") != null
+        val defaultUseSig = form?.selectFirst("input[name=usesig]")?.hasAttr("checked") ?: true
+
+        val formText = form?.text().orEmpty()
+        val maxAttachSizeKb = Regex("""文件尺寸[:：]?\s*小[于於]\s*(\d+(?:\.\d+)?)\s*kb""", RegexOption.IGNORE_CASE)
+            .find(formText)?.groupValues?.get(1)?.toDoubleOrNull()?.let { kotlin.math.round(it).toInt() }
+        val allowedAttachExts = Regex("""可用[扩擴]展名[:：]\s*([a-zA-Z0-9,\s]+)""")
+            .find(formText)?.groupValues?.get(1)
+            ?.split(',')
+            ?.map { it.trim().lowercase() }
+            ?.filter { it.isNotEmpty() && it.length <= 8 }
+            .orEmpty()
+        val maxPrice = form?.selectFirst("[name=price]")?.parent()?.text()?.let { text ->
+            Regex("""最高\s*(\d+)""").find(text)?.groupValues?.get(1)?.toIntOrNull()
+        }
+
         return NewThreadFormMeta(
             pollFields = if (poll && form != null) pollFields(form) else null,
             fid = fid,
@@ -2536,9 +2562,22 @@ class VefansHtmlParser(
             formHash = formHash,
             actionUrl = action,
             typeOptions = types,
+            canUploadAttach = canUploadAttach,
             postTime = postTime,
             uid = uid,
-            hash = hash
+            hash = hash,
+            hasAttachPerm = hasAttachPerm,
+            hasAttachPrice = hasAttachPrice,
+            hasReadPerm = hasReadPerm,
+            hasPrice = hasPrice,
+            hasTags = hasTags,
+            hasEmailNotify = hasEmailNotify,
+            hasAddToBlog = hasAddToBlog,
+            hasAnonymous = hasAnonymous,
+            defaultUseSig = defaultUseSig,
+            maxAttachSizeKb = maxAttachSizeKb,
+            allowedAttachExts = allowedAttachExts,
+            maxPrice = maxPrice
         )
     }
 
@@ -2589,7 +2628,8 @@ class VefansHtmlParser(
             """(?:\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?\s+|\d{1,2}[-/月]\d{1,2}日?\s+|(?:今天|昨天|前天)\s*)?\d{1,2}:\d{2}(?::\d{2})?|(?:刚刚|\d+\s*(?:秒|分钟|小时)前)"""
         )
 
-        for ((idx, rawEl) in blockElements.withIndex()) {
+        val occurrences = mutableMapOf<String, Int>()
+        for (rawEl in blockElements) {
             val el = rawEl.clone()
 
             // Extract timestamp early (from explicit tags, attributes, raw text before stripping controls, or JS params)
@@ -2800,9 +2840,16 @@ class VefansHtmlParser(
             val fallbacks = if (explicitAvatar != null) uidCandidates else uidCandidates.drop(1)
 
             val finalAuthor = author.ifBlank { "车友" }
+            // The server returns a sliding window. A row index changes when the oldest message expires.
+            val fingerprint = listOf(finalAuthor, timestamp, remaining, quoteText, imageUrls, smileyUrls).hashCode()
+            val serverId = rawEl.attr("data-id").ifBlank { rawEl.attr("data-msgid") }
+                .ifBlank { rawEl.id().takeIf { it.matches(Regex("""(?:msg|chat)_?[0-9]+""")) }.orEmpty() }
+            val key = if (serverId.isBlank()) "chat_$fingerprint" else "server_$serverId"
+            val occurrence = occurrences.getOrDefault(key, 0)
+            occurrences[key] = occurrence + 1
             messages.add(
                 ChatMessage(
-                    id = "chat_${idx}_${finalAuthor.hashCode()}_${timestamp}_${remaining.hashCode()}_${imageUrls.size}",
+                    id = "${key}_$occurrence",
                     author = finalAuthor,
                     uid = uid,
                     avatarUrl = primaryAvatar,
@@ -3164,6 +3211,48 @@ class VefansHtmlParser(
             ?.takeIf { it.isNotBlank() }
             ?: hiddenFields["typeid"]?.takeIf { it.isNotBlank() }
 
+        val existingAttachments = linkedMapOf<String, AttachmentItem>()
+        form.select("a[href*=attachment.php?aid=], a[href*=aid=]").forEach { link ->
+            val href = link.attr("href")
+            val aid = Regex("""[?&]aid=(\d+)""").find(href)?.groupValues?.get(1) ?: return@forEach
+            if (aid in existingAttachments) return@forEach
+            val name = link.text().trim().ifBlank { "附件 #$aid" }
+            val ext = name.substringAfterLast('.', "").lowercase()
+            val isImg = ext in setOf("jpg", "jpeg", "png", "gif", "webp", "bmp")
+            val downloadUrl = resolveUrl(href)
+            existingAttachments[aid] = AttachmentItem(
+                aid = aid,
+                fileName = name,
+                downloadUrl = downloadUrl,
+                previewImageUrl = if (isImg) downloadUrl else null,
+                isImage = isImg
+            )
+        }
+        form.select("input[name='attachdelete[]'], input[name^=attachdesc]").forEach { input ->
+            val aid = if (input.attr("name") == "attachdelete[]") {
+                input.attr("value").trim()
+            } else {
+                Regex("""attachdesc\[(\d+)]""").find(input.attr("name"))?.groupValues?.get(1).orEmpty()
+            }
+            if (aid.isBlank() || !aid.all(Char::isDigit) || aid in existingAttachments) return@forEach
+            val row = input.closest("tr") ?: input.parent()
+            val rowLink = row?.selectFirst("a[href*=attachment], a[href*=aid=$aid]")
+            val name = rowLink?.text()?.trim().orEmpty().ifBlank { "附件 #$aid" }
+            val ext = name.substringAfterLast('.', "").lowercase()
+            val isImg = ext in setOf("jpg", "jpeg", "png", "gif", "webp", "bmp") ||
+                row?.selectFirst("img[src*=attachments/]") != null
+            val url = row?.selectFirst("img[src*=attachments/]")?.attr("src")?.takeIf { it.isNotBlank() }
+                ?.let(resolveUrl)
+                ?: resolveUrl("attachment.php?aid=$aid&noupdate=yes")
+            existingAttachments[aid] = AttachmentItem(
+                aid = aid,
+                fileName = name,
+                downloadUrl = resolveUrl("attachment.php?aid=$aid"),
+                previewImageUrl = if (isImg) url else null,
+                isImage = isImg
+            )
+        }
+
         return EditPostFormState(
             tid = tid,
             pid = pid,
@@ -3173,7 +3262,8 @@ class VefansHtmlParser(
             subject = subjectVal,
             message = messageVal,
             typeId = selectedTypeId,
-            hiddenFields = hiddenFields
+            hiddenFields = hiddenFields,
+            existingAttachments = existingAttachments.values.toList()
         )
     }
 

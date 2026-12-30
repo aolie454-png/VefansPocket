@@ -1,5 +1,7 @@
 package com.vefans.pocket.ui.screens.search
 
+import androidx.compose.foundation.layout.navigationBarsPadding
+import com.vefans.pocket.ui.components.PageFeedback
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -39,6 +41,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -49,6 +53,8 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.vefans.pocket.data.model.SearchPageData
 import com.vefans.pocket.data.model.SearchResultItem
 import com.vefans.pocket.data.repository.ActionResult
@@ -69,6 +75,39 @@ import com.vefans.pocket.ui.theme.VefansTheme
 import com.vefans.pocket.ui.theme.boardTagColors
 import kotlinx.coroutines.launch
 
+// Owned by the search back-stack entry. Popping that entry discards its results.
+internal data class SearchRequest(val keyword: String, val page: Int, val url: String?)
+
+internal class SearchState : ViewModel() {
+    var request by mutableStateOf<SearchRequest?>(null)
+    var query by mutableStateOf("")
+    var resultVersion by mutableIntStateOf(0)
+        private set
+    var busy by mutableStateOf(false)
+        private set
+    var result by mutableStateOf<SearchPageData?>(null)
+        private set
+    var error by mutableStateOf<String?>(null)
+        private set
+
+    suspend fun runSearch(load: suspend () -> ActionResult<SearchPageData>) {
+        if (busy) return
+        busy = true
+        error = null
+        try {
+            when (val response = load()) {
+                is ActionResult.Success -> {
+                    result = response.data
+                    resultVersion++
+                }
+                is ActionResult.Error -> error = response.message
+            }
+        } finally {
+            busy = false
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SearchScreen(
@@ -81,44 +120,39 @@ fun SearchScreen(
     val colors = VefansTheme.colors
     val dimens = VefansTheme.dimens
     val scope = rememberCoroutineScope()
-    val listState = rememberLazyListState()
     val keyboardController = LocalSoftwareKeyboardController.current
     val avatarCache by repository.avatarCache.collectAsState()
 
-    var query by remember { mutableStateOf("") }
-    var isSearching by remember { mutableStateOf(false) }
-    var result by remember { mutableStateOf<SearchPageData?>(null) }
-    var errorMsg by remember { mutableStateOf<String?>(null) }
+    val session by repository.session.collectAsState()
+    val owner = session?.username
+    val search: SearchState = viewModel(key = "search:$owner")
+    var query by search::query
+    // A new search/page starts at the top. Back restores the saved index and pixel offset.
+    val listState = key(owner, search.resultVersion) { rememberLazyListState() }
+    val isSearching = search.busy
+    val result = search.result
+    val errorMsg = search.error?.let { "「" + search.request?.keyword.orEmpty() + "」搜索失败，" + it }
 
-    fun executeSearch(keyword: String, page: Int = 1, nextUrl: String? = null) {
+    fun executeSearch(keyword: String, page: Int = 1, nextUrl: String? = null, updateInput: Boolean = true) {
         val clean = keyword.trim()
-        if (clean.isEmpty()) return
-        query = clean
+        if (clean.isEmpty() || search.busy) return
+        search.request = SearchRequest(clean, page, nextUrl)
+        if (updateInput) query = clean
         keyboardController?.hide()
         scope.launch {
-            isSearching = true
-            errorMsg = null
-            try {
-                when (val res = repository.searchThreads(clean, page, nextUrl)) {
-                    is ActionResult.Success -> result = res.data
-                    is ActionResult.Error -> errorMsg = res.message
-                }
-            } finally {
-                isSearching = false
-            }
+            search.runSearch { repository.searchThreads(clean, page, nextUrl) }
         }
     }
 
-    LaunchedEffect(result) {
-        if (result != null && !isSearching) {
-            runCatching { listState.scrollToItem(0) }
-        }
+    fun retrySearch() {
+        search.request?.let { executeSearch(it.keyword, it.page, it.url, updateInput = false) }
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(colors.canvas)
+            .navigationBarsPadding()
     ) {
         VefansTopBar(
             title = "站内搜索",
@@ -163,11 +197,15 @@ fun SearchScreen(
             )
         }
 
+        if (result != null && query.trim() != result.keyword) {
+            Text("当前显示「" + result.keyword + "」的结果", Modifier.padding(horizontal = dimens.screenHorizontalPadding))
+        }
+        if (result != null) PageFeedback(isSearching, errorMsg, ::retrySearch)
         when {
-            isSearching -> LoadingStateView("正在站内搜索「$query」...")
-            errorMsg != null -> ErrorStateView(
-                message = errorMsg ?: "搜索失败",
-                onRetry = { executeSearch(query) }
+            isSearching && result == null -> LoadingStateView("正在站内搜索「$query」...")
+            errorMsg != null && result == null -> ErrorStateView(
+                message = errorMsg,
+                onRetry = ::retrySearch
             )
             result == null -> {
                 Column(
@@ -234,7 +272,7 @@ fun SearchScreen(
                 }
             }
             else -> {
-                val data = result!!
+                val data = result
                 if (data.results.isEmpty()) {
                     Box(
                         modifier = Modifier
@@ -281,7 +319,7 @@ fun SearchScreen(
                                     totalPages = data.totalPages,
                                     onSelectPage = { target ->
                                         val targetUrl = data.urlForPage(target)
-                                        executeSearch(data.keyword, target, targetUrl)
+                                        executeSearch(data.keyword, target, targetUrl, updateInput = false)
                                     },
                                     modifier = Modifier.padding(
                                         horizontal = dimens.screenHorizontalPadding,

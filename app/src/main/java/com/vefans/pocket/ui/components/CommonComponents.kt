@@ -1,5 +1,10 @@
 package com.vefans.pocket.ui.components
 
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -109,7 +114,7 @@ fun VefansTopBar(
             verticalAlignment = Alignment.CenterVertically
         ) {
             if (onBack != null) {
-                IconButton(onClick = onBack, modifier = Modifier.size(40.dp)) {
+                IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
                         contentDescription = "返回",
@@ -807,103 +812,116 @@ fun VefansPaginationBar(
     var showJumpDialog by remember { mutableStateOf(false) }
     val tokens = remember(currentPage, totalPages) { buildPaginationTokens(currentPage, totalPages) }
 
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 14.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        // Prev button
-        Surface(
-            shape = RoundedCornerShape(8.dp),
-            color = colors.surface,
-            border = BorderStroke(0.75.dp, colors.hairline),
-            modifier = Modifier
-                .size(34.dp)
-                .clickable(enabled = currentPage > 1) { onSelectPage(currentPage - 1) }
+    BoxWithConstraints(modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 10.dp)) {
+        val scale = LocalDensity.current.fontScale
+        val visibleTokens = if (tokens.size == 7 && compactPager(maxWidth.value, 7, totalPages, scale)) {
+            // Keep the neighbouring pages and both jump controls on phone widths.
+            tokens.subList(1, 6)
+        } else tokens
+        val compact = compactPager(maxWidth.value, visibleTokens.size, totalPages, scale)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Outlined.NavigateBefore,
-                    contentDescription = "上一页",
-                    tint = if (currentPage > 1) colors.inkPrimary else colors.inkMuted.copy(alpha = 0.45f),
-                    modifier = Modifier.size(18.dp)
-                )
+            // Prev button
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = colors.surface,
+                border = BorderStroke(0.75.dp, colors.hairline),
+                modifier = Modifier
+                    .size(48.dp)
+                    .clickable(enabled = currentPage > 1) { onSelectPage(currentPage - 1) }
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Outlined.NavigateBefore,
+                        contentDescription = "上一页",
+                        tint = if (currentPage > 1) colors.inkPrimary else colors.inkMuted.copy(alpha = 0.45f),
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
             }
-        }
 
-        // Numbered page pills & ellipsis
-        tokens.forEach { token ->
-            when (token) {
-                is PaginationToken.Page -> {
-                    val active = token.number == currentPage
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = if (active) colors.primary else colors.surface,
-                        border = if (active) null else BorderStroke(0.75.dp, colors.hairline),
-                        modifier = Modifier
-                            .height(34.dp)
-                            .defaultMinSize(minWidth = 34.dp)
-                            .clickable(enabled = !active) { onSelectPage(token.number) }
-                    ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier.padding(horizontal = 8.dp)
+            // Numbered page pills & ellipsis
+            if (compact) {
+                androidx.compose.material3.TextButton(
+                    onClick = { showJumpDialog = true },
+                    modifier = Modifier.weight(1f, fill = false)
+                ) {
+                    Text("$currentPage / $totalPages · 跳页", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            } else visibleTokens.forEach { token ->
+                when (token) {
+                    is PaginationToken.Page -> {
+                        val active = token.number == currentPage
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (active) colors.primary else colors.surface,
+                            border = if (active) null else BorderStroke(0.75.dp, colors.hairline),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .defaultMinSize(minWidth = 48.dp)
+                                .clickable(enabled = !active) { onSelectPage(token.number) }
                         ) {
-                            Text(
-                                text = token.number.toString(),
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 13.sp,
-                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                                color = if (active) colors.onPrimary else colors.inkPrimary,
-                                maxLines = 1
-                            )
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 8.dp)
+                            ) {
+                                Text(
+                                    text = token.number.toString(),
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = if (active) colors.onPrimary else colors.inkPrimary,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                    is PaginationToken.Ellipsis -> {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = colors.surfaceRaised,
+                            modifier = Modifier
+                                .height(48.dp)
+                                .defaultMinSize(minWidth = 48.dp)
+                                .clickable { showJumpDialog = true }
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 6.dp)
+                            ) {
+                                Text(
+                                    text = "···",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.inkSecondary,
+                                    maxLines = 1
+                                )
+                            }
                         }
                     }
                 }
-                is PaginationToken.Ellipsis -> {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = colors.surfaceRaised,
-                        modifier = Modifier
-                            .height(34.dp)
-                            .defaultMinSize(minWidth = 32.dp)
-                            .clickable { showJumpDialog = true }
-                    ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier.padding(horizontal = 6.dp)
-                        ) {
-                            Text(
-                                text = "···",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.inkSecondary,
-                                maxLines = 1
-                            )
-                        }
-                    }
-                }
             }
-        }
 
-        // Next button
-        Surface(
-            shape = RoundedCornerShape(8.dp),
-            color = colors.surface,
-            border = BorderStroke(0.75.dp, colors.hairline),
-            modifier = Modifier
-                .size(34.dp)
-                .clickable(enabled = currentPage < totalPages) { onSelectPage(currentPage + 1) }
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Outlined.NavigateNext,
-                    contentDescription = "下一页",
-                    tint = if (currentPage < totalPages) colors.inkPrimary else colors.inkMuted.copy(alpha = 0.45f),
-                    modifier = Modifier.size(18.dp)
-                )
+            // Next button
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = colors.surface,
+                border = BorderStroke(0.75.dp, colors.hairline),
+                modifier = Modifier
+                    .size(48.dp)
+                    .clickable(enabled = currentPage < totalPages) { onSelectPage(currentPage + 1) }
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Outlined.NavigateNext,
+                        contentDescription = "下一页",
+                        tint = if (currentPage < totalPages) colors.inkPrimary else colors.inkMuted.copy(alpha = 0.45f),
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
             }
         }
     }
@@ -932,11 +950,12 @@ fun VefansJumpPageDialog(
     onJump: (Int) -> Unit
 ) {
     val colors = VefansTheme.colors
-    var input by remember(currentPage) { mutableStateOf(currentPage.toString()) }
+    var input by remember(currentPage) { mutableStateOf("") }
+    val focus = remember { FocusRequester() }
+    val validPage = input.toIntOrNull()?.takeIf { it in 1..totalPages }
 
     fun submit() {
-        val target = input.toIntOrNull()?.coerceIn(1, totalPages) ?: currentPage
-        onJump(target)
+        validPage?.let(onJump)
     }
 
     Dialog(onDismissRequest = onDismiss) {
@@ -984,7 +1003,7 @@ fun VefansJumpPageDialog(
                     BasicTextField(
                         value = input,
                         onValueChange = { raw ->
-                            input = raw.filter(Char::isDigit).take(6)
+                            input = raw.filter(Char::isDigit).take(10)
                         },
                         singleLine = true,
                         textStyle = TextStyle(
@@ -999,10 +1018,12 @@ fun VefansJumpPageDialog(
                             imeAction = ImeAction.Go
                         ),
                         keyboardActions = KeyboardActions(onGo = { submit() }),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth().focusRequester(focus)
                     )
                 }
 
+                LaunchedEffect(focus) { focus.requestFocus() }
+                if (input.isNotEmpty() && validPage == null) Text("页码范围为 1 到 $totalPages")
                 // Quick shortcuts: 首页 / 末页
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1063,6 +1084,7 @@ fun VefansJumpPageDialog(
                     }
                     VefansPrimaryButton(
                         text = "跳转",
+                        enabled = validPage != null,
                         onClick = ::submit,
                         modifier = Modifier.weight(1f)
                     )
@@ -1171,4 +1193,32 @@ fun VerifiedModBadgeCard(
             )
         }
     }
+}
+
+@Composable
+internal fun DiscardChangesDialog(onKeep: () -> Unit, onDiscard: () -> Unit) {
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onKeep,
+        title = { Text("放弃未保存的修改？") },
+        confirmButton = { androidx.compose.material3.TextButton(onClick = onDiscard) { Text("放弃修改") } },
+        dismissButton = { androidx.compose.material3.TextButton(onClick = onKeep) { Text("继续编辑") } }
+    )
+}
+
+@Composable
+internal fun PageFeedback(loading: Boolean, error: String?, retry: () -> Unit) {
+    if (loading) {
+        androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
+    } else if (error != null) {
+        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(error, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.bodySmall, color = VefansTheme.colors.inkSecondary)
+            androidx.compose.material3.TextButton(onClick = retry) { Text("重试") }
+        }
+    }
+}
+
+internal fun compactPager(availableDp: Float, tokens: Int, total: Int, fontScale: Float): Boolean {
+    val cell = maxOf(48f, 16f + total.toString().length * 8f * fontScale)
+    return availableDp < 96f + cell * tokens + 4f * (tokens + 1)
 }

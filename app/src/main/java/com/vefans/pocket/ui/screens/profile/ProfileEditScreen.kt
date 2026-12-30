@@ -1,5 +1,7 @@
 package com.vefans.pocket.ui.screens.profile
 
+import androidx.activity.compose.BackHandler
+import com.vefans.pocket.ui.components.DiscardChangesDialog
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -127,47 +129,77 @@ fun ProfileEditScreen(
         mutableStateOf<Triple<String, List<ProfileSelectOption>, Pair<String, (String) -> Unit>>?>(null)
     }
 
-    fun applyLoaded(data: ProfileEditData) {
-        loadedData = data
-        nickname = data.nickname
-        customTitle = data.customTitle
-        gender = data.gender
-        birthday = data.birthday
-        location = data.location
-        site = data.site
-        qq = data.qq
-
-        avatarUrl = data.avatarUrl
-        avatarWidth = data.avatarWidth
-        avatarHeight = data.avatarHeight
-        pendingAvatarUpload?.localFile?.delete()
-        pendingAvatarUpload = null
-        devicePrefix = data.devicePrefix
-        favWork1 = data.favWork1
-        favWork2 = data.favWork2
-        favWork3 = data.favWork3
-        bio = data.bio
-        signature = data.signature
-
-        replyNotifyEnabled = data.replyNotify == "1"
-        showEmail = data.showEmail
-        newsletter = data.newsletter
-        email = data.email
-        questionId = data.questionId
-        oldPassword = ""
-        newPassword = ""
-        newPasswordConfirm = ""
-        securityAnswer = ""
+    // Security and notification fields submit separately even though they share one tab.
+    fun fields(section: Int): List<Any?> = when (section) {
+        0 -> listOf(nickname, customTitle, gender, birthday, location, site, qq)
+        1 -> listOf(avatarUrl, avatarWidth, avatarHeight, pendingAvatarUpload, devicePrefix,
+            favWork1, favWork2, favWork3, bio, signature)
+        2 -> listOf(replyNotifyEnabled, showEmail, newsletter)
+        else -> listOf(email, questionId, oldPassword, newPassword, newPasswordConfirm, securityAnswer)
     }
 
-    fun load() {
+    fun dirty(section: Int, data: ProfileEditData) = fields(section) != when (section) {
+        0 -> listOf(data.nickname, data.customTitle, data.gender, data.birthday, data.location, data.site, data.qq)
+        1 -> listOf(data.avatarUrl, data.avatarWidth, data.avatarHeight, null, data.devicePrefix,
+            data.favWork1, data.favWork2, data.favWork3, data.bio, data.signature)
+        2 -> listOf(data.replyNotify == "1", data.showEmail, data.newsletter)
+        else -> listOf(data.email, data.questionId, "", "", "", "")
+    }
+
+    fun applyLoaded(data: ProfileEditData, savedSection: Int?, submitted: List<Any?>?) {
+        val old = loadedData
+        fun replace(section: Int) = old == null || replaceProfileSection(
+            section == savedSection, fields(section) == submitted, dirty(section, old)
+        )
+        if (replace(0)) {
+            nickname = data.nickname
+            customTitle = data.customTitle
+            gender = data.gender
+            birthday = data.birthday
+            location = data.location
+            site = data.site
+            qq = data.qq
+        }
+        if (replace(1)) {
+            avatarUrl = data.avatarUrl
+            avatarWidth = data.avatarWidth
+            avatarHeight = data.avatarHeight
+            pendingAvatarUpload?.localFile?.delete()
+            pendingAvatarUpload = null
+            devicePrefix = data.devicePrefix
+            favWork1 = data.favWork1
+            favWork2 = data.favWork2
+            favWork3 = data.favWork3
+            bio = data.bio
+            signature = data.signature
+        }
+        if (replace(2)) {
+            replyNotifyEnabled = data.replyNotify == "1"
+            showEmail = data.showEmail
+            newsletter = data.newsletter
+        }
+        if (replace(3)) {
+            email = data.email
+            questionId = data.questionId
+            oldPassword = ""
+            newPassword = ""
+            newPasswordConfirm = ""
+            securityAnswer = ""
+        }
+        loadedData = data
+    }
+
+    fun load(savedSection: Int? = null, submitted: List<Any?>? = null) {
+        if (isLoading && loadedData != null) return
+        isLoading = true
         scope.launch {
-            isLoading = true
-            loadedData = null
             errorMsg = null
             when (val res = repository.loadProfileEditData()) {
-                is ActionResult.Success -> applyLoaded(res.data)
-                is ActionResult.Error -> errorMsg = res.message
+                is ActionResult.Success -> applyLoaded(res.data, savedSection, submitted)
+                is ActionResult.Error -> {
+                    errorMsg = res.message
+                    if (loadedData != null) Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
+                }
             }
             isLoading = false
         }
@@ -196,11 +228,23 @@ fun ProfileEditScreen(
         }
     }
 
+    var confirmDiscard by remember { mutableStateOf(false) }
+    fun exitProfile() {
+        if (isSaving || preparingAvatar) return
+        val data = loadedData
+        if (data != null && (0..3).any { dirty(it, data) }) confirmDiscard = true else onBack()
+    }
+    BackHandler { exitProfile() }
+    if (confirmDiscard) DiscardChangesDialog({ confirmDiscard = false }, onBack)
+
     fun saveCurrentTab() {
+        if (isSaving || isLoading || preparingAvatar) return
+        val section = selectedTab
+        val submitted = fields(section)
         val current = loadedData ?: return
         scope.launch {
             isSaving = true
-            val res = when (selectedTab) {
+            val res = when (section) {
                 0 -> repository.saveProfileBasic(
                     current = current,
                     nickname = nickname,
@@ -234,7 +278,7 @@ fun ProfileEditScreen(
             when (res) {
                 is ActionResult.Success -> {
                     Toast.makeText(context, res.data, Toast.LENGTH_SHORT).show()
-                    load()
+                    load(section, submitted)
                 }
                 is ActionResult.Error -> {
                     Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
@@ -253,11 +297,11 @@ fun ProfileEditScreen(
     ) {
         VefansTopBar(
             title = "编辑个人资料",
-            onBack = onBack,
+            onBack = ::exitProfile,
             actions = {
                 if (loadedData != null && selectedTab != 2) {
                     TextButton(
-                        enabled = !isSaving && !preparingAvatar,
+                        enabled = !isSaving && !isLoading && !preparingAvatar,
                         onClick = { saveCurrentTab() }
                     ) {
                         Text(
@@ -268,7 +312,7 @@ fun ProfileEditScreen(
                         )
                     }
                 } else {
-                    IconButton(onClick = { load() }, modifier = Modifier.size(38.dp)) {
+                    IconButton(enabled = !isLoading && !isSaving, onClick = { load() }, modifier = Modifier.size(38.dp)) {
                         Icon(Icons.Outlined.Refresh, "刷新", tint = colors.inkSecondary, modifier = Modifier.size(20.dp))
                     }
                 }
@@ -670,9 +714,10 @@ fun ProfileEditScreen(
                                         ) {
                                             VefansSecondaryButton(
                                                 text = "更新账号安全设置",
-                                                enabled = !isSaving && oldPassword.isNotBlank(),
+                                                enabled = !isSaving && !isLoading && oldPassword.isNotBlank(),
                                                 onClick = {
                                                     scope.launch {
+                                                        val submitted = fields(3)
                                                         isSaving = true
                                                         when (
                                                             val res = repository.saveProfileSecurity(
@@ -687,7 +732,7 @@ fun ProfileEditScreen(
                                                         ) {
                                                             is ActionResult.Success -> {
                                                                 Toast.makeText(context, res.data, Toast.LENGTH_SHORT).show()
-                                                                load()
+                                                                load(3, submitted)
                                                             }
                                                             is ActionResult.Error -> {
                                                                 Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
@@ -951,3 +996,6 @@ private fun ProfileSwitchRow(
         )
     }
 }
+
+internal fun replaceProfileSection(saved: Boolean, unchangedSinceSubmit: Boolean, dirty: Boolean) =
+    if (saved) unchangedSinceSubmit else !dirty

@@ -54,7 +54,12 @@ data class ThreadPoll(
     }
 }
 
-data class PollDraft(val text: String = "", val choices: String = "1", val days: String = "0")
+data class PollDraft(
+    val text: String = "",
+    val choices: String = "1",
+    val days: String = "0",
+    val visiblePoll: Boolean = false
+)
 
 data class PollFields(
     val optionName: String,
@@ -62,7 +67,8 @@ data class PollFields(
     val multipleValue: String,
     val hasMaxChoices: Boolean,
     val hasExpiration: Boolean,
-    val limit: Int?
+    val limit: Int?,
+    val visiblePollName: String? = null
 ) {
     fun encode(draft: PollDraft): List<Pair<String, String>> = buildList {
         val options = draft.text.lines().map { it.trim() }.filter { it.isNotEmpty() }
@@ -81,5 +87,6 @@ data class PollFields(
             require(days != null && days >= 0) { "请填写有效的投票天数" }
             add("expiration" to days.toString())
         }
+        if (draft.visiblePoll && visiblePollName != null) add(visiblePollName to "1")
     }
 }

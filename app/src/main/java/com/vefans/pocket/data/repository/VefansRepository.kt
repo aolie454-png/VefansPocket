@@ -22,6 +22,7 @@ import com.vefans.pocket.data.model.ForumPageData
 import com.vefans.pocket.data.model.ForumSmileyPack
 import com.vefans.pocket.data.model.LoginFormState
 import com.vefans.pocket.data.model.NewThreadFormMeta
+import com.vefans.pocket.data.model.NewThreadPostOptions
 import com.vefans.pocket.data.model.PollDraft
 import com.vefans.pocket.data.model.PendingUploadFile
 import com.vefans.pocket.data.model.PmConversation
@@ -272,6 +273,8 @@ class VefansRepository(
     private data class TimedEntry<T>(val data: T, val savedAtMs: Long = System.currentTimeMillis())
     @Volatile
     private var portalCache: TimedEntry<PortalData>? = null
+    data class ReadingPosition(val page: Int, val pid: String, val offset: Int)
+    internal val readingPositions = LruCache<String, ReadingPosition>(100)
     private val forumCache = LruCache<String, TimedEntry<ForumPageData>>(24)
     private val threadCache = LruCache<String, TimedEntry<ThreadDetailData>>(30)
     private val userProfileCache = LruCache<String, TimedEntry<AuthSession>>(30)
@@ -285,6 +288,7 @@ class VefansRepository(
     @Synchronized
     private fun resetAccountData() {
         sessionGeneration++
+        readingPositions.evictAll()
         recentChat = null
         inFlightPreviews.values.forEach { it.cancel() }
         inFlightPreviews.clear()
@@ -584,9 +588,9 @@ class VefansRepository(
                 file.fileName,
                 file.localFile.asRequestBody(file.mimeType.toMediaTypeOrNull())
             )
-            mp.addFormDataPart("attachperm[]", "0")
-            mp.addFormDataPart("attachprice[]", "0")
-            mp.addFormDataPart("attachdesc[]", "")
+            mp.addFormDataPart("attachperm[]", file.readPerm.filter(Char::isDigit).ifBlank { "0" })
+            mp.addFormDataPart("attachprice[]", file.price.filter(Char::isDigit).ifBlank { "0" })
+            mp.addFormDataPart("attachdesc[]", file.description)
         }
         val reqBuilder = Request.Builder().url(url).post(mp.build())
         if (!refererPath.isNullOrBlank()) {
@@ -779,10 +783,11 @@ class VefansRepository(
                 if (!response.isSuccessful) return@use null
                 val doc = Jsoup.parse(response.body?.string().orEmpty())
                 val refresh = doc.selectFirst("meta[http-equiv=refresh]")?.attr("content").orEmpty()
-                val resolvedTid = tid ?: parser.extractTid(response.request.url.toString())
+                val resolvedTid = parser.extractTid(response.request.url.toString())
                     ?: parser.extractTid(refresh)
                     ?: parser.extractTid(doc.selectFirst("#pid$pid a[href*=viewthread][href*=tid=]")?.attr("href"))
-                    ?: return@use null
+                    ?: tid ?: return@use null
+                if (tid != null && resolvedTid != tid) return@use null
                 val page = response.request.url.queryParameter("page")?.toIntOrNull()
                     ?: doc.selectFirst("div.pages strong, div.pages .current")?.text()?.trim()?.toIntOrNull()
                     ?: Regex("""[?&]page=(\d+)""").find(refresh)?.groupValues?.get(1)?.toIntOrNull()
@@ -1355,7 +1360,59 @@ class VefansRepository(
         }
     }.getOrElse { ActionResult.Error(it.message ?: "保存修改失败", it) }
 
-    class UnconfirmedReply(val checkedPage: ThreadDetailData?) : Exception()
+    data class PendingPost(
+        val tid: String, val fid: String, val boundary: Long, val page: Int,
+        val text: String, val imageCount: Int, val owner: String,
+        val started: Long = System.currentTimeMillis()
+    )
+
+    // This path is also used by the "重新核实" button. No form submission is reachable here.
+    suspend fun recheckPost(pending: PendingPost, automatic: Boolean = false): String? {
+        val account = _session.value ?: return null
+        val generation = sessionGeneration
+        if (pending.owner != account.username || pending.boundary <= 0 ||
+            System.currentTimeMillis() - pending.started !in 0L..1_800_000L) return null
+        suspend fun readThread(tid: String, page: Int): ThreadDetailData? {
+            checkAccount(generation)
+            val result = loadThread(tid, page, forceRefresh = true)
+            checkAccount(generation)
+            return (result as? ActionResult.Success)?.data?.takeIf {
+                it.accessDeniedMessage == null && it.tid == tid &&
+                    (it.fid.isBlank() || pending.fid.isBlank() || it.fid == pending.fid)
+            }
+        }
+        val waits = if (automatic) verificationWaits else listOf(0L)
+        if (pending.tid.isNotEmpty()) {
+            val codes = smileyPackCache.values.flatMap { it.items }
+            return scanReplyPages(pending.page, waits = waits, read = { readThread(pending.tid, it) }) {
+                it.findNewReply(pending.boundary, account, pending.text, codes, pending.imageCount)
+            }?.also { invalidateThreadCache(pending.tid) }
+        }
+
+        val match = scanTopicPages(waits, {
+            checkAccount(generation)
+            val result = loadForum(pending.fid, 1, orderBy = "dateline", forceRefresh = true)
+            checkAccount(generation)
+            (result as? ActionResult.Success)?.data?.takeIf { it.fid == pending.fid }
+        }) { it.findNewTopic(pending.boundary, account, pending.text) }
+        if (match != null) return match
+
+        // Use the UID route only. The name-only search would submit another form.
+        val uid = account.uid?.takeIf { it.isNotEmpty() && it.all(Char::isDigit) } ?: return null
+        val records = loadUserPublishedThreads(uid, account.username)
+        checkAccount(generation)
+        val candidate = (records as? ActionResult.Success)?.data?.results?.singleOrNull {
+            (it.tid.toLongOrNull() ?: 0) > pending.boundary && topicTitleMatches(it.title, pending.text)
+        } ?: return null
+        val detail = readThread(candidate.tid, 1) ?: return null
+        val opener = detail.poll?.opener ?: detail.posts.firstOrNull() ?: return null
+        return candidate.tid.takeIf {
+            detail.fid == pending.fid && topicTitleMatches(detail.title, pending.text) &&
+                isAccountAuthor(account, opener.author, opener.authorUid)
+        }
+    }
+
+    data class ReplyReceipt(val notice: String, val pid: String?)
 
     suspend fun postReply(
         fid: String,
@@ -1368,8 +1425,9 @@ class VefansRepository(
         replyTargetFloor: Int? = null,
         replyTargetAuthor: String? = null,
         attachmentIds: List<String> = emptyList(),
-        pendingFiles: List<PendingUploadFile> = emptyList()
-    ): ActionResult<String> = runCatching {
+        pendingFiles: List<PendingUploadFile> = emptyList(),
+        onSubmission: suspend (PendingPost?) -> Unit
+    ): ActionResult<ReplyReceipt> = runCatching {
         val generation = sessionGeneration
         val account = _session.value ?: return ActionResult.Error("请先登录")
         val postingAccount = account.username
@@ -1451,6 +1509,10 @@ class VefansRepository(
 
         // A lost response can follow a committed POST. Only GET requests may follow it.
         checkAccount(generation)
+        val pending = PendingPost(tid, resolvedFid, before?.replyBoundary() ?: 0,
+            before?.currentPage ?: 1, finalMessage, pendingFiles.count { it.isImage }, account.username)
+        onSubmission(pending)
+        checkAccount(generation)
         val respHtml = try {
             submitOnce(formHash)
         } catch (_: IOException) {
@@ -1458,44 +1520,52 @@ class VefansRepository(
         }
         checkAccount(generation)
         val respDoc = Jsoup.parse(respHtml)
+        var replyPid = receiptPid(respDoc)
         val error = Submission.REPLY.error(respHtml)
-        if (error != null && !error.startsWith(Submission.REPLY.unknown)) return ActionResult.Error(error)
+        if (error != null && !error.startsWith(Submission.REPLY.unknown)) {
+            onSubmission(null)
+            return ActionResult.Error(error)
+        }
         invalidateThreadCache(tid)
         if (error != null) {
-            val smileys = smileyPackCache.values.flatMap { it.items }
-            var checkedPage: ThreadDetailData? = null
-            val confirmed = verifyNewReply(before, account, finalMessage, smileys) { page ->
-                checkAccount(generation)
-                fresh(page)?.also { checkedPage = it }
-            }
-            if (!confirmed) {
-                return ActionResult.Error(Submission.REPLY.unknown, UnconfirmedReply(checkedPage))
-            }
-            invalidateThreadCache(tid)
+            // A direct redirect may already contain the new floor. Verify the thread ID first.
+            val form = respDoc.selectFirst("form#fastpostform[action*=tid=]")?.attr("action")
+            val direct = if (parser.extractTid(form) == tid && pending.boundary > 0) {
+                val detail = parser.parseThread(respHtml, tid, pending.page)
+                detail.findNewReply(pending.boundary, account, finalMessage,
+                    smileyPackCache.values.flatMap { it.items }, pending.imageCount)
+            } else null
+            replyPid = direct ?: recheckPost(pending, automatic = true)
+                ?: return ActionResult.Error(Submission.REPLY.unknown)
         }
         val msg = Submission.REPLY.receiptText(respHtml)
         if (resolvedFid == "43") runCatching { preferences.markNewbieCheckedIn(postingAccount) }
         val successText = if (Submission.moderated(msg)) {
             "回复已提交，等待版主审核"
         } else {
-            attachmentNotice(respDoc, tid, pendingFiles, false).removePrefix("，")
+            attachmentNotice(respDoc, tid, pendingFiles, false, replyPid).removePrefix("，")
         }
-        ActionResult.Success(successText)
+        checkAccount(generation)
+        ActionResult.Success(ReplyReceipt(successText, replyPid.takeUnless { Submission.moderated(msg) }))
     }.getOrElse {
         if (it is kotlinx.coroutines.CancellationException) throw it
         ActionResult.Error(it.message ?: "回复发送失败", it)
     }
 
+    private fun receiptPid(receipt: org.jsoup.nodes.Document): String? {
+        val link = receipt.selectFirst("div.box.message a[href*=viewthread], #messagetext a[href*=viewthread], .alert_info a[href*=viewthread]")
+            ?.attr("href").orEmpty()
+        return Regex("""(?:#pid|[?&]pid=)(\d+)""").find(link)?.groupValues?.get(1)
+    }
+
     // A post receipt alone cannot confirm that Discuz accepted its files.
     private suspend fun attachmentNotice(
-        receipt: org.jsoup.nodes.Document, tid: String?, files: List<PendingUploadFile>, firstPost: Boolean
+        receipt: org.jsoup.nodes.Document, tid: String?, files: List<PendingUploadFile>, firstPost: Boolean, confirmedPid: String? = null
     ): String {
         if (files.isEmpty()) return ""
         val unknown = "，附件请到原帖核对，勿重复提交"
         if (tid == null) return unknown
-        val link = receipt.selectFirst("div.box.message a[href*=viewthread], #messagetext a[href*=viewthread], .alert_info a[href*=viewthread]")
-            ?.attr("href").orEmpty()
-        val pid = Regex("""(?:#pid|[?&]pid=)(\d+)""").find(link)?.groupValues?.get(1)
+        val pid = confirmedPid ?: receiptPid(receipt)
         if (!firstPost && pid == null) return unknown
         val path = if (firstPost) "viewthread.php?tid=$tid" else "redirect.php?goto=findpost&ptid=$tid&pid=$pid"
         return runCatching {
@@ -1540,8 +1610,12 @@ class VefansRepository(
         typeId: String?,
         attachmentIds: List<String> = emptyList(),
         pendingFiles: List<PendingUploadFile> = emptyList(),
-        poll: PollDraft? = null
+        poll: PollDraft? = null,
+        options: NewThreadPostOptions = NewThreadPostOptions(),
+        onSubmission: suspend (PendingPost?) -> Unit
     ): ActionResult<String?> = runCatching {
+        val generation = sessionGeneration
+        val account = _session.value ?: return ActionResult.Error("请先登录")
         require((poll != null) == (meta.pollFields != null)) { "请重新加载发帖表单" }
         val extra = poll?.let { requireNotNull(meta.pollFields).encode(it) }.orEmpty()
         val referer = "post.php?action=newthread&fid=${meta.fid}" + if (poll != null) "&special=1" else ""
@@ -1554,6 +1628,7 @@ class VefansRepository(
             url.newBuilder().setQueryParameter("special", "1").build().toString()
         }
         if (pendingFiles.size > 9) return ActionResult.Error("最多添加 9 个附件")
+        val trimmedSubject = subject.trim()
         val trimmedMsg = message.trim()
         val body = buildString {
             append(trimmedMsg)
@@ -1574,32 +1649,93 @@ class VefansRepository(
             "posttime" to meta.postTime,
             "wysiwyg" to "0",
             "fid" to meta.fid,
-            "subject" to subject.trim(),
+            "subject" to trimmedSubject,
             "message" to body,
-            "usesig" to "1",
             "topicsubmit" to "true"
         )
+        if (options.usesig) fields["usesig"] = "1"
+        if (options.parseUrlOff) fields["parseurloff"] = "1"
+        if (options.smileyOff) fields["smileyoff"] = "1"
+        if (options.bbcodeOff) fields["bbcodeoff"] = "1"
+        if (options.emailNotify && meta.hasEmailNotify) fields["emailnotify"] = "1"
+        if (options.addToBlog && meta.hasAddToBlog) fields["addtoblog"] = "1"
+        if (options.isAnonymous && meta.hasAnonymous) fields["isanonymous"] = "1"
+        if (meta.hasReadPerm) {
+            options.readPerm.filter(Char::isDigit).takeIf { it.isNotEmpty() && it != "0" }?.let {
+                fields["readperm"] = it
+            }
+        }
+        if (meta.hasPrice) {
+            options.price.filter(Char::isDigit).takeIf { it.isNotEmpty() && it != "0" }?.let {
+                fields["price"] = it
+            }
+        }
+        if (meta.hasTags && options.tags.isNotBlank()) {
+            fields["tags"] = options.tags.trim()
+        }
         if (!typeId.isNullOrBlank()) fields["typeid"] = typeId
         attachmentIds.forEach { aid ->
             fields["attachnew[$aid][description]"] = ""
         }
 
-        val respHtml = if (pendingFiles.isNotEmpty()) {
-            postMultipartPostForm(
-                target, fields, pendingFiles, refererPath = referer, extraFields = extra
-            )
-        } else {
-            postForm(target, fields, refererPath = referer, extraFields = extra)
+        suspend fun freshForum(): ForumPageData? {
+            val result = loadForum(meta.fid, page = 1, orderBy = "dateline", forceRefresh = true)
+            checkAccount(generation)
+            return (result as? ActionResult.Success)?.data
         }
+        val before = freshForum()
+
+        // A lost response or direct redirect to viewthread.php can follow a committed POST.
+        // Only GET requests may follow it.
+        checkAccount(generation)
+        val pending = PendingPost("", meta.fid, before?.topicBoundary() ?: 0,
+            1, trimmedSubject, 0, account.username)
+        onSubmission(pending)
+        checkAccount(generation)
+        val respHtml = try {
+            if (pendingFiles.isNotEmpty()) {
+                postMultipartPostForm(
+                    target, fields, pendingFiles, refererPath = referer, extraFields = extra
+                )
+            } else {
+                postForm(target, fields, refererPath = referer, extraFields = extra)
+            }
+        } catch (_: IOException) {
+            ""
+        }
+        checkAccount(generation)
         val doc = Jsoup.parse(respHtml)
-        Submission.TOPIC.error(respHtml)?.let { return ActionResult.Error(it) }
-        val resultBox = doc.selectFirst("div.box.message, div.alert_info, #messagetext, .alert_right")
-        val moderated = Submission.moderated(resultBox?.text().orEmpty())
-        val newTid = if (moderated) null else parser.extractTid(resultBox?.selectFirst("a[href*=viewthread]")?.attr("href"))
+        val error = Submission.TOPIC.error(respHtml)
+        if (error != null && !error.startsWith(Submission.TOPIC.unknown)) {
+            onSubmission(null)
+            return ActionResult.Error(error)
+        }
         forumCache.evictAll()
         portalCache = null
-        ActionResult.Success(newTid, if (moderated) "主题已提交，等待审核" else "主题发布成功" + attachmentNotice(doc, newTid, pendingFiles, true))
-    }.getOrElse { ActionResult.Error(it.message ?: "发布主题失败", it) }
+
+        val newTid: String?
+        val moderated: Boolean
+        if (error != null) {
+            val confirmedTid = confirmTopicFromRedirect(before, respHtml, meta.fid, account, trimmedSubject, parser)
+                ?: recheckPost(pending, automatic = true)
+                ?: return ActionResult.Error(Submission.TOPIC.unknown)
+            forumCache.evictAll()
+            portalCache = null
+            newTid = confirmedTid
+            moderated = false
+        } else {
+            val msg = Submission.TOPIC.receiptText(respHtml)
+            moderated = Submission.moderated(msg)
+            val resultBox = doc.selectFirst("div.box.message, div.alert_info, #messagetext, .alert_right, .alert_success")
+            newTid = if (moderated) null else parser.extractTid(resultBox?.selectFirst("a[href*=viewthread]")?.attr("href"))
+        }
+        val notice = if (moderated) "主题已提交，等待审核" else "主题发布成功" + attachmentNotice(doc, newTid, pendingFiles, true)
+        checkAccount(generation)
+        ActionResult.Success(newTid, notice)
+    }.getOrElse {
+        if (it is kotlinx.coroutines.CancellationException) throw it
+        ActionResult.Error(it.message ?: "发布主题失败", it)
+    }
 
     suspend fun purchasePaidContent(buyUrl: String, tid: String): ActionResult<String> = runCatching {
         val confirmHtml = getHtml(buyUrl)

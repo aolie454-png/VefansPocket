@@ -1,5 +1,14 @@
 package com.vefans.pocket.ui.screens.thread
 
+import com.vefans.pocket.ui.screens.post.PendingPostNotice
+import androidx.activity.compose.BackHandler
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.delay
+import com.vefans.pocket.ui.components.PageFeedback
+import com.vefans.pocket.ui.components.DiscardChangesDialog
+import com.vefans.pocket.ui.screens.post.ReplyTarget
+import androidx.compose.runtime.saveable.rememberSaveable
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
@@ -59,6 +68,7 @@ import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.EmojiEmotions
 import androidx.compose.material.icons.outlined.FormatQuote
 import androidx.compose.material.icons.outlined.Image
@@ -118,6 +128,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -129,11 +140,15 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.vefans.pocket.data.model.AttachmentItem
 import com.vefans.pocket.data.model.EditPostFormState
@@ -148,6 +163,7 @@ import com.vefans.pocket.data.update.AppUpdateManager
 import com.vefans.pocket.ui.components.BilibiliPlayerDialog
 import com.vefans.pocket.ui.components.ErrorStateView
 import com.vefans.pocket.ui.components.ForumSmileyPicker
+import com.vefans.pocket.ui.components.LoadingStateView
 import com.vefans.pocket.ui.components.ImageLightboxDialog
 import com.vefans.pocket.ui.components.InlineBilibiliPlayerCard
 import com.vefans.pocket.ui.components.extractBilibiliDisplayId
@@ -170,6 +186,10 @@ import com.vefans.pocket.ui.components.VefansTopBar
 import com.vefans.pocket.data.model.PmConversation
 import com.vefans.pocket.ui.components.VerifiedModBadgeCard
 import com.vefans.pocket.ui.screens.messages.PmConversationChatSheet
+import com.vefans.pocket.ui.screens.post.PostPreviewContent
+import com.vefans.pocket.ui.screens.post.WysiwygEditorCanvas
+import com.vefans.pocket.ui.screens.post.WysiwygToolbar
+import com.vefans.pocket.ui.screens.post.rememberWysiwygEditorState
 import com.vefans.pocket.ui.theme.VefansTheme
 import com.vefans.pocket.ui.theme.boardTagColors
 import kotlinx.coroutines.launch
@@ -198,20 +218,26 @@ fun ThreadScreen(
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
 
-    var data by remember(tid) { mutableStateOf(repository.getCachedThread(tid, 1, null)) }
+    var currentPage by rememberSaveable(tid) { mutableIntStateOf(initialPage.coerceAtLeast(1)) }
+    var authorOnly by rememberSaveable(tid) { mutableStateOf(false) }
+    var opened by rememberSaveable(tid) { mutableStateOf(false) }
+    var originalAuthor by rememberSaveable(tid) { mutableStateOf(repository.getCachedThread(tid, 1, null)?.authorUid) }
+    var data by remember(tid) {
+        mutableStateOf(repository.getCachedThread(tid, currentPage, originalAuthor.takeIf { authorOnly }))
+    }
     var isLoading by remember(tid) { mutableStateOf(data == null) }
     var errorMsg by remember(tid) { mutableStateOf<String?>(null) }
-    var currentPage by remember(tid) { mutableIntStateOf(1) }
-    var authorOnly by remember(tid) { mutableStateOf(false) }
 
     // Reply composer states
     val draft = rememberPostDraft(repository, "reply:$tid")
     var replyText by draft::body
-    var quotingPost by remember(tid) { mutableStateOf<PostItem?>(null) }
-    var replyingPost by remember(tid) { mutableStateOf<PostItem?>(null) }
+    val quotingPost = draft.target?.takeIf { it.quote }
+    val replyingPost = draft.target?.takeUnless { it.quote }
     val replyFocusRequester = remember { FocusRequester() }
     var isSendingReply by remember { mutableStateOf(false) }
     var showSmileyBar by remember { mutableStateOf(false) }
+    val keyboard = LocalSoftwareKeyboardController.current
+    BackHandler(enabled = showSmileyBar) { showSmileyBar = false }
     val isUploadingAttach = draft.loading
     val pendingReplyFiles = draft.files
 
@@ -224,30 +250,57 @@ fun ThreadScreen(
     var ratingPost by remember(tid) { mutableStateOf<PostItem?>(null) }
     var editingPost by remember(tid) { mutableStateOf<PostItem?>(null) }
     var downloadingAttachment by remember(tid) { mutableStateOf<AttachmentItem?>(null) }
-    var pmTargetAuthor by remember(tid) { mutableStateOf<String?>(null) }
+    var pmTargetAuthor by rememberSaveable(tid) { mutableStateOf<String?>(null) }
     var activeBilibiliUrl by remember(tid) { mutableStateOf<String?>(null) }
     var showSharePoster by remember(tid) { mutableStateOf(false) }
 
-    var originalAuthor by remember(tid) { mutableStateOf(data?.authorUid) }
     var requestNumber by remember(tid) { mutableIntStateOf(0) }
     var voteConfirmed by remember(tid, isLoggedIn) { mutableStateOf(false) }
     var votePending by remember(tid, isLoggedIn) { mutableStateOf(false) }
     var voteError by remember(tid) { mutableStateOf<String?>(null) }
+    var highlighted by remember(tid) { mutableStateOf<String?>(null) }
+    var myReply by rememberSaveable(tid) { mutableStateOf<String?>(null) }
+    val reader = repository.session.value?.username.orEmpty()
+    val readingKey = "$tid:$reader"
+    var resume by remember(tid) {
+        mutableStateOf(repository.readingPositions.get(readingKey)?.takeIf {
+            !opened && initialPage == 1 && initialPid.isBlank() && !initialLast
+        })
+    }
+    LaunchedEffect(highlighted) {
+        if (highlighted != null) {
+            delay(2200)
+            highlighted = null
+        }
+    }
+    LaunchedEffect(listState, readingKey) {
+        snapshotFlow {
+            val first = listState.layoutInfo.visibleItemsInfo.firstOrNull()
+            val pid = first?.key as? String
+            val page = data
+            if (opened && !authorOnly && page != null && pid != null &&
+                page.posts.any { it.pid == pid } && (currentPage > 1 || first.index > 1 || first.offset < -300)
+            ) VefansRepository.ReadingPosition(currentPage, pid, (-first.offset).coerceAtLeast(0)) else null
+        }.collect { position ->
+            if (position != null && repository.session.value?.username.orEmpty() == reader) {
+                repository.readingPositions.put(readingKey, position)
+                resume = null
+            }
+        }
+    }
+
+    var retryPage by remember(tid) { mutableStateOf<(() -> Unit)?>(null) }
     fun load(
         targetPage: Int, onlyAuthor: Boolean, scrollTop: Boolean = true, forceRefresh: Boolean = false,
-        locate: Boolean = false, voteResult: ActionResult<Unit>? = null
+        locate: Boolean = false, voteResult: ActionResult<Unit>? = null,
+        destination: String = "", offset: Int = 0
     ) {
-        requestNumber++
-        val request = requestNumber
         val authorUid = if (onlyAuthor) (originalAuthor ?: return) else null
+        val request = ++requestNumber
+        retryPage = { load(targetPage, onlyAuthor, scrollTop, true, locate, voteResult, destination, offset) }
+        isLoading = true
+        errorMsg = null
         scope.launch {
-            if (!forceRefresh) {
-                val cached = repository.getCachedThread(tid, targetPage, authorUid)
-                if (cached != null) data = cached else isLoading = true
-            } else {
-                isLoading = true
-            }
-            errorMsg = null
             val res = repository.loadThread(tid, targetPage, authorUid, forceRefresh = forceRefresh)
             if (request != requestNumber) return@launch
             val refreshedPoll = (res as? ActionResult.Success)?.data?.poll
@@ -266,27 +319,39 @@ fun ThreadScreen(
                         authorUid = owner,
                         posts = res.data.posts.map { it.copy(isAuthor = it.authorUid == owner) }
                     )
+                    opened = true
+                    authorOnly = onlyAuthor
                     currentPage = targetPage
-                    if (locate && (initialPid.isNotEmpty() || initialLast)) {
-                        val index = if (initialLast) res.data.posts.lastIndex
-                            else res.data.posts.indexOfFirst { it.pid == initialPid }
-                        isLoading = false
+                    if ((locate && (initialLast || initialPid.isNotEmpty())) || destination.isNotEmpty()) {
+                        val index = if (locate && initialLast) res.data.posts.lastIndex
+                            else res.data.posts.indexOfFirst { it.pid == destination.ifEmpty { initialPid } }
                         if (index >= 0) {
-                            androidx.compose.runtime.withFrameNanos { }
-                            if (request == requestNumber) listState.scrollToItem(index + 1 + (res.data.poll?.let { it.options.size + it.intro.size + 2 + (if (it.opener != null) 1 else 0) } ?: 0))
+                            val pollRows = res.data.poll?.let {
+                                it.options.size + it.intro.size + 2 + (if (it.opener != null) 1 else 0)
+                            } ?: 0
+                            listState.requestScrollToItem(index + 1 + pollRows, offset)
+                            highlighted = res.data.posts[index].pid
+                            resume = null
+                            if (highlighted == myReply) myReply = null
                         } else {
                             Toast.makeText(context, "未找到指定楼层，已打开帖子", Toast.LENGTH_SHORT).show()
                         }
-                    } else if (scrollTop) listState.scrollToItem(0)
+                    } else if (scrollTop) listState.requestScrollToItem(0)
                 }
-                is ActionResult.Error -> errorMsg = res.message
+                is ActionResult.Error -> errorMsg = "第 ${targetPage} 页加载失败，${res.message}"
             }
             isLoading = false
         }
     }
 
-    LaunchedEffect(tid, initialPage, initialPid, initialLast) {
-        if (initialPage <= 1 && initialPid.isEmpty() && !initialLast) {
+    var initialRetry by remember { mutableIntStateOf(0) }
+    LaunchedEffect(tid, initialPage, initialPid, initialLast, initialRetry) {
+        retryPage = { initialRetry++ }
+        isLoading = true
+        errorMsg = null
+        if (opened) {
+            load(currentPage, authorOnly, scrollTop = false)
+        } else if (initialPage <= 1 && initialPid.isEmpty() && !initialLast) {
             load(1, false, scrollTop = false)
         } else {
             val first = repository.loadThread(tid, 1, forceRefresh = initialLast)
@@ -388,64 +453,102 @@ fun ThreadScreen(
         containerColor = colors.canvas,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
-            VefansTopBar(
-                title = data?.title?.takeIf { it.isNotBlank() } ?: initialTitle.ifBlank { "主题 #$tid" },
-                subtitle = buildString {
-                    data?.forumName?.takeIf { it.isNotBlank() }?.let {
-                        append(it.removeSurrounding("「", "」"))
-                        append(" · ")
-                    }
-                    data?.let { append("P${it.currentPage}/${it.totalPages}") }
-                }.takeIf { it.isNotBlank() },
-                onBack = onBack,
-                actions = {
-                    Surface(
-                        shape = dimens.badgeShape,
-                        color = if (authorOnly) colors.primary else colors.surface,
-                        border = BorderStroke(dimens.borderWidth, colors.hairline),
-                        modifier = Modifier
-                            .padding(end = 2.dp)
-                            .clickable(enabled = originalAuthor != null) {
-                                authorOnly = !authorOnly
-                                load(1, authorOnly)
-                            }
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically
+            Column {
+                VefansTopBar(
+                    title = data?.title?.takeIf { it.isNotBlank() } ?: initialTitle.ifBlank { "主题 #$tid" },
+                    subtitle = buildString {
+                        data?.forumName?.takeIf { it.isNotBlank() }?.let {
+                            append(it.removeSurrounding("「", "」"))
+                            append(" · ")
+                        }
+                        data?.let { append("P${it.currentPage}/${it.totalPages}") }
+                    }.takeIf { it.isNotBlank() },
+                    onBack = onBack,
+                    actions = {
+                        Surface(
+                            shape = dimens.badgeShape,
+                            color = if (authorOnly) colors.primary else colors.surface,
+                            border = BorderStroke(dimens.borderWidth, colors.hairline),
+                            modifier = Modifier
+                                .padding(end = 2.dp)
+                                .clickable(enabled = originalAuthor != null) {
+                                    load(1, !authorOnly)
+                                }
                         ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Person,
-                                contentDescription = "只看楼主",
-                                tint = if (authorOnly) colors.onPrimary else colors.inkSecondary,
-                                modifier = Modifier.size(13.dp)
-                            )
-                            Spacer(Modifier.width(3.dp))
-                            Text(
-                                text = "只看楼主",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (authorOnly) colors.onPrimary else colors.inkSecondary
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Person,
+                                    contentDescription = "只看楼主",
+                                    tint = if (authorOnly) colors.onPrimary else colors.inkSecondary,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Spacer(Modifier.width(3.dp))
+                                Text(
+                                    text = "只看楼主",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (authorOnly) colors.onPrimary else colors.inkSecondary
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = { showSharePoster = true },
+                            enabled = data != null,
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(Icons.Outlined.Share, "分享为图片", tint = colors.inkPrimary, modifier = Modifier.size(19.dp))
+                        }
+                        IconButton(
+                            onClick = {
+                                jumpInput = currentPage.toString()
+                                showJumpDialog = true
+                            },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(Icons.Outlined.SwapVert, "跳页", tint = colors.inkPrimary, modifier = Modifier.size(20.dp))
                         }
                     }
-                    IconButton(
-                        onClick = { showSharePoster = true },
-                        enabled = data != null,
-                        modifier = Modifier.size(38.dp)
-                    ) {
-                        Icon(Icons.Outlined.Share, "分享为图片", tint = colors.inkPrimary, modifier = Modifier.size(19.dp))
-                    }
-                    IconButton(
-                        onClick = {
-                            jumpInput = currentPage.toString()
-                            showJumpDialog = true
-                        },
-                        modifier = Modifier.size(38.dp)
-                    ) {
-                        Icon(Icons.Outlined.SwapVert, "跳页", tint = colors.inkPrimary, modifier = Modifier.size(20.dp))
+                )
+                if (data != null) PageFeedback(isLoading, errorMsg) { retryPage?.invoke() }
+                PendingPostNotice(draft, repository, isSendingReply) {
+                    myReply = it
+                    load(currentPage, authorOnly, scrollTop = false, forceRefresh = true)
+                }
+                val replyId = myReply
+                val position = resume
+                if (replyId != null || position != null) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        TextButton(enabled = !isLoading, onClick = {
+                            if (replyId != null) {
+                                isLoading = true
+                                val request = ++requestNumber
+                                scope.launch {
+                                    val target = repository.findPostLocation(tid, replyId)
+                                    if (request != requestNumber) return@launch
+                                    if (target?.first == tid) {
+                                        load(target.second, false, forceRefresh = true, destination = replyId)
+                                    } else {
+                                        isLoading = false
+                                        Toast.makeText(context, "暂时找不到回复，请稍后再试", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            } else if (position != null) {
+                                isLoading = true
+                                val request = ++requestNumber
+                                scope.launch {
+                                    val location = repository.findPostLocation(tid, position.pid)
+                                    if (request != requestNumber) return@launch
+                                    val page = location?.takeIf { it.first == tid }?.second ?: position.page
+                                    load(page, false, forceRefresh = true, destination = position.pid, offset = position.offset)
+                                }
+                            }
+                        }) { Text(if (replyId != null) "查看我的回复" else "继续上次阅读 · 第 ${position?.page} 页") }
+                        TextButton(onClick = { myReply = null; resume = null }) { Text("关闭") }
                     }
                 }
-            )
+            }
         },
         bottomBar = {
             val detail = data
@@ -463,10 +566,7 @@ fun ThreadScreen(
                         val activeTargetPost = quotingPost ?: replyingPost
                         val isQuoteMode = quotingPost != null
                         activeTargetPost?.let { tp ->
-                            val excerpt = remember(tp.pid) {
-                                tp.blocks.filterIsInstance<PostContentBlock.RichParagraph>()
-                                    .firstOrNull()?.plainText?.replace('\n', ' ')?.trim()?.take(60).orEmpty()
-                            }
+                            val excerpt = tp.excerpt.replace('\n', ' ').trim().take(60)
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -520,8 +620,7 @@ fun ThreadScreen(
                                         modifier = Modifier
                                             .size(18.dp)
                                             .clickable {
-                                                quotingPost = null
-                                                replyingPost = null
+                                                if (!isSendingReply) draft.target = null
                                             }
                                     )
                                 }
@@ -596,7 +695,7 @@ fun ThreadScreen(
                         ) {
                             IconButton(
                                 enabled = !isSendingReply,
-                                onClick = { showSmileyBar = !showSmileyBar },
+                                onClick = { if (!showSmileyBar) keyboard?.hide(); showSmileyBar = !showSmileyBar },
                                 modifier = Modifier.size(36.dp)
                             ) {
                                 Icon(Icons.Outlined.EmojiEmotions, "表情", tint = colors.inkSecondary)
@@ -655,23 +754,21 @@ fun ThreadScreen(
                                 )
                             }
                             IconButton(
-                                enabled = (replyText.isNotBlank() || pendingReplyFiles.isNotEmpty()) && !isSendingReply && !isUploadingAttach,
+                                enabled = !draft.pending && (replyText.isNotBlank() || pendingReplyFiles.isNotEmpty()) && !isSendingReply && !isUploadingAttach,
                                 onClick = {
                                     if (!isLoggedIn) {
                                         onOpenLogin()
                                         return@IconButton
                                     }
-                                    if (isSendingReply) return@IconButton
+                                    if (isSendingReply || draft.pending) return@IconButton
                                     val fid = data?.fid.orEmpty()
                                     val sentText = replyText
                                     val sentFiles = pendingReplyFiles.toList()
-                                    val quote = quotingPost
-                                    val reply = replyingPost
+                                    val quote = draft.target?.takeIf { it.quote }
+                                    val reply = draft.target?.takeUnless { it.quote }
+                                    val track = draft.prepare()
                                     isSendingReply = true
                                     scope.launch {
-                                        val excerpt = quote?.blocks
-                                            ?.filterIsInstance<PostContentBlock.RichParagraph>()
-                                            ?.firstOrNull()?.plainText
                                         try {
                                             when (val res = repository.postReply(
                                                 fid = fid,
@@ -680,25 +777,21 @@ fun ThreadScreen(
                                                 quotePid = quote?.pid,
                                                 quoteAuthor = quote?.author,
                                                 quoteTime = quote?.postTime,
-                                                quoteExcerpt = excerpt,
+                                                quoteExcerpt = quote?.excerpt,
                                                 replyTargetFloor = reply?.floorNumber,
                                                 replyTargetAuthor = reply?.author,
-                                                pendingFiles = sentFiles
+                                                pendingFiles = sentFiles, onSubmission = track
                                             )) {
                                                 is ActionResult.Success -> {
-                                                    if (quotingPost == quote) quotingPost = null
-                                                    if (replyingPost == reply) replyingPost = null
                                                     showSmileyBar = false
-                                                    if (draft.body == sentText && draft.files.toList() == sentFiles) draft.clear()
-                                                    if (res.data.isNotBlank()) Toast.makeText(context, res.data, Toast.LENGTH_LONG).show()
+                                                    draft.finishSubmission()
+                                                    myReply = res.data.pid
+                                                    Toast.makeText(context, res.data.notice.ifBlank { "回复已发送" }, Toast.LENGTH_LONG).show()
                                                     // Auto-refresh current page (unlocks 回复可见 on page 1!)
                                                     load(currentPage, authorOnly, scrollTop = false, forceRefresh = true)
                                                 }
                                                 is ActionResult.Error -> {
                                                     Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
-                                                    // Reuse the page that was actually checked, not an extra unverified reload.
-                                                    val checked = (res.cause as? VefansRepository.UnconfirmedReply)?.checkedPage
-                                                    if (!authorOnly && checked?.currentPage == currentPage) data = checked
                                                 }
                                             }
                                         } finally {
@@ -732,11 +825,11 @@ fun ThreadScreen(
                 isLoading && data == null -> PostDetailSkeleton()
                 errorMsg != null && data == null -> ErrorStateView(
                     message = errorMsg ?: "加载失败",
-                    onRetry = { load(currentPage, authorOnly, forceRefresh = true) }
+                    onRetry = { retryPage?.invoke() }
                 )
                 data?.accessDeniedMessage != null -> ErrorStateView(
                     message = data!!.accessDeniedMessage!!,
-                    onRetry = { load(currentPage, authorOnly, forceRefresh = true) },
+                    onRetry = { retryPage?.invoke() },
                     secondaryActionText = if (!isLoggedIn) "去登录" else null,
                     onSecondaryAction = if (!isLoggedIn) onOpenLogin else null
                 )
@@ -822,21 +915,20 @@ fun ThreadScreen(
                         items(thread.posts, key = { it.pid }) { post ->
                             if (poll != null) Spacer(Modifier.height(10.dp))
                             PostFloorCard(
+                                highlighted = highlighted == post.pid,
                                 loadRatings = { repository.loadRatingRecords(tid, post.pid) },
                                 post = post,
                                 onQuote = {
-                                    replyingPost = null
-                                    quotingPost = post
+                                    if (!isSendingReply) draft.target = ReplyTarget.from(post, true)
                                     runCatching { replyFocusRequester.requestFocus() }
                                 },
                                 onReplyFloor = {
-                                    quotingPost = null
-                                    replyingPost = post
+                                    if (!isSendingReply) draft.target = ReplyTarget.from(post, false)
                                     runCatching { replyFocusRequester.requestFocus() }
                                 },
                                 onMentionAuthor = {
                                     val mention = "@${post.author} "
-                                    if (!replyText.contains(mention)) {
+                                    if (!isSendingReply && !replyText.contains(mention)) {
                                         replyText = if (replyText.isBlank() || replyText.endsWith(" ")) {
                                             replyText + mention
                                         } else {
@@ -866,9 +958,9 @@ fun ThreadScreen(
                                         Toast.makeText(context, "请先登录后回复", Toast.LENGTH_SHORT).show()
                                         onOpenLogin()
                                     } else {
-                                        replyText = "感谢楼主分享"
+                                        if (!isSendingReply && replyText.isBlank()) replyText = "感谢楼主分享"
                                         runCatching { replyFocusRequester.requestFocus() }
-                                        Toast.makeText(context, "已填入“感谢楼主分享”，点击右侧发送即可解锁", Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(context, "请确认回复内容后发送", Toast.LENGTH_SHORT).show()
                                     }
                                 },
                                 onBuyPaid = { buyUrl, priceText ->
@@ -1502,7 +1594,7 @@ private fun PostAuthorHeader(
         }
         IconButton(
             onClick = onSendPm,
-            modifier = Modifier.size(32.dp)
+            modifier = Modifier.size(48.dp)
         ) {
             Icon(
                 imageVector = Icons.Outlined.MailOutline,
@@ -1521,14 +1613,14 @@ private fun PostAuthorHeader(
                         Toast.makeText(context, "已复制本楼正文", Toast.LENGTH_SHORT).show()
                     }
                 },
-                modifier = Modifier.size(32.dp)
+                modifier = Modifier.size(48.dp)
             ) {
                 Icon(Icons.Outlined.ContentCopy, "复制本楼正文", tint = colors.inkMuted, modifier = Modifier.size(18.dp))
             }
         }
         IconButton(
             onClick = onCopyLink,
-            modifier = Modifier.size(32.dp)
+            modifier = Modifier.size(48.dp)
         ) {
             Icon(
                 imageVector = Icons.Outlined.AttachFile,
@@ -1543,6 +1635,7 @@ private fun PostAuthorHeader(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PostFloorCard(
+    highlighted: Boolean,
     loadRatings: suspend () -> ActionResult<List<PostRatingItem>>,
     post: PostItem,
     onQuote: () -> Unit,
@@ -1565,7 +1658,8 @@ private fun PostFloorCard(
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
 
-    VefansCard(modifier = Modifier.fillMaxWidth()) {
+    val outline = if (highlighted) Modifier.border(2.dp, colors.primary, dimens.cardShape) else Modifier
+    VefansCard(modifier = Modifier.fillMaxWidth().then(outline)) {
         Column(modifier = Modifier.fillMaxWidth()) {
             PostAuthorHeader(post, onOpenUserProfile, onSendPm, onCopyLink)
 
@@ -2840,17 +2934,91 @@ private fun EditPostDialog(
     var loadError by remember(post.pid) { mutableStateOf<String?>(null) }
     var formState by remember(post.pid) { mutableStateOf<EditPostFormState?>(null) }
     var subjectText by remember(post.pid) { mutableStateOf("") }
-    var messageText by remember(post.pid) { mutableStateOf("") }
+    val editorState = rememberWysiwygEditorState(post.pid, "")
+    var showSmileyPicker by remember(post.pid) { mutableStateOf(false) }
+    var isPreviewMode by remember(post.pid) { mutableStateOf(false) }
     var submitting by remember(post.pid) { mutableStateOf(false) }
 
-    LaunchedEffect(post.pid, editUrl) {
+    val serverAttachments = remember(post, formState) {
+        buildMap {
+            post.attachments.forEach { put(it.aid, it) }
+            post.blocks.filterIsInstance<PostContentBlock.Attachment>().forEach { put(it.item.aid, it.item) }
+            post.blocks.filterIsInstance<PostContentBlock.Image>().forEach { img ->
+                val url = img.originalUrl ?: img.url
+                val aid = Regex("""[?&]aid=(\d+)""").find(url)?.groupValues?.get(1)
+                if (aid != null && !containsKey(aid)) {
+                    put(
+                        aid,
+                        AttachmentItem(
+                            aid = aid,
+                            fileName = img.caption.orEmpty().ifBlank { "图片 #$aid" },
+                            downloadUrl = url,
+                            previewImageUrl = img.url,
+                            isImage = true
+                        )
+                    )
+                }
+            }
+            formState?.existingAttachments?.forEach { existing ->
+                val prev = get(existing.aid)
+                if (prev == null) {
+                    put(existing.aid, existing)
+                } else if (prev.previewImageUrl.isNullOrBlank() && !existing.previewImageUrl.isNullOrBlank()) {
+                    put(existing.aid, prev.copy(previewImageUrl = existing.previewImageUrl))
+                }
+            }
+        }
+    }
+    val resolveAttachUrl: (String) -> String = remember(repository) {
+        { aid -> repository.mirrorManager.buildUrl("attachment.php?aid=$aid&noupdate=yes") }
+    }
+
+    val editDraft = rememberPostDraft(repository, "edit:$tid:" + post.pid)
+    var initialBody by remember(post.pid) { mutableStateOf("") }
+    var discard by remember { mutableStateOf(false) }
+    var retryForm by remember { mutableIntStateOf(0) }
+    LaunchedEffect(post.pid, editUrl, retryForm) {
         loadingForm = true
         loadError = null
         when (val res = repository.loadEditPostForm(editUrl, tid, post.pid, post.floorNumber == 1)) {
             is ActionResult.Success -> {
                 formState = res.data
                 subjectText = res.data.subject
-                messageText = res.data.message
+                val merged = buildMap {
+                    post.attachments.forEach { put(it.aid, it) }
+                    post.blocks.filterIsInstance<PostContentBlock.Attachment>().forEach { put(it.item.aid, it.item) }
+                    post.blocks.filterIsInstance<PostContentBlock.Image>().forEach { img ->
+                        val url = img.originalUrl ?: img.url
+                        val aid = Regex("""[?&]aid=(\d+)""").find(url)?.groupValues?.get(1)
+                        if (aid != null && !containsKey(aid)) {
+                            put(
+                                aid,
+                                AttachmentItem(
+                                    aid = aid,
+                                    fileName = img.caption.orEmpty().ifBlank { "图片 #$aid" },
+                                    downloadUrl = url,
+                                    previewImageUrl = img.url,
+                                    isImage = true
+                                )
+                            )
+                        }
+                    }
+                    res.data.existingAttachments.forEach { existing ->
+                        if (!containsKey(existing.aid)) put(existing.aid, existing)
+                    }
+                }
+                editorState.resetFromBbcode(
+                    rawBbcode = res.data.message,
+                    serverAttachments = merged,
+                    resolveAttachUrl = resolveAttachUrl
+                )
+                initialBody = editorState.toBbcode()
+                if (editDraft.type == "edited") {
+                    subjectText = editDraft.subject
+                    editorState.resetFromBbcode(rawBbcode = editDraft.body, serverAttachments = merged,
+                        resolveAttachUrl = resolveAttachUrl)
+                    Toast.makeText(context, "已恢复本地修改，请核对后保存", Toast.LENGTH_LONG).show()
+                }
             }
             is ActionResult.Error -> {
                 loadError = res.message
@@ -2859,132 +3027,170 @@ private fun EditPostDialog(
         loadingForm = false
     }
 
-    AlertDialog(
-        onDismissRequest = { if (!submitting) onDismiss() },
-        containerColor = colors.surface,
-        title = {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = if (post.floorNumber == 1) "编辑主帖" else "编辑 #${post.floorNumber} 回复",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = colors.inkPrimary
-                )
-                Text(
-                    text = "保留原帖 BBCode 格式与附件标记",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.inkMuted
-                )
-            }
-        },
-        text = {
-            val form = formState
-            when {
-                loadingForm -> {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 20.dp),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            strokeWidth = 2.dp,
-                            color = colors.primary
+    val dimens = VefansTheme.dimens
+    val form = formState
+    val canSave = !loadingForm && loadError == null && form != null && form.errorMessage == null
+    val currentBbcode = editorState.toBbcode()
+    fun closeEditor() {
+        when {
+            submitting -> return
+            isPreviewMode -> isPreviewMode = false
+            canSave && (currentBbcode != initialBody || subjectText != form?.subject) -> discard = true
+            else -> onDismiss()
+        }
+    }
+    if (canSave) {
+        androidx.compose.runtime.SideEffect {
+            val changed = currentBbcode != initialBody || subjectText != form?.subject
+            editDraft.type = if (changed) "edited" else null
+            editDraft.body = if (changed) currentBbcode else ""
+            editDraft.subject = if (changed) subjectText else ""
+        }
+    }
+    if (discard) DiscardChangesDialog({ discard = false }) {
+        editDraft.clear()
+        onDismiss()
+    }
+    Dialog(
+        onDismissRequest = ::closeEditor,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(colors.canvas)
+                .imePadding()
+                .navigationBarsPadding()
+        ) {
+            VefansTopBar(
+                title = when {
+                    isPreviewMode -> "编辑预览"
+                    post.floorNumber == 1 -> "编辑主帖"
+                    else -> "编辑 #${post.floorNumber} 回复"
+                },
+                subtitle = "保留原帖格式与附件标记",
+                onBack = ::closeEditor,
+                actions = {
+                    if (canSave) {
+                        IconButton(
+                            onClick = { isPreviewMode = !isPreviewMode },
+                            enabled = !submitting
+                        ) {
+                            Icon(
+                                imageVector = if (isPreviewMode) Icons.Outlined.Edit else Icons.Outlined.Visibility,
+                                contentDescription = if (isPreviewMode) "返回编辑" else "预览帖子",
+                                tint = if (isPreviewMode) colors.primary else colors.inkPrimary
+                            )
+                        }
+                        VefansPrimaryButton(
+                            text = "保存",
+                            loading = submitting,
+                            enabled = currentBbcode.isNotBlank() && (!form.isFirstPost || subjectText.isNotBlank()),
+                            onClick = {
+                                scope.launch {
+                                    submitting = true
+                                    when (val res = repository.submitEditPost(form, subjectText, editorState.toBbcode())) {
+                                        is ActionResult.Success -> {
+                                            Toast.makeText(context, res.data, Toast.LENGTH_SHORT).show()
+                                            editDraft.clear()
+                                            onSaved()
+                                        }
+                                        is ActionResult.Error -> {
+                                            Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
+                                        }
+                                    }
+                                    submitting = false
+                                }
+                            },
+                            modifier = Modifier.padding(end = 6.dp)
                         )
-                        Spacer(Modifier.width(10.dp))
-                        Text("正在加载原文...", style = MaterialTheme.typography.bodyMedium, color = colors.inkSecondary)
                     }
                 }
-                loadError != null -> {
-                    Text(
-                        text = loadError ?: "加载编辑内容失败",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colors.danger
-                    )
-                }
-                form?.errorMessage != null -> {
-                    Text(
-                        text = form.errorMessage,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colors.inkSecondary
-                    )
-                }
+            )
+
+            when {
+                loadingForm -> LoadingStateView("正在加载原文...")
+                loadError != null -> ErrorStateView(
+                    message = loadError ?: "加载编辑内容失败",
+                    onRetry = { retryForm++ }
+                )
+                form?.errorMessage != null -> ErrorStateView(
+                    message = form.errorMessage,
+                    onRetry = { retryForm++ }
+                )
                 form != null -> {
                     Column(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 360.dp)
-                            .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                            .padding(dimens.screenHorizontalPadding),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        if (form.isFirstPost) {
-                            OutlinedTextField(
-                                value = subjectText,
-                                onValueChange = { subjectText = it },
-                                label = { Text("标题") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = colors.primary,
-                                    unfocusedBorderColor = colors.hairline,
-                                    focusedTextColor = colors.inkPrimary,
-                                    unfocusedTextColor = colors.inkPrimary
-                                )
+                        if (isPreviewMode) {
+                            PostPreviewContent(
+                                subject = if (form.isFirstPost) subjectText else "",
+                                body = currentBbcode,
+                                serverAttachments = serverAttachments,
+                                resolveAttachUrl = resolveAttachUrl
                             )
-                        }
-                        OutlinedTextField(
-                            value = messageText,
-                            onValueChange = { messageText = it },
-                            label = { Text("正文内容") },
-                            minLines = 6,
-                            maxLines = 12,
-                            modifier = Modifier.fillMaxWidth(),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = colors.primary,
-                                unfocusedBorderColor = colors.hairline,
-                                focusedTextColor = colors.inkPrimary,
-                                unfocusedTextColor = colors.inkPrimary
-                            )
-                        )
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            val form = formState
-            if (!loadingForm && loadError == null && form != null && form.errorMessage == null) {
-                VefansPrimaryButton(
-                    text = "保存修改",
-                    loading = submitting,
-                    enabled = messageText.isNotBlank() && (!form.isFirstPost || subjectText.isNotBlank()),
-                    onClick = {
-                        scope.launch {
-                            submitting = true
-                            when (val res = repository.submitEditPost(form, subjectText, messageText)) {
-                                is ActionResult.Success -> {
-                                    Toast.makeText(context, res.data, Toast.LENGTH_SHORT).show()
-                                    onSaved()
-                                }
-                                is ActionResult.Error -> {
-                                    Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
-                                }
+                            TextButton(
+                                onClick = { isPreviewMode = false },
+                                modifier = Modifier.align(Alignment.End)
+                            ) {
+                                Text("返回继续编辑", color = colors.primary)
                             }
-                            submitting = false
+                        } else {
+                            if (form.isFirstPost) {
+                                OutlinedTextField(
+                                    value = subjectText,
+                                    onValueChange = { subjectText = it },
+                                    label = { Text("主题标题") },
+                                    singleLine = true,
+                                    enabled = !submitting,
+                                    shape = dimens.cardShape,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedContainerColor = colors.surface,
+                                        unfocusedContainerColor = colors.surface,
+                                        focusedBorderColor = colors.primary,
+                                        unfocusedBorderColor = colors.hairline,
+                                        focusedTextColor = colors.inkPrimary,
+                                        unfocusedTextColor = colors.inkPrimary
+                                    )
+                                )
+                            }
+                            WysiwygToolbar(
+                                state = editorState,
+                                enabled = !submitting,
+                                showSmileyPicker = showSmileyPicker,
+                                onToggleSmileyPicker = { showSmileyPicker = !showSmileyPicker },
+                                canUpload = false
+                            )
+                            if (showSmileyPicker) {
+                                ForumSmileyPicker(
+                                    repository = repository,
+                                    onSelectSmiley = { code ->
+                                        editorState.insertStyledTextAtCursor(" $code ")
+                                    }
+                                )
+                            }
+                            WysiwygEditorCanvas(
+                                state = editorState,
+                                pendingFiles = emptyList(),
+                                enabled = !submitting,
+                                placeholder = "输入正文内容...",
+                                minHeightDp = 300
+                            )
+                            Spacer(Modifier.height(24.dp))
                         }
                     }
-                )
-            }
-        },
-        dismissButton = {
-            if (!submitting) {
-                TextButton(onClick = onDismiss) {
-                    Text("取消", color = colors.inkSecondary)
                 }
             }
         }
-    )
+    }
 }
 
 @Composable

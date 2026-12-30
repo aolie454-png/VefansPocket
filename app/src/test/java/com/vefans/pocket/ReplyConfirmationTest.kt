@@ -72,7 +72,7 @@ class ReplyConfirmationTest {
     @Test fun repeatedOldFloorNeverClearsDraftAsSuccess() = runBlocking {
         var reads = 0
         assertFalse(verifyNewReply(before, account, "感谢分享", emptyList(), {}) { reads++; before })
-        assertEquals(3, reads)
+        assertEquals(4, reads)
         assertFalse(verifyNewReply(null, account, "感谢分享", emptyList(), {}) { error("no baseline") })
     }
 

@@ -1,5 +1,12 @@
 package com.vefans.pocket.ui.screens.messages
 
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.snapshotFlow
+import com.vefans.pocket.ui.components.PageFeedback
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewmodel.compose.viewModel
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
@@ -88,6 +95,14 @@ import com.vefans.pocket.ui.components.VefansTopBar
 import com.vefans.pocket.ui.theme.VefansTheme
 import kotlinx.coroutines.launch
 
+internal class MailboxState : ViewModel() {
+    var history by mutableStateOf<VefansRepository.PmHistory?>(null)
+    var conversations by mutableStateOf<List<PmConversation>?>(null)
+    var active by mutableStateOf<PmConversation?>(null)
+    var activeHistory by mutableStateOf<VefansRepository.PmHistory?>(null)
+    var mentions by mutableStateOf<List<AtMentionItem>?>(null)
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MessagesScreen(
@@ -106,20 +121,18 @@ fun MessagesScreen(
     val currentSession by repository.session.collectAsState()
     val previewBodies by repository.pmBodies.collectAsState()
 
-    var selectedTab by remember { mutableIntStateOf(0) } // 0 = 私信, 1 = @我的
-    var history by remember { mutableStateOf<VefansRepository.PmHistory?>(null) }
+    val mailbox: MailboxState = viewModel(key = "mailbox:${currentSession?.username}")
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) } // 0 = 私信, 1 = @我的
+    var history by mailbox::history
     var loadingOlder by remember { mutableStateOf(false) }
-    var conversations by remember { mutableStateOf<List<PmConversation>?>(null) }
-    var atMentions by remember { mutableStateOf<List<AtMentionItem>?>(null) }
+    var conversations by mailbox::conversations
+    var atMentions by mailbox::mentions
     var isLoading by remember { mutableStateOf(false) }
     var isRefreshing by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
-    var showComposeDialog by remember { mutableStateOf(false) }
-    var recipient by remember { mutableStateOf("") }
-    var subject by remember { mutableStateOf("") }
-    var body by remember { mutableStateOf("") }
-    var activeConversation by remember { mutableStateOf<PmConversation?>(null) }
+    var showComposeDialog by rememberSaveable { mutableStateOf(false) }
+    var activeConversation by mailbox::active
 
     if (activeConversation != null || showComposeDialog) {
         androidx.compose.runtime.DisposableEffect(Unit) {
@@ -140,7 +153,7 @@ fun MessagesScreen(
                     repository.syncPmCount(res.data.conversations)
                     activeConversation?.let { open ->
                         res.data.conversations.firstOrNull { it.peerName == open.peerName }?.let { updated ->
-                            activeConversation = updated
+                            activeConversation = updated.copy(messages = mergeMessages(open.messages, updated.messages))
                         }
                     }
                 }
@@ -148,7 +161,7 @@ fun MessagesScreen(
             }
             when (val atRes = repository.loadAtMentions()) {
                 is ActionResult.Success -> atMentions = atRes.data
-                is ActionResult.Error -> if (atMentions == null) atMentions = emptyList()
+                is ActionResult.Error -> errorMsg = atRes.message
             }
             isLoading = false
             isRefreshing = false
@@ -178,23 +191,20 @@ fun MessagesScreen(
         repository.inboxUpdates.collect { incoming ->
             val existing = conversations ?: return@collect
             if (isRefreshing || loadingOlder || isLoading) return@collect
-            val open = activeConversation?.peerName
-            val items = incoming.map { pm ->
-                if (pm.sender == open && pm.isUnread) {
-                    repository.markPmReadLocally(listOf(pm))
-                    pm.copy(isUnread = false)
-                } else pm
-            }
-            val merged = (items + existing.flatMap { it.messages }).distinctBy { it.id }
+            val merged = (incoming + existing.flatMap { it.messages }).distinctBy { it.id }
             val updated = repository.groupConversations(merged)
             repository.syncPmCount(updated)
             conversations = updated
-            if (open != null) activeConversation = updated.firstOrNull { it.peerName == open }
+            activeConversation?.let { current ->
+                updated.firstOrNull { it.peerName == current.peerName }?.let {
+                    activeConversation = it.copy(messages = mergeMessages(current.messages, it.messages))
+                }
+            }
         }
     }
 
     LaunchedEffect(isLoggedIn) {
-        if (isLoggedIn) load(false)
+        if (isLoggedIn) load(conversations != null)
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -219,10 +229,10 @@ fun MessagesScreen(
                             }
                         ) { Text("全部已读") }
                     }
-                    IconButton(onClick = { showComposeDialog = true }, modifier = Modifier.size(38.dp)) {
+                    IconButton(onClick = { showComposeDialog = true }, modifier = Modifier.size(48.dp)) {
                         Icon(Icons.Outlined.Create, "写私信", tint = colors.inkPrimary, modifier = Modifier.size(20.dp))
                     }
-                    IconButton(onClick = { load(true) }, modifier = Modifier.size(38.dp)) {
+                    IconButton(onClick = { load(true) }, modifier = Modifier.size(48.dp)) {
                         Icon(Icons.Outlined.Refresh, "刷新", tint = colors.inkSecondary, modifier = Modifier.size(20.dp))
                     }
                 }
@@ -299,6 +309,9 @@ fun MessagesScreen(
             }
             VefansHairline()
 
+            if (conversations != null || selectedTab == 1) {
+                PageFeedback(false, errorMsg) { load(true) }
+            }
             when {
                 isLoading && conversations == null && atMentions == null -> LoadingStateView("加载中...")
                 errorMsg != null && conversations == null && selectedTab == 0 -> ErrorStateView(errorMsg!!, onRetry = { load(false) })
@@ -490,12 +503,7 @@ fun MessagesScreen(
                                         ?: avatarMap[conv.peerName]?.takeIf { it.isNotBlank() }
                                     VefansCard(
                                         onClick = {
-                                            if (conv.unreadCount > 0) {
-                                                repository.markPmReadLocally(conv.messages)
-                                                conversations = repository.groupConversations(
-                                                    conversations.orEmpty().flatMap { it.messages }
-                                                )
-                                            }
+                                            mailbox.activeHistory = history
                                             activeConversation = conv
                                         },
                                         modifier = Modifier.fillMaxWidth()
@@ -604,18 +612,27 @@ fun MessagesScreen(
         PmConversationChatSheet(
             conversation = conv,
             addNavigationBarPadding = true,
-            initialHistory = history?.copy(conversations = conversations.orEmpty()),
+            initialHistory = mailbox.activeHistory ?: history,
+            onHistoryLoaded = { previous, rows ->
+                mailbox.activeHistory = previous
+                activeConversation?.takeIf { it.peerName == conv.peerName }?.let {
+                    activeConversation = it.copy(messages = mergeMessages(it.messages, rows))
+                }
+            },
             onOpenForumLink = { url ->
-                onOpenForumLink(url).also { if (it) activeConversation = null }
+                onOpenForumLink(url)
             },
             peerAvatarUrl = peerAvatar,
             myName = currentSession?.username.orEmpty().ifBlank { "我" },
             myAvatarUrl = currentSession?.avatarUrl,
             repository = repository,
-            onDismiss = { activeConversation = null },
+            onDismiss = {
+                conversations = repository.groupConversations(conversations.orEmpty().flatMap { it.messages })
+                activeConversation = null
+                mailbox.activeHistory = null
+            },
             onMessageSent = { load(true) },
             onOpenThread = { tid, title ->
-                activeConversation = null
                 onOpenThread(tid, title)
             }
         )
@@ -630,17 +647,11 @@ fun MessagesScreen(
                 .take(8)
         }
         ComposePmSheet(
-            initialRecipient = recipient,
-            initialSubject = subject,
-            initialBody = body,
             recentContacts = recentContacts,
             avatarMap = avatarMap,
             repository = repository,
             onDismiss = { showComposeDialog = false },
             onSent = {
-                recipient = ""
-                subject = ""
-                body = ""
                 showComposeDialog = false
                 load(true)
             }
@@ -659,6 +670,7 @@ fun PmConversationChatSheet(
     repository: VefansRepository,
     autoLoadHistory: Boolean = false,
     initialHistory: VefansRepository.PmHistory? = null,
+    onHistoryLoaded: ((VefansRepository.PmHistory, List<PmItem>) -> Unit)? = null,
     onOpenForumLink: ((String) -> Boolean)? = null,
     addNavigationBarPadding: Boolean = false,
     onDismiss: () -> Unit,
@@ -668,20 +680,24 @@ fun PmConversationChatSheet(
     val colors = VefansTheme.colors
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val listState = rememberLazyListState()
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = (conversation.messages.lastIndex +
+            if (initialHistory?.hasMore != false) 1 else 0).coerceAtLeast(0)
+    )
 
-    var localMessages by remember(conversation.peerName, conversation.messages) {
+    var localMessages by remember(conversation.peerName) {
         mutableStateOf(conversation.messages)
     }
     var isLoadingHistory by remember(conversation.peerName, autoLoadHistory) {
         mutableStateOf(autoLoadHistory && conversation.messages.isEmpty())
     }
     val loadedBodies by repository.pmBodies.collectAsState()
-    var inputText by remember(conversation.peerName) { mutableStateOf("") }
+    var inputText by rememberMessageDraft(repository, "pm:" + conversation.peerName)
     var showSmileyPicker by remember(conversation.peerName) { mutableStateOf(false) }
     var isSending by remember(conversation.peerName) { mutableStateOf(false) }
 
-    var history by remember(conversation.peerName, initialHistory) { mutableStateOf(initialHistory) }
+    var history by remember(conversation.peerName) { mutableStateOf(initialHistory) }
+    var pendingNew by rememberSaveable(conversation.peerName) { mutableStateOf(false) }
     fun fetchHistory() {
         isLoadingHistory = true
         scope.launch {
@@ -696,9 +712,14 @@ fun PmConversationChatSheet(
                             (!stripped.isNullOrBlank() && it.peerName.equals(stripped, true))
                     }
                     if (peer != null) {
+                        val firstLoad = localMessages.isEmpty()
                         val known = localMessages.mapTo(mutableSetOf()) { it.id }
                         val older = peer.messages.filterNot { it.id in known }
                         localMessages = (older + localMessages).sortedBy { if (it.pmid > 0) it.pmid else Long.MAX_VALUE }
+                        onHistoryLoaded?.invoke(res.data, localMessages)
+                        if (firstLoad && localMessages.isNotEmpty()) {
+                            listState.requestScrollToItem(localMessages.lastIndex + if (res.data.hasMore) 1 else 0)
+                        }
                     }
                 }
                 is ActionResult.Error -> Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
@@ -711,22 +732,36 @@ fun PmConversationChatSheet(
         if (autoLoadHistory && localMessages.isEmpty()) fetchHistory()
     }
 
-    LaunchedEffect(localMessages) { repository.markPmReadLocally(localMessages) }
-
-    // Prepending older messages must not take the reader back to the newest bubble.
-    LaunchedEffect(localMessages.lastOrNull()?.id) {
-        if (localMessages.isNotEmpty()) {
-            val offset = if (history?.hasMore != false) 1 else 0
-            listState.scrollToItem(localMessages.lastIndex + offset)
+    fun showLatest() {
+        if (localMessages.isEmpty()) return
+        pendingNew = false
+        val offset = if (history?.hasMore != false) 1 else 0
+        listState.requestScrollToItem(localMessages.lastIndex + offset)
+    }
+    LaunchedEffect(conversation.messages) {
+        val old = localMessages
+        val incoming = conversation.messages
+        if (incoming.isEmpty() || incoming == old) return@LaunchedEffect
+        val follow = followsNewMessages(listState.canScrollForward, listState.isScrollInProgress)
+        val latest = incoming.last()
+        val newTail = old.none { it.id == latest.id } &&
+            (old.isEmpty() || latest.pmid >= old.last().pmid)
+        localMessages = mergeMessages(old, incoming)
+        if (newTail) {
+            if (follow) showLatest() else pendingNew = true
         }
+    }
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.canScrollForward }.collect { if (!it) pendingNew = false }
     }
 
     val canReply = conversation.peerName.isNotBlank() &&
         conversation.peerName != "系统通知" &&
         conversation.peerName != "系統消息"
 
-    BackHandler(enabled = !isSending) {
-        onDismiss()
+    val keyboard = LocalSoftwareKeyboardController.current
+    BackHandler {
+        if (showSmileyPicker) showSmileyPicker = false else if (!isSending) onDismiss()
     }
 
     Surface(
@@ -750,7 +785,7 @@ fun PmConversationChatSheet(
                         .padding(horizontal = 6.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(onClick = { if (!isSending) onDismiss() }, modifier = Modifier.size(38.dp)) {
+                    IconButton(onClick = { if (!isSending) onDismiss() }, modifier = Modifier.size(48.dp)) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
                             contentDescription = "返回",
@@ -834,9 +869,14 @@ fun PmConversationChatSheet(
 
                         var attempt by remember(pm.id) { mutableIntStateOf(0) }
                         var loadingBody by remember(pm.id) { mutableStateOf(true) }
-                        LaunchedEffect(pm.id, attempt) {
+                        val visible by remember(pm.id, listState) {
+                            derivedStateOf { listState.layoutInfo.visibleItemsInfo.any { it.key == pm.id } }
+                        }
+                        LaunchedEffect(pm.id, attempt, visible) {
+                            if (!visible) return@LaunchedEffect
                             loadingBody = true
-                            repository.loadPmDetailBody(pm, previewOnly = false)
+                            val body = repository.loadPmDetailBody(pm, previewOnly = false)
+                            if (body != null && visible && pm.isUnread) repository.markPmReadLocally(listOf(pm))
                             loadingBody = false
                         }
                         val fullBody = loadedBodies[pm.id]
@@ -982,6 +1022,9 @@ fun PmConversationChatSheet(
                     }
                 }
 
+                if (pendingNew) {
+                    TextButton(onClick = ::showLatest, modifier = Modifier.fillMaxWidth()) { Text("查看新消息") }
+                }
                 // Bottom QQ-style chat input dock
                 if (canReply) {
                     VefansHairline()
@@ -1004,8 +1047,8 @@ fun PmConversationChatSheet(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             IconButton(
-                                onClick = { showSmileyPicker = !showSmileyPicker },
-                                modifier = Modifier.size(34.dp)
+                                onClick = { if (!showSmileyPicker) keyboard?.hide(); showSmileyPicker = !showSmileyPicker },
+                                modifier = Modifier.size(48.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Outlined.EmojiEmotions,
@@ -1050,14 +1093,15 @@ fun PmConversationChatSheet(
                                             lastSub.startsWith("Re:", true) -> lastSub
                                             else -> "Re: $lastSub"
                                         }
+                                        if (isSending) return@clickable
+                                        isSending = true
                                         scope.launch {
-                                            isSending = true
                                             when (val res = repository.sendPm(conversation.peerName, replySub, toSend, recipientUid = peerUid)) {
                                                 is ActionResult.Success -> {
                                                     val optimistic = PmItem(
                                                         id = "local_${System.currentTimeMillis()}",
                                                         sender = conversation.peerName,
-                                                        subject = toSend.take(36),
+                                                        subject = replySub,
                                                         preview = toSend,
                                                         time = "刚刚",
                                                         isUnread = false,
@@ -1065,6 +1109,7 @@ fun PmConversationChatSheet(
                                                         isFromMe = true
                                                     )
                                                     localMessages = localMessages + optimistic
+                                                    showLatest()
                                                     if (inputText.trim() == toSend) inputText = ""
                                                     showSmileyPicker = false
                                                     onMessageSent()
@@ -1103,9 +1148,6 @@ fun PmConversationChatSheet(
 
 @Composable
 fun ComposePmSheet(
-    initialRecipient: String,
-    initialSubject: String,
-    initialBody: String,
     recentContacts: List<String>,
     avatarMap: Map<String, String>,
     repository: VefansRepository,
@@ -1116,14 +1158,15 @@ fun ComposePmSheet(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var recipient by remember { mutableStateOf(initialRecipient) }
-    var subject by remember { mutableStateOf(initialSubject) }
-    var body by remember { mutableStateOf(initialBody) }
+    var recipient by rememberMessageDraft(repository, "compose:recipient")
+    var subject by rememberMessageDraft(repository, "compose:subject")
+    var body by rememberMessageDraft(repository, "compose:body")
     var showSmileyPicker by remember { mutableStateOf(false) }
     var isSending by remember { mutableStateOf(false) }
 
-    BackHandler(enabled = !isSending) {
-        onDismiss()
+    val keyboard = LocalSoftwareKeyboardController.current
+    BackHandler {
+        if (showSmileyPicker) showSmileyPicker = false else if (!isSending) onDismiss()
     }
 
     Surface(
@@ -1162,12 +1205,21 @@ fun ComposePmSheet(
                         loading = isSending,
                         enabled = recipient.isNotBlank() && body.isNotBlank() && !isSending,
                         onClick = {
+                            if (isSending) return@VefansPrimaryButton
+                            val to = recipient
+                            val title = subject
+                            val text = body
+                            isSending = true
                             scope.launch {
-                                isSending = true
-                                when (val res = repository.sendPm(recipient, subject, body)) {
+                                when (val res = repository.sendPm(to, title, text)) {
                                     is ActionResult.Success -> {
                                         Toast.makeText(context, res.data, Toast.LENGTH_SHORT).show()
-                                        onSent()
+                                        if (recipient == to && subject == title && body == text) {
+                                            recipient = ""
+                                            subject = ""
+                                            body = ""
+                                            onSent()
+                                        }
                                     }
                                     is ActionResult.Error -> {
                                         Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
@@ -1306,7 +1358,6 @@ fun ComposePmSheet(
                         cursorBrush = SolidColor(colors.primary),
                         modifier = Modifier
                             .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
                     )
                 }
 
@@ -1328,8 +1379,8 @@ fun ComposePmSheet(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     IconButton(
-                        onClick = { showSmileyPicker = !showSmileyPicker },
-                        modifier = Modifier.size(36.dp)
+                        onClick = { if (!showSmileyPicker) keyboard?.hide(); showSmileyPicker = !showSmileyPicker },
+                        modifier = Modifier.size(48.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Outlined.EmojiEmotions,
@@ -1343,3 +1394,47 @@ fun ComposePmSheet(
             }
         }
     }
+
+@Composable
+internal fun rememberMessageDraft(repository: VefansRepository, key: String): androidx.compose.runtime.MutableState<String> {
+    val account by repository.session.collectAsState()
+    val owner = account?.username.orEmpty()
+    val prefs = LocalContext.current.getSharedPreferences("post_drafts", 0)
+    val id = "message:" + owner.length + ":" + owner + ":" + key
+    val state = remember(id) { mutableStateOf(prefs.getString(id, "").orEmpty()) }
+    fun save(value: String) {
+        if (owner.isEmpty()) return
+        if (value.isEmpty()) prefs.edit().remove(id).apply()
+        else prefs.edit().putString(id, value).apply()
+    }
+    LaunchedEffect(id) { snapshotFlow { state.value }.collect { save(it) } }
+    androidx.compose.runtime.DisposableEffect(id) { onDispose { save(state.value) } }
+    return state
+}
+
+internal fun mergeMessages(old: List<PmItem>, incoming: List<PmItem>): List<PmItem> {
+    // A refresh returns only the newest page. Keep previously loaded history.
+    val known = old.mapTo(hashSetOf()) { it.id }
+    val receipts = incoming.distinctBy { it.id }.filter {
+        it.isFromMe && it.id !in known && !it.id.startsWith("local_")
+    }.sortedBy { it.pmid }.toMutableList()
+    var latestReceipt = 0L
+    val retained = old.mapNotNull { local ->
+        if (!local.id.startsWith("local_")) return@mapNotNull local
+        val match = receipts.indexOfFirst {
+            it.pmid >= local.pmid && it.subject == local.subject &&
+                (it.preview.isBlank() || it.preview.trim() == local.preview.trim())
+        }
+        if (match >= 0) {
+            latestReceipt = maxOf(latestReceipt, receipts.removeAt(match).pmid)
+            null
+        } else {
+            latestReceipt = maxOf(latestReceipt + 1, local.pmid)
+            local.copy(pmid = latestReceipt)
+        }
+    }
+    return (incoming + retained).distinctBy { it.id }.sortedBy { if (it.pmid > 0) it.pmid else Long.MAX_VALUE }
+}
+
+
+internal fun followsNewMessages(awayFromEnd: Boolean, scrolling: Boolean) = !awayFromEnd && !scrolling
