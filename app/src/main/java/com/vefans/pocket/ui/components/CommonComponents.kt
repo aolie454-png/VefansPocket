@@ -22,7 +22,6 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -761,12 +760,12 @@ fun ThreadStatPill(
     }
 }
 
-private sealed interface PaginationToken {
+internal sealed interface PaginationToken {
     data class Page(val number: Int) : PaginationToken
     data class Ellipsis(val key: String) : PaginationToken
 }
 
-private fun buildPaginationTokens(currentPage: Int, totalPages: Int): List<PaginationToken> {
+internal fun buildPaginationTokens(currentPage: Int, totalPages: Int): List<PaginationToken> {
     if (totalPages <= 5) {
         return (1..totalPages).map { PaginationToken.Page(it) }
     }
@@ -814,11 +813,9 @@ fun VefansPaginationBar(
 
     BoxWithConstraints(modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 10.dp)) {
         val scale = LocalDensity.current.fontScale
-        val visibleTokens = if (tokens.size == 7 && compactPager(maxWidth.value, 7, totalPages, scale)) {
-            // Keep the neighbouring pages and both jump controls on phone widths.
-            tokens.subList(1, 6)
-        } else tokens
-        val compact = compactPager(maxWidth.value, visibleTokens.size, totalPages, scale)
+        val columns = pagerColumns(maxWidth.value, tokens.size, totalPages, scale)
+        val cellWidth = maxOf(48f, pagerCellWidth(totalPages, scale))
+        val rows = tokens.chunked(columns)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
@@ -843,62 +840,68 @@ fun VefansPaginationBar(
                 }
             }
 
-            // Numbered page pills & ellipsis
-            if (compact) {
-                androidx.compose.material3.TextButton(
-                    onClick = { showJumpDialog = true },
-                    modifier = Modifier.weight(1f, fill = false)
-                ) {
-                    Text("$currentPage / $totalPages · 跳页", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            } else visibleTokens.forEach { token ->
-                when (token) {
-                    is PaginationToken.Page -> {
-                        val active = token.number == currentPage
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (active) colors.primary else colors.surface,
-                            border = if (active) null else BorderStroke(0.75.dp, colors.hairline),
-                            modifier = Modifier
-                                .height(48.dp)
-                                .defaultMinSize(minWidth = 48.dp)
-                                .clickable(enabled = !active) { onSelectPage(token.number) }
-                        ) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier.padding(horizontal = 8.dp)
-                            ) {
-                                Text(
-                                    text = token.number.toString(),
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 13.sp,
-                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                                    color = if (active) colors.onPrimary else colors.inkPrimary,
-                                    maxLines = 1
-                                )
-                            }
-                        }
-                    }
-                    is PaginationToken.Ellipsis -> {
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = colors.surfaceRaised,
-                            modifier = Modifier
-                                .height(48.dp)
-                                .defaultMinSize(minWidth = 48.dp)
-                                .clickable { showJumpDialog = true }
-                        ) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier.padding(horizontal = 6.dp)
-                            ) {
-                                Text(
-                                    text = "···",
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = colors.inkSecondary,
-                                    maxLines = 1
-                                )
+            // Reserve both arrows. Wrap the numbers instead of replacing them with a label.
+            Column(
+                modifier = Modifier.weight(1f, fill = false),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                rows.forEach { pages ->
+                    Row(
+                        modifier = Modifier.width((pages.size * (cellWidth + 4) - 4).dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        pages.forEach { token ->
+                            when (token) {
+                                is PaginationToken.Page -> {
+                                    val active = token.number == currentPage
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = if (active) colors.primary else colors.surface,
+                                        border = if (active) null else BorderStroke(0.75.dp, colors.hairline),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .clickable(enabled = !active) { onSelectPage(token.number) }
+                                    ) {
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier.padding(horizontal = 2.dp)
+                                        ) {
+                                            Text(
+                                                text = token.number.toString(),
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 13.sp,
+                                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                                color = if (active) colors.onPrimary else colors.inkPrimary,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                }
+                                is PaginationToken.Ellipsis -> {
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = colors.surfaceRaised,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .clickable { showJumpDialog = true }
+                                    ) {
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier.padding(horizontal = 2.dp)
+                                        ) {
+                                            Text(
+                                                text = "…",
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = colors.inkSecondary,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1218,7 +1221,13 @@ internal fun PageFeedback(loading: Boolean, error: String?, retry: () -> Unit) {
     }
 }
 
-internal fun compactPager(availableDp: Float, tokens: Int, total: Int, fontScale: Float): Boolean {
-    val cell = maxOf(48f, 16f + total.toString().length * 8f * fontScale)
-    return availableDp < 96f + cell * tokens + 4f * (tokens + 1)
+private fun pagerCellWidth(total: Int, fontScale: Float) =
+    maxOf(36f, 6f + total.toString().length * 8f * fontScale)
+
+internal fun pagerColumns(availableDp: Float, tokens: Int, total: Int, fontScale: Float): Int {
+    // Two 48 dp arrows and 4 dp gaps. Balance short rows so a final page never sits alone if avoidable.
+    val cell = pagerCellWidth(total, fontScale)
+    val capacity = ((availableDp - 100f) / (cell + 4f)).toInt().coerceAtLeast(1)
+    val rows = (tokens + capacity - 1) / capacity
+    return (tokens + rows - 1) / rows
 }

@@ -2,7 +2,9 @@ package com.vefans.pocket
 
 import com.vefans.pocket.data.model.*
 import com.vefans.pocket.data.repository.matchingReplyPid
-import com.vefans.pocket.ui.components.compactPager
+import com.vefans.pocket.ui.components.pagerColumns
+import com.vefans.pocket.ui.components.buildPaginationTokens
+import com.vefans.pocket.ui.components.PaginationToken
 import com.vefans.pocket.ui.screens.messages.followsNewMessages
 import com.vefans.pocket.ui.screens.messages.mergeMessages
 import com.vefans.pocket.ui.screens.post.ReplyTarget
@@ -60,12 +62,22 @@ class InteractionTest {
         assertNull(matchingReplyPid(before, after, user, "other", emptyList()))
     }
 
-    @Test fun narrowScreensKeepBothPagerArrowsAndTheJumpAction() {
-        assertTrue(compactPager(320f, 7, 800, 1f))
-        // Nine 48 dp controls and eight 4 dp gaps need exactly 464 dp.
-        assertTrue(compactPager(463f, 7, 800, 1f))
-        assertFalse(compactPager(464f, 7, 800, 1f))
-        assertFalse(compactPager(360f, 5, 800, 1f))
-        assertTrue(compactPager(464f, 7, 80000, 1.8f))
+    @Test fun narrowScreensRetainPageNumbersAndJumpControls() {
+        assertEquals(5, pagerColumns(320f, 5, 800, 1f))
+        assertEquals(4, pagerColumns(320f, 7, 800, 1f))
+        assertEquals(7, pagerColumns(464f, 7, 800, 1f))
+        for (width in listOf(240f, 280f, 320f, 344f, 360f, 464f))
+            for (scale in listOf(1f, 1.5f, 2f))
+                for (total in listOf(2, 5, 6, 7, 800, 80000))
+                    for (page in listOf(1, (total + 1) / 2, total)) {
+                        val tokens = buildPaginationTokens(page, total)
+                        val rows = tokens.chunked(pagerColumns(width, tokens.size, total, scale))
+                        val numbers = rows.flatten().filterIsInstance<PaginationToken.Page>().map { it.number }
+                        assertEquals(1, numbers.first())
+                        assertEquals(total, numbers.last())
+                        assertTrue(page in numbers)
+                        assertEquals(numbers.distinct().sorted(), numbers)
+                        if (total > 5) assertTrue(rows.flatten().any { it is PaginationToken.Ellipsis })
+                    }
     }
 }
