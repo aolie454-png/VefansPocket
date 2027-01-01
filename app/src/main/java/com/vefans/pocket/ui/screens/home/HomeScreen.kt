@@ -1,5 +1,7 @@
 package com.vefans.pocket.ui.screens.home
 
+import com.vefans.pocket.ui.library.*
+import com.vefans.pocket.ui.components.ThreadListCard
 import androidx.compose.runtime.saveable.rememberSaveable
 import android.content.Intent
 import android.net.Uri
@@ -63,10 +65,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
@@ -78,19 +78,12 @@ import com.vefans.pocket.data.model.PortalPushItem
 import com.vefans.pocket.data.repository.ActionResult
 import com.vefans.pocket.data.repository.VefansRepository
 import com.vefans.pocket.ui.components.ErrorStateView
-import com.vefans.pocket.ui.components.MonoStatText
 import com.vefans.pocket.ui.components.ScrollToTopButton
 import com.vefans.pocket.ui.components.recognizeThreadTidFromImageUri
 import com.vefans.pocket.ui.components.ThreadListSkeleton
-import com.vefans.pocket.ui.components.ThreadStatPill
-import com.vefans.pocket.ui.components.ThreadTitleWithModTag
-import com.vefans.pocket.ui.components.VefansAvatar
-import com.vefans.pocket.ui.components.VefansBadge
 import com.vefans.pocket.ui.components.VefansCard
-import com.vefans.pocket.ui.components.VefansHairline
 import com.vefans.pocket.ui.components.VefansTopBar
 import com.vefans.pocket.ui.theme.VefansTheme
-import com.vefans.pocket.ui.theme.boardTagColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -282,28 +275,34 @@ fun HomeScreen(
                         // 2. Official Latest Mod Showcase: OMSI最新发布mod & 欧卡2最新发布mod
                         if (hasModFeeds) {
                             item(key = "latest_mods_showcase") {
-                                LatestModsShowcaseCard(
-                                    omsiMods = portalData.omsiLatestMods,
-                                    ets2Mods = portalData.ets2LatestMods,
-                                    selectedTab = selectedModTab,
-                                    showAll = modsShowAll,
-                                    onSelectTab = { tab ->
-                                        if (selectedModTab == tab) {
-                                            selectedModTab = -1
-                                            modsShowAll = false
-                                        } else {
-                                            selectedModTab = tab
-                                            modsShowAll = false
-                                        }
-                                    },
-                                    onToggleShowAll = { modsShowAll = !modsShowAll },
-                                    onCollapse = {
-                                        selectedModTab = -1
-                                        modsShowAll = false
-                                    },
-                                    onOpenBoard = onOpenBoard,
-                                    onOpenThread = onOpenThread
-                                )
+                                LatestModsHeader(selectedModTab) { tab ->
+                                    selectedModTab = if (selectedModTab == tab) -1 else tab
+                                    modsShowAll = false
+                                }
+                            }
+                            if (selectedModTab in 0..1) {
+                                val mods = if (selectedModTab == 0) portalData.omsiLatestMods else portalData.ets2LatestMods
+                                if (mods.isEmpty()) item(key = "mods_empty") {
+                                    Box(Modifier.fillMaxWidth().padding(vertical = 20.dp), contentAlignment = Alignment.Center) {
+                                        Text("暂无最新 mod", style = MaterialTheme.typography.bodySmall, color = colors.inkMuted)
+                                    }
+                                }
+                                items(
+                                    (if (modsShowAll) mods else mods.take(5)).distinctBy { it.tid },
+                                    key = { "mod_" + selectedModTab + "_" + it.tid }
+                                ) { mod ->
+                                    HomeThreadCard(mod, repository, avatarCache[mod.author]) {
+                                        onOpenThread(mod.tid, mod.title)
+                                    }
+                                }
+                                item(key = "mods_footer") {
+                                    LatestModsFooter(
+                                        selectedModTab, mods.size, modsShowAll,
+                                        onToggleShowAll = { modsShowAll = !modsShowAll },
+                                        onCollapse = { selectedModTab = -1; modsShowAll = false },
+                                        onOpenBoard = onOpenBoard
+                                    )
+                                }
                             }
                         }
 
@@ -429,15 +428,15 @@ private fun ModeratorPushCarousel(
                     modifier = Modifier
                         .fillMaxSize()
                         .background(colors.surfaceRaised)
-                        .clickable {
-                            if (!item.tid.isNullOrBlank()) {
-                                onOpenThread(item.tid, item.title)
-                            } else {
+                        .then(if (!item.tid.isNullOrBlank()) {
+                            Modifier.topicActions(Topic(item.tid, item.title)) { onOpenThread(item.tid, item.title) }
+                        } else {
+                            Modifier.clickable {
                                 runCatching {
                                     context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(item.url)))
                                 }
                             }
-                        }
+                        })
                 ) {
                     if (item.imageUrl.isNotBlank()) {
                         val req = remember(item.imageUrl) {
@@ -500,27 +499,9 @@ private fun ModeratorPushCarousel(
 }
 
 @Composable
-private fun LatestModsShowcaseCard(
-    omsiMods: List<PortalHighlightItem>,
-    ets2Mods: List<PortalHighlightItem>,
-    selectedTab: Int,
-    showAll: Boolean,
-    onSelectTab: (Int) -> Unit,
-    onToggleShowAll: () -> Unit,
-    onCollapse: () -> Unit,
-    onOpenBoard: (fid: String, name: String) -> Unit,
-    onOpenThread: (tid: String, title: String) -> Unit
-) {
+private fun LatestModsHeader(selectedTab: Int, onSelectTab: (Int) -> Unit) {
     val colors = VefansTheme.colors
     val dimens = VefansTheme.dimens
-    val isPanelOpen = selectedTab == 0 || selectedTab == 1
-    val activeList = when (selectedTab) {
-        0 -> omsiMods
-        1 -> ets2Mods
-        else -> emptyList()
-    }
-    val visibleList = if (showAll || activeList.size <= 5) activeList else activeList.take(5)
-
     val omsiTint = if (colors.isDark) Color(0xFF60A5FA) else Color(0xFF1D5FD1)
     val ets2Tint = if (colors.isDark) Color(0xFFFBBF24) else Color(0xFFD97706)
 
@@ -606,131 +587,85 @@ private fun LatestModsShowcaseCard(
                     )
                 }
             }
+        }
+    }
+}
 
-            if (isPanelOpen) {
-                VefansHairline()
-
-                if (visibleList.isEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 20.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text("暂无最新 mod", style = MaterialTheme.typography.bodySmall, color = colors.inkMuted)
-                    }
-                } else {
-                    visibleList.forEachIndexed { idx, mod ->
-                        val prefixMatch = Regex("""^(?:\[([^\]]{1,6})]|【([^】]{1,6})】)\s*(.+)$""").find(mod.title)
-                        val tagText = prefixMatch?.let { it.groupValues[1].ifBlank { it.groupValues[2] } }
-                        val cleanTitle = prefixMatch?.groupValues?.getOrNull(3)?.trim()?.ifBlank { mod.title } ?: mod.title
-                        val (badgeBg, badgeInk) = when (tagText) {
-                            "原" -> if (colors.isDark) Color(0xFF162920) to Color(0xFF4ADE80) else Color(0xFFE8F7EE) to Color(0xFF16794B)
-                            "转", "改" -> if (colors.isDark) Color(0xFF172538) to Color(0xFF60A5FA) else Color(0xFFEAF2FF) to Color(0xFF1D5FD1)
-                            "地图", "车头", "小车", "涂装" -> if (colors.isDark) Color(0xFF2C2415) to Color(0xFFFBBF24) else Color(0xFFFEF6E6) to Color(0xFFB4690E)
-                            else -> colors.surfaceRaised to colors.inkSecondary
-                        }
-
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onOpenThread(mod.tid, mod.title) }
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            if (!tagText.isNullOrBlank()) {
-                                VefansBadge(text = tagText, backgroundColor = badgeBg, contentColor = badgeInk)
-                            }
-                            Text(
-                                text = cleanTitle,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = colors.inkPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                        if (idx < visibleList.lastIndex) {
-                            VefansHairline(modifier = Modifier.padding(horizontal = 14.dp))
-                        }
-                    }
-                }
-
-                VefansHairline()
-
-                // Footer row: show all / collapse + enter mod board
+@Composable
+private fun LatestModsFooter(
+    selectedTab: Int, count: Int, showAll: Boolean,
+    onToggleShowAll: () -> Unit, onCollapse: () -> Unit, onOpenBoard: (String, String) -> Unit
+) {
+    val colors = VefansTheme.colors
+    // Footer row: show all / collapse + enter mod board
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            if (count > 5) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    modifier = Modifier
+                        .clickable(onClick = onToggleShowAll)
+                        .padding(vertical = 2.dp)
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        if (activeList.size > 5) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .clickable(onClick = onToggleShowAll)
-                                    .padding(vertical = 2.dp)
-                            ) {
-                                Text(
-                                    text = if (showAll) "精简显示" else "展开全部 (${activeList.size})",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = colors.inkSecondary
-                                )
-                                Icon(
-                                    imageVector = if (showAll) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                                    contentDescription = null,
-                                    tint = colors.inkSecondary,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                        }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .clickable(onClick = onCollapse)
-                                .padding(vertical = 2.dp)
-                        ) {
-                            Text(
-                                text = "收起",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = colors.inkMuted
-                            )
-                        }
-                    }
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .clickable {
-                                if (selectedTab == 0) {
-                                    onOpenBoard("166", "OMSI 2 mod区")
-                                } else {
-                                    onOpenBoard("145", "欧卡2mod区")
-                                }
-                            }
-                            .padding(vertical = 2.dp)
-                    ) {
-                        Text(
-                            text = if (selectedTab == 0) "进入 OMSI mod区" else "进入欧卡2 mod区",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = colors.primary
-                        )
-                        Icon(
-                            imageVector = Icons.Outlined.ChevronRight,
-                            contentDescription = null,
-                            tint = colors.primary,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
+                    Text(
+                        text = if (showAll) "精简显示" else "展开全部 (${count})",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.inkSecondary
+                    )
+                    Icon(
+                        imageVector = if (showAll) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                        contentDescription = null,
+                        tint = colors.inkSecondary,
+                        modifier = Modifier.size(16.dp)
+                    )
                 }
             }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .clickable(onClick = onCollapse)
+                    .padding(vertical = 2.dp)
+            ) {
+                Text(
+                    text = "收起",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.inkMuted
+                )
+            }
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .clickable {
+                    if (selectedTab == 0) {
+                        onOpenBoard("166", "OMSI 2 mod区")
+                    } else {
+                        onOpenBoard("145", "欧卡2mod区")
+                    }
+                }
+                .padding(vertical = 2.dp)
+        ) {
+            Text(
+                text = if (selectedTab == 0) "进入 OMSI mod区" else "进入欧卡2 mod区",
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.primary
+            )
+            Icon(
+                imageVector = Icons.Outlined.ChevronRight,
+                contentDescription = null,
+                tint = colors.primary,
+                modifier = Modifier.size(16.dp)
+            )
         }
     }
 }
@@ -742,191 +677,9 @@ private fun HomeThreadCard(
     cachedAvatarUrl: String?,
     onClick: () -> Unit
 ) {
-    val colors = VefansTheme.colors
-    val dimens = VefansTheme.dimens
-    val context = LocalContext.current
-    val cleanForum = item.forumName.removeSurrounding("「", "」")
-    val (tagBg, tagInk) = boardTagColors(cleanForum, colors.isDark)
-    val displayTime = item.lastPostTime.ifBlank { item.publishTime }.removePrefix("2026-").removePrefix("2025-")
-
-    var preview by remember(item.tid) {
-        mutableStateOf(repository.getCachedThreadPreview(item.tid))
-    }
-    LaunchedEffect(item.tid) {
-        if (preview == null) {
-            preview = repository.loadThreadPreview(item.tid, item.author)
-        }
-    }
-
-    val avatarUrl = preview?.authorAvatarUrl?.takeIf { it.isNotBlank() }
-        ?: item.authorAvatarUrl?.takeIf { it.isNotBlank() }
-        ?: cachedAvatarUrl
-    val previewImages = preview?.previewImages.orEmpty()
-    val totalImageCount = preview?.totalImageCount ?: previewImages.size
-
-    VefansCard(
-        onClick = onClick,
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = dimens.screenHorizontalPadding)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 13.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (cleanForum.isNotBlank()) {
-                    VefansBadge(text = cleanForum, backgroundColor = tagBg, contentColor = tagInk)
-                    Spacer(Modifier.width(8.dp))
-                }
-                if (item.author.isNotBlank()) {
-                    VefansAvatar(
-                        avatarUrl = avatarUrl,
-                        name = item.author,
-                        size = 20.dp
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = item.author,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = colors.inkSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                } else {
-                    Spacer(Modifier.weight(1f))
-                }
-                if (displayTime.isNotBlank()) {
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = displayTime,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.inkMuted
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(8.dp))
-
-            ThreadTitleWithModTag(
-                rawTitle = item.title,
-                titleColorHex = item.titleColorHex,
-                titleBold = item.titleBold,
-                titleItalic = item.titleItalic,
-                titleUnderline = item.titleUnderline,
-                textStyle = MaterialTheme.typography.titleMedium,
-                maxLines = 2,
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            if (previewImages.isNotEmpty()) {
-                Spacer(Modifier.height(10.dp))
-                when (previewImages.size) {
-                    1 -> {
-                        AsyncImage(
-                            model = ImageRequest.Builder(context)
-                                .data(previewImages[0])
-                                .size(640, 400)
-                                .precision(Precision.INEXACT)
-                                .allowRgb565(true)
-                                .crossfade(true)
-                                .build(),
-                            contentDescription = item.title,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(176.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(colors.surfaceRaised)
-                        )
-                    }
-                    2 -> {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            previewImages.forEach { imgUrl ->
-                                AsyncImage(
-                                    model = ImageRequest.Builder(context)
-                                        .data(imgUrl)
-                                        .size(480, 360)
-                                        .precision(Precision.INEXACT)
-                                        .allowRgb565(true)
-                                        .crossfade(true)
-                                        .build(),
-                                    contentDescription = item.title,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(132.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(colors.surfaceRaised)
-                                )
-                            }
-                        }
-                    }
-                    else -> {
-                        val extraCount = (totalImageCount - 3).coerceAtLeast(0)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            previewImages.take(3).forEachIndexed { idx, imgUrl ->
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(104.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(colors.surfaceRaised)
-                                ) {
-                                    AsyncImage(
-                                        model = ImageRequest.Builder(context)
-                                            .data(imgUrl)
-                                            .size(360, 360)
-                                            .precision(Precision.INEXACT)
-                                            .allowRgb565(true)
-                                            .crossfade(true)
-                                            .build(),
-                                        contentDescription = item.title,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxSize()
-                                    )
-                                    if (idx == 2 && extraCount > 0) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxSize()
-                                                .background(Color.Black.copy(alpha = 0.45f)),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Text(
-                                                text = "+$extraCount",
-                                                style = MaterialTheme.typography.titleMedium,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = Color.White
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (item.replies.isNotBlank() || item.views.isNotBlank()) {
-                Spacer(Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
-                ) {
-                    ThreadStatPill(replies = item.replies, views = item.views)
-                }
-            }
-        }
-    }
+    ThreadListCard(
+        item, repository, onClick,
+        modifier = Modifier.padding(horizontal = VefansTheme.dimens.screenHorizontalPadding),
+        cachedAvatarUrl = cachedAvatarUrl
+    )
 }

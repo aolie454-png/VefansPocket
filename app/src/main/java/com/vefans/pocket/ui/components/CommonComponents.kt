@@ -22,7 +22,6 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -37,6 +36,12 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Clear
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.NavigateBefore
 import androidx.compose.material.icons.automirrored.outlined.NavigateNext
@@ -153,6 +158,58 @@ fun VefansTopBar(
             )
         }
         VefansHairline()
+    }
+}
+
+@Composable
+internal fun VefansSearchField(
+    query: String, onChange: (String) -> Unit, hint: String, modifier: Modifier = Modifier,
+    onSearch: () -> Unit
+) {
+    val colors = VefansTheme.colors
+    val dimens = VefansTheme.dimens
+    OutlinedTextField(
+        value = query,
+        onValueChange = onChange,
+        placeholder = { Text(hint) },
+        singleLine = true,
+        leadingIcon = { Icon(Icons.Outlined.Search, null, tint = colors.inkMuted) },
+        trailingIcon = {
+            if (query.isNotEmpty()) {
+                IconButton(onClick = { onChange("") }) {
+                    Icon(Icons.Outlined.Clear, "清除", tint = colors.inkMuted)
+                }
+            }
+        },
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+        keyboardActions = KeyboardActions(onSearch = { onSearch() }),
+        shape = dimens.buttonShape,
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedContainerColor = colors.surface,
+            unfocusedContainerColor = colors.surface,
+            focusedBorderColor = colors.primary,
+            unfocusedBorderColor = colors.hairline
+        ),
+        modifier = modifier
+    )
+}
+
+@Composable
+internal fun VefansFilterTab(label: String, selected: Boolean, onClick: () -> Unit) {
+    val colors = VefansTheme.colors
+    Surface(
+        shape = VefansTheme.dimens.buttonShape,
+        color = if (selected) colors.stickyBg else colors.surfaceRaised,
+        modifier = Modifier.clip(VefansTheme.dimens.buttonShape)
+            .selectable(selected, role = Role.Tab, onClick = onClick)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            color = if (selected) colors.stickyInk else colors.inkSecondary,
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+        )
     }
 }
 
@@ -524,6 +581,7 @@ private val MOD_PREFIX_TAG_REGEX = Regex(
 @Composable
 fun ThreadTitleWithModTag(
     rawTitle: String,
+    keyword: String = "",
     titleColorHex: String? = null,
     titleBold: Boolean = false,
     titleItalic: Boolean = false,
@@ -552,9 +610,16 @@ fun ThreadTitleWithModTag(
         textDecoration = if (titleUnderline) TextDecoration.Underline else null
     )
 
+    fun marked(text: String) = androidx.compose.ui.text.buildAnnotatedString {
+        append(text)
+        for (range in keywordRanges(text, keyword)) {
+            addStyle(androidx.compose.ui.text.SpanStyle(background = colors.digestBg, color = colors.digestInk,
+                fontWeight = FontWeight.Bold), range.first, range.last + 1)
+        }
+    }
     if (modTag.isNullOrBlank()) {
         Text(
-            text = cleanTitle,
+            text = marked(cleanTitle),
             style = resolvedStyle,
             color = effectiveColor,
             maxLines = maxLines,
@@ -562,20 +627,7 @@ fun ThreadTitleWithModTag(
             modifier = modifier
         )
     } else {
-        val (tagBg, tagInk) = when (modTag) {
-            "免费", "免費" -> if (colors.isDark) Color(0xFF162920) to Color(0xFF4ADE80) else Color(0xFFE8F7EE) to Color(0xFF16794B)
-            "付费", "付費" -> if (colors.isDark) Color(0xFF3A1720) to Color(0xFFFB7185) else Color(0xFFFDECEC) to Color(0xFFD11D42)
-            else -> if (parsedColor != null) {
-                parsedColor.copy(alpha = if (colors.isDark) 0.22f else 0.12f) to parsedColor
-            } else {
-                when (modTag) {
-                    "原", "原创", "原創" -> if (colors.isDark) Color(0xFF162920) to Color(0xFF4ADE80) else Color(0xFFE8F7EE) to Color(0xFF16794B)
-                    "转", "轉", "转载", "轉載" -> if (colors.isDark) Color(0xFF172538) to Color(0xFF60A5FA) else Color(0xFFEAF2FF) to Color(0xFF1D5FD1)
-                    "改" -> if (colors.isDark) Color(0xFF2C2415) to Color(0xFFFBBF24) else Color(0xFFFEF6E6) to Color(0xFFB4690E)
-                    else -> colors.surfaceRaised to effectiveColor
-                }
-            }
-        }
+        val (tagBg, tagInk) = colors.threadTagColors(modTag, parsedColor)
         Row(
             modifier = modifier,
             verticalAlignment = Alignment.Top,
@@ -589,7 +641,7 @@ fun ThreadTitleWithModTag(
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = modTag,
+                    text = marked(modTag),
                     style = resolvedStyle.copy(
                         fontWeight = if (titleBold) FontWeight.Bold else FontWeight.SemiBold
                     ),
@@ -598,7 +650,7 @@ fun ThreadTitleWithModTag(
                 )
             }
             Text(
-                text = cleanTitle,
+                text = marked(cleanTitle),
                 style = resolvedStyle,
                 color = effectiveColor,
                 maxLines = maxLines,
@@ -761,39 +813,20 @@ fun ThreadStatPill(
     }
 }
 
-private sealed interface PaginationToken {
+internal sealed interface PaginationToken {
     data class Page(val number: Int) : PaginationToken
     data class Ellipsis(val key: String) : PaginationToken
 }
 
-private fun buildPaginationTokens(currentPage: Int, totalPages: Int): List<PaginationToken> {
-    if (totalPages <= 5) {
-        return (1..totalPages).map { PaginationToken.Page(it) }
-    }
-    return when {
-        currentPage <= 3 -> listOf(
-            PaginationToken.Page(1),
-            PaginationToken.Page(2),
-            PaginationToken.Page(3),
-            PaginationToken.Ellipsis("right"),
-            PaginationToken.Page(totalPages)
-        )
-        currentPage >= totalPages - 2 -> listOf(
-            PaginationToken.Page(1),
-            PaginationToken.Ellipsis("left"),
-            PaginationToken.Page(totalPages - 2),
-            PaginationToken.Page(totalPages - 1),
-            PaginationToken.Page(totalPages)
-        )
-        else -> listOf(
-            PaginationToken.Page(1),
-            PaginationToken.Ellipsis("left"),
-            PaginationToken.Page(currentPage - 1),
-            PaginationToken.Page(currentPage),
-            PaginationToken.Page(currentPage + 1),
-            PaginationToken.Ellipsis("right"),
-            PaginationToken.Page(totalPages)
-        )
+internal fun buildPaginationTokens(currentPage: Int, totalPages: Int): List<PaginationToken> {
+    if (totalPages <= 5) return (1..totalPages).map { PaginationToken.Page(it) }
+    val page = currentPage.coerceIn(1, totalPages)
+    val start = (page - 1).coerceIn(1, totalPages - 2)
+    val window = (start..start + 2).map { PaginationToken.Page(it) }
+    return if (page - 1 <= totalPages - page) {
+        window + listOf(PaginationToken.Ellipsis("right"), PaginationToken.Page(totalPages))
+    } else {
+        listOf(PaginationToken.Page(1), PaginationToken.Ellipsis("left")) + window
     }
 }
 
@@ -812,66 +845,50 @@ fun VefansPaginationBar(
     var showJumpDialog by remember { mutableStateOf(false) }
     val tokens = remember(currentPage, totalPages) { buildPaginationTokens(currentPage, totalPages) }
 
-    BoxWithConstraints(modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 10.dp)) {
-        val scale = LocalDensity.current.fontScale
-        val visibleTokens = if (tokens.size == 7 && compactPager(maxWidth.value, 7, totalPages, scale)) {
-            // Keep the neighbouring pages and both jump controls on phone widths.
-            tokens.subList(1, 6)
-        } else tokens
-        val compact = compactPager(maxWidth.value, visibleTokens.size, totalPages, scale)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            // Prev button
-            Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = colors.surface,
-                border = BorderStroke(0.75.dp, colors.hairline),
-                modifier = Modifier
-                    .size(48.dp)
-                    .clickable(enabled = currentPage > 1) { onSelectPage(currentPage - 1) }
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Outlined.NavigateBefore,
-                        contentDescription = "上一页",
-                        tint = if (currentPage > 1) colors.inkPrimary else colors.inkMuted.copy(alpha = 0.45f),
-                        modifier = Modifier.size(18.dp)
-                    )
+    BoxWithConstraints(modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp)) {
+        // Reserve identical slots for both arrows and every page. Keep the tap area taller than the chip.
+        val slot = minOf(42.dp, maxWidth / (tokens.size + 2).toFloat())
+        val digits = totalPages.toString().length
+        val font = minOf(13f, (slot.value - 6f) / (0.64f * digits * LocalDensity.current.fontScale)).coerceAtLeast(1f).sp
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+            @Composable
+            fun button(target: Int?, arrow: Boolean = false) {
+                val active = !arrow && target == currentPage
+                val enabled = target == null || target in 1..totalPages
+                val label = when {
+                    target == null || active -> "跳页"
+                    !arrow -> "第" + target + "页"
+                    target < currentPage -> "上一页"
+                    else -> "下一页"
                 }
-            }
-
-            // Numbered page pills & ellipsis
-            if (compact) {
-                androidx.compose.material3.TextButton(
-                    onClick = { showJumpDialog = true },
-                    modifier = Modifier.weight(1f, fill = false)
+                Box(
+                    modifier = Modifier.width(slot).height(44.dp).clickable(
+                        enabled = enabled, onClickLabel = label
+                    ) {
+                        if (target == null || active) showJumpDialog = true else onSelectPage(target)
+                    },
+                    contentAlignment = Alignment.Center
                 ) {
-                    Text("$currentPage / $totalPages · 跳页", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            } else visibleTokens.forEach { token ->
-                when (token) {
-                    is PaginationToken.Page -> {
-                        val active = token.number == currentPage
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (active) colors.primary else colors.surface,
-                            border = if (active) null else BorderStroke(0.75.dp, colors.hairline),
-                            modifier = Modifier
-                                .height(48.dp)
-                                .defaultMinSize(minWidth = 48.dp)
-                                .clickable(enabled = !active) { onSelectPage(token.number) }
-                        ) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier.padding(horizontal = 8.dp)
-                            ) {
+                    Surface(
+                        modifier = Modifier.width(minOf(36.dp, slot - 3.dp)).height(32.dp),
+                        shape = RoundedCornerShape(7.dp),
+                        color = if (active) colors.primary else colors.surface,
+                        border = if (active || target == null) null else BorderStroke(0.75.dp, colors.hairline)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            if (arrow) {
+                                Icon(
+                                    if (target!! < currentPage) Icons.AutoMirrored.Outlined.NavigateBefore
+                                    else Icons.AutoMirrored.Outlined.NavigateNext,
+                                    contentDescription = label,
+                                    tint = if (enabled) colors.inkPrimary else colors.inkMuted.copy(alpha = 0.45f),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            } else {
                                 Text(
-                                    text = token.number.toString(),
+                                    text = target?.toString() ?: "…",
                                     fontFamily = FontFamily.Monospace,
-                                    fontSize = 13.sp,
+                                    fontSize = font,
                                     fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                                     color = if (active) colors.onPrimary else colors.inkPrimary,
                                     maxLines = 1
@@ -879,50 +896,11 @@ fun VefansPaginationBar(
                             }
                         }
                     }
-                    is PaginationToken.Ellipsis -> {
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = colors.surfaceRaised,
-                            modifier = Modifier
-                                .height(48.dp)
-                                .defaultMinSize(minWidth = 48.dp)
-                                .clickable { showJumpDialog = true }
-                        ) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier.padding(horizontal = 6.dp)
-                            ) {
-                                Text(
-                                    text = "···",
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = colors.inkSecondary,
-                                    maxLines = 1
-                                )
-                            }
-                        }
-                    }
                 }
             }
-
-            // Next button
-            Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = colors.surface,
-                border = BorderStroke(0.75.dp, colors.hairline),
-                modifier = Modifier
-                    .size(48.dp)
-                    .clickable(enabled = currentPage < totalPages) { onSelectPage(currentPage + 1) }
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Outlined.NavigateNext,
-                        contentDescription = "下一页",
-                        tint = if (currentPage < totalPages) colors.inkPrimary else colors.inkMuted.copy(alpha = 0.45f),
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-            }
+            button(currentPage - 1, arrow = true)
+            tokens.forEach { button((it as? PaginationToken.Page)?.number) }
+            button(currentPage + 1, arrow = true)
         }
     }
 
@@ -1210,7 +1188,7 @@ internal fun PageFeedback(loading: Boolean, error: String?, retry: () -> Unit) {
     if (loading) {
         androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
     } else if (error != null) {
-        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().padding(start = VefansTheme.dimens.screenHorizontalPadding, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(error, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis,
                 style = MaterialTheme.typography.bodySmall, color = VefansTheme.colors.inkSecondary)
             androidx.compose.material3.TextButton(onClick = retry) { Text("重试") }
@@ -1218,7 +1196,9 @@ internal fun PageFeedback(loading: Boolean, error: String?, retry: () -> Unit) {
     }
 }
 
-internal fun compactPager(availableDp: Float, tokens: Int, total: Int, fontScale: Float): Boolean {
-    val cell = maxOf(48f, 16f + total.toString().length * 8f * fontScale)
-    return availableDp < 96f + cell * tokens + 4f * (tokens + 1)
+internal fun keywordRanges(text: String, keyword: String): List<IntRange> {
+    val terms = keyword.trim().split(Regex("""\s+""")).filter { it.isNotBlank() }
+    if (terms.isEmpty()) return emptyList()
+    return Regex(terms.distinct().sortedByDescending { it.length }.joinToString("|") { Regex.escape(it) },
+        RegexOption.IGNORE_CASE).findAll(text).map { it.range }.toList()
 }

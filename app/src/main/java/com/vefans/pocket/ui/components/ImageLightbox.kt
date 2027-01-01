@@ -84,16 +84,24 @@ import kotlinx.coroutines.withContext
  * (strips `.thumb.jpg` suffix and ensures `nothumb=yes` on attachment.php links).
  */
 fun resolveOriginalImageUrl(url: String): String {
-    var out = url.trim()
-    out = out.replace(Regex("""\.thumb\.(jpe?g|png|gif|webp)(\?.*)?$""", RegexOption.IGNORE_CASE)) { m ->
-        m.groupValues[2]
+    val raw = url.trim()
+    val base = raw.substringBefore('#')
+    val fragment = raw.removePrefix(base)
+    val path = base.substringBefore('?')
+    val file = path.substringAfterLast('/')
+    if (!file.equals("attachment.php", true) && !file.equals("attachment.html", true)) {
+        val suffix = Regex("""\.thumb\.(jpe?g|png|gif|webp)$""", RegexOption.IGNORE_CASE)
+        return path.replace(suffix, "") + raw.removePrefix(path)
     }
-    if ((out.contains("attachment.php", true) || out.contains("attachment.html", true)) && !out.contains("nothumb=", true)) {
-        out = out.replace(Regex("""[&?]thumb=(1|yes|true)""", RegexOption.IGNORE_CASE), "")
-        out = if (out.contains("?")) "$out&nothumb=yes" else "$out?nothumb=yes"
+    val args = base.substringAfter('?', "").split('&').filterNot {
+        val name = it.substringBefore('=')
+        it.isBlank() || name.equals("thumb", true) || name.equals("nothumb", true)
     }
-    return out
+    return path + "?" + (args + "nothumb=yes").joinToString("&") + fragment
 }
+
+internal fun hasFullImage(preview: String, original: String, sampled: Boolean): Boolean =
+    !sampled && preview == original
 
 @Composable
 fun ImageLightboxDialog(
@@ -111,10 +119,11 @@ fun ImageLightboxDialog(
     )
     var saving by remember { mutableStateOf(false) }
 
-    // Per-page original image state: true = user requested full lossless original
-    val originalRequested = remember(images) { mutableStateMapOf<Int, Boolean>() }
-    val originalLoading = remember(images) { mutableStateMapOf<Int, Boolean>() }
-    val originalResolution = remember(images) { mutableStateMapOf<Int, String>() }
+    val previews = remember(images) { mutableStateMapOf<Int, String>() }
+    val fullPreviews = remember(images, originalUrls) { mutableStateMapOf<Int, Boolean>() }
+    val originalRequested = remember(images, originalUrls) { mutableStateMapOf<Int, Boolean>() }
+    val originalLoading = remember(images, originalUrls) { mutableStateMapOf<Int, Boolean>() }
+    val originalResolution = remember(images, originalUrls) { mutableStateMapOf<Int, String>() }
 
     fun getOriginalUrl(page: Int): String {
         val explicit = originalUrls?.getOrNull(page)?.takeIf { it.isNotBlank() }
@@ -262,13 +271,16 @@ fun ImageLightboxDialog(
                                 imageAspectRatio = d.intrinsicWidth.toFloat() / d.intrinsicHeight.toFloat()
                                 offset = clampOffset(offset, scale)
                             }
+                            val pixels = (d as? android.graphics.drawable.BitmapDrawable)?.bitmap
+                            val w = pixels?.width ?: d.intrinsicWidth
+                            val h = pixels?.height ?: d.intrinsicHeight
+                            val resolution = if (w > 0 && h > 0) "$w×$h" else ""
                             if (useOriginal) {
                                 originalLoading[page] = false
-                                if (d.intrinsicWidth > 0 && d.intrinsicHeight > 0) {
-                                    originalResolution[page] = "${d.intrinsicWidth}×${d.intrinsicHeight}"
-                                } else {
-                                    originalResolution[page] = "已加载"
-                                }
+                                originalResolution[page] = resolution
+                            } else {
+                                previews[page] = resolution
+                                fullPreviews[page] = hasFullImage(targetUrl, getOriginalUrl(page), state.result.isSampled)
                             }
                         },
                         onError = {
@@ -335,6 +347,8 @@ fun ImageLightboxDialog(
             val isOrigRequested = originalRequested[curPage] == true
             val isOrigLoading = originalLoading[curPage] == true
             val origRes = originalResolution[curPage]
+            val previewRes = previews[curPage].orEmpty()
+            val alreadyFull = fullPreviews[curPage] == true
 
             Box(
                 modifier = Modifier
@@ -348,7 +362,7 @@ fun ImageLightboxDialog(
                     shape = RoundedCornerShape(20.dp),
                     color = Color.Black.copy(alpha = 0.72f),
                     border = BorderStroke(0.75.dp, Color.White.copy(alpha = 0.32f)),
-                    modifier = Modifier.clickable(enabled = !isOrigRequested && !isOrigLoading) {
+                    modifier = Modifier.clickable(enabled = !alreadyFull && !isOrigRequested && !isOrigLoading) {
                         originalLoading[curPage] = true
                         originalRequested[curPage] = true
                     }
@@ -365,11 +379,17 @@ fun ImageLightboxDialog(
                             )
                             Spacer(Modifier.width(7.dp))
                             Text("加载原图中...", color = Color.White, fontSize = 13.sp)
-                        } else if (isOrigRequested && origRes != null) {
+                        } else if (alreadyFull || (isOrigRequested && origRes != null)) {
                             Icon(Icons.Outlined.Hd, null, tint = Color.White, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                text = "原图 $origRes",
+                                text = when {
+                                    alreadyFull -> "已是原图 $previewRes"
+                                    origRes.isNullOrEmpty() -> "原图已加载"
+                                    origRes == previewRes -> "分辨率未变 $origRes"
+                                    previewRes.isBlank() -> "原图 $origRes"
+                                    else -> "$previewRes → $origRes"
+                                },
                                 color = Color.White.copy(alpha = 0.9f),
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 12.5.sp

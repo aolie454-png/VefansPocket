@@ -759,6 +759,11 @@ class VefansHtmlParser(
         return RatingPage(entries, maxOf(page, last))
     }
 
+    private fun imageZoomUrl(img: Element): String? =
+        img.attr("zoomfile").trim().takeIf { it.isNotBlank() }
+            ?: Regex("""zoom\(\s*this\s*,\s*['"]([^'"]+)['"]""", RegexOption.IGNORE_CASE)
+                .find(img.attr("onclick"))?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() }
+
     fun parseThread(html: String, tid: String, currentPage: Int): ThreadDetailData {
         val doc = parseCleanDoc(html)
         val formHash = extractFormHash(doc)
@@ -923,9 +928,7 @@ class VefansHtmlParser(
                     !raw.contains("images/common/", true)
                 ) {
                     val resolved = resolveUrl(raw)
-                    val fullRaw = attrFile.takeIf { it.isNotBlank() && it != raw }
-                        ?: Regex("""zoom\(\s*this\s*,\s*['"]([^'"]+)['"]""")
-                            .find(img.attr("onclick"))?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+                    val fullRaw = imageZoomUrl(img) ?: attrFile.takeIf { it.isNotBlank() && it != raw }
                     val resolvedOriginal = fullRaw?.let(resolveUrl)
                         ?: resolved.replace(Regex("""\.thumb\.(jpe?g|png|gif|webp)$""", RegexOption.IGNORE_CASE), "")
                             .takeIf { it != resolved }
@@ -947,7 +950,7 @@ class VefansHtmlParser(
                             append(attach.fileName)
                             if (attach.sizeText.isNotBlank()) append(" (${attach.sizeText})")
                         }
-                        blocks.add(PostContentBlock.Image(url = imgUrl, caption = cap))
+                        blocks.add(PostContentBlock.Image(url = imgUrl, caption = cap, originalUrl = attach.downloadUrl))
                     }
                 } else {
                     remainingAttachments.add(attach)
@@ -1143,7 +1146,14 @@ class VefansHtmlParser(
                                     title = qTitle,
                                     spans = if (qSpans.isNotEmpty()) qSpans else listOf(RichSpan(text = rawQuoteText)),
                                     content = if (isStructured) rawQuoteText else qSpans.joinToString("") { it.text },
-                                    preserveFormatting = isStructured
+                                    preserveFormatting = isStructured,
+                                    sourceUrl = node.select("a[href]").firstOrNull { link ->
+                                        val href = link.attr("href")
+                                        link.closest(".quote, blockquote")?.let { it == node || it == qContainer } == true &&
+                                            Regex("""(?i)(?:[?&]pid=|#pid|#post_)\d+""").containsMatchIn(href) &&
+                                            (link.closest("h5") != null || href.contains("goto=findpost") ||
+                                                link.selectFirst("img") != null)
+                                    }?.attr("href")?.let { resolveUrl(it) }
                                 )
                             )
                         }
@@ -1218,8 +1228,7 @@ class VefansHtmlParser(
                         } else {
                             flushRichParagraph()
                             val caption = node.attr("title").ifBlank { node.attr("alt") }.takeIf { it.isNotBlank() }
-                            val zoomSrc = Regex("""zoom\(\s*this\s*,\s*['"]([^'"]+)['"]""")
-                                .find(node.attr("onclick"))?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+                            val zoomSrc = imageZoomUrl(node)
                             val parentHref = node.parent()?.takeIf { it.tagName().equals("a", true) }
                                 ?.attr("href")?.trim()?.takeIf {
                                     it.isNotBlank() && (imageExtRegex.containsMatchIn(it) || it.contains("attachment.php", true))
@@ -1857,7 +1866,7 @@ class VefansHtmlParser(
                 s.isNotBlank() && !s.contains("attachicons") && !s.contains("attachimg.gif") && !s.contains("images/common/")
             }
             val directImgUrl = directImg?.let { img ->
-                val zoomSrc = Regex("""zoom\(\s*this\s*,\s*['"]([^'"]+)['"]""").find(img.attr("onclick"))?.groupValues?.getOrNull(1)
+                val zoomSrc = imageZoomUrl(img)
                 val raw = zoomSrc ?: img.attr("file").ifBlank { img.attr("data-src") }.ifBlank { img.attr("src") }
                 raw.takeIf { it.isNotBlank() }?.let(resolveUrl)
             }
@@ -2371,12 +2380,15 @@ class VefansHtmlParser(
         return if (next) page + 1 else null
     }
 
+    private val pmBold = Regex("""font-weight\s*:\s*(?:bold|[7-9]00)\b""", RegexOption.IGNORE_CASE)
+
     fun parsePmList(html: String, isSentFolder: Boolean = false): List<PmItem> {
         val doc = Jsoup.parse(html)
         val items = mutableListOf<PmItem>()
         val pmidRegex = Regex("""pmid=(\d+)""", RegexOption.IGNORE_CASE)
         for (row in doc.select("table#pmlist tbody tr[id^=pmrow_], table tr, ul.pm_list li, div.pm_list li")) {
-            val link = row.selectFirst("a[id^=pm_view_], a[href*=action=view], a[href*=pmid=]") ?: continue
+            val link = row.selectFirst("a[id^=pm_view_]") ?: row.selectFirst("a[href*=action=view]")
+                ?: row.selectFirst("a[href*=pmid=]") ?: continue
             val subject = link.text().trim()
             if (subject.isBlank() || subject in setOf("发私信", "发送", "删除", "返回", "發短消息")) continue
             val senderLink = row.selectFirst("a[href*=space], td.user a, cite a[href*=uid=]")
@@ -2384,6 +2396,7 @@ class VefansHtmlParser(
             val senderUid = extractUid(senderLink?.attr("href")) ?: extractUid(link.attr("href"))
             val href = link.attr("href")
             val pmid = row.id().removePrefix("pmrow_").toLongOrNull()
+                ?: link.id().removePrefix("pm_view_").toLongOrNull()
                 ?: pmidRegex.find(href)?.groupValues?.getOrNull(1)?.toLongOrNull()
                 ?: 0L
 
@@ -2409,11 +2422,18 @@ class VefansHtmlParser(
             val fallbacks = if (rawRowAvatar != null) uidCandidates else uidCandidates.drop(1)
 
             val time = Regex("""\d{4}-\d{1,2}-\d{1,2}(?:\s+\d{1,2}:\d{2})?""").find(row.text())?.value.orEmpty()
-            val isUnread = !isSentFolder && (
-                row.hasClass("new") || row.hasClass("unread") ||
-                    row.selectFirst("img[src*=pm_new], img[src*=newpm], img[src*=new_pm], img[src*=/new.], img[alt*=未读], img[alt*=未讀]") != null ||
-                    link.closest("strong, b") != null || link.selectFirst("strong, b") != null
-                )
+            val status = row.select("img").map {
+                it.attr("src").substringBefore('?').substringAfterLast('/').substringBeforeLast('.').lowercase()
+            }
+            val unread = row.hasClass("new") || row.hasClass("unread") || row.hasClass("pm_new") ||
+                row.selectFirst(".unread, .pm_new, .newpm, .pm_unread, td.new, a.new, img[alt*=未读], img[alt*=未讀], img[title*=未读], img[title*=未讀]") != null ||
+                status.any { it in setOf("pm_unread", "pmunread", "pm_new", "newpm", "new_pm", "new", "unread") }
+            val read = !unread && (row.hasClass("read") || row.hasClass("pm_read") ||
+                status.any { it in setOf("pm_read", "pmread", "read") } ||
+                row.selectFirst(".pm_read, img[alt*=已读], img[alt*=已讀], img[title*=已读], img[title*=已讀]") != null)
+            val bold = link.closest("strong, b, .bold") != null || link.selectFirst("strong, b") != null ||
+                listOfNotNull(row, link.parent(), link).any { pmBold.containsMatchIn(it.attr("style")) }
+            val isUnread = !isSentFolder && (unread || (!read && bold))
             val uniqueId = if (pmid > 0L) "${if (isSentFolder) "s" else "r"}_$pmid" else "${if (isSentFolder) "s" else "r"}_${href.hashCode()}"
             items.add(
                 PmItem(
@@ -2430,7 +2450,11 @@ class VefansHtmlParser(
                         ?.let { stripDiscuzPmOriginalQuote(decodeNotifB64IfPresent(it.trim())) }.orEmpty(),
                     time = time,
                     isUnread = isUnread,
-                    detailUrl = resolveUrl(href),
+                    explicitlyRead = read,
+                    detailUrl = resolveUrl(
+                        if (pmid > 0 && !pmidRegex.containsMatchIn(href) && link.id().startsWith("pm_view_"))
+                            "pm.php?action=view&pmid=$pmid" else href
+                    ),
                     pmid = pmid,
                     isFromMe = isSentFolder
                 )

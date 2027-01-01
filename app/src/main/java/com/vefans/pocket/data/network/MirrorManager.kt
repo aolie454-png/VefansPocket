@@ -217,7 +217,7 @@ class MirrorManager(
         if (trimmed.startsWith("//")) {
             return rewriteToActiveMirror("https:$trimmed")
         }
-        if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+        if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
             return rewriteToActiveMirror(trimmed)
         }
         val cleanPath = trimmed.removePrefix("./").removePrefix("../")

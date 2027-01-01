@@ -8,7 +8,6 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import com.vefans.pocket.data.model.StyleMode
 import com.vefans.pocket.data.model.ThemeMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -16,13 +15,11 @@ import kotlinx.coroutines.flow.map
 private val Context.vefansDataStore: DataStore<Preferences> by preferencesDataStore(name = "vefans_prefs")
 
 data class UserAppSettings(
-    val styleMode: StyleMode = StyleMode.MODERN,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val fontScale: Float = 1.0f,
     val activeMirror: String = DEFAULT_MIRRORS.first(),
     val autoFailover: Boolean = true,
     val customMirrors: List<String> = emptyList(),
-    val recentSearches: List<String> = emptyList(),
     val savedUsername: String = "",
     val pinnedBoardFids: List<String> = emptyList(),
     val hiddenBoardFids: Set<String> = emptySet(),
@@ -44,13 +41,11 @@ data class UserAppSettings(
 class AppPreferences(private val context: Context) {
 
     private object Keys {
-        val STYLE_MODE = stringPreferencesKey("style_mode")
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val FONT_SCALE = floatPreferencesKey("font_scale")
         val ACTIVE_MIRROR = stringPreferencesKey("active_mirror")
         val AUTO_FAILOVER = booleanPreferencesKey("auto_failover")
         val CUSTOM_MIRRORS = stringPreferencesKey("custom_mirrors")
-        val RECENT_SEARCHES = stringPreferencesKey("recent_searches")
         val SAVED_USERNAME = stringPreferencesKey("saved_username")
         val PINNED_BOARD_FIDS = stringPreferencesKey("pinned_board_fids")
         val HIDDEN_BOARD_FIDS = stringPreferencesKey("hidden_board_fids")
@@ -60,8 +55,6 @@ class AppPreferences(private val context: Context) {
     }
 
     val settingsFlow: Flow<UserAppSettings> = context.vefansDataStore.data.map { prefs ->
-        val style = prefs[Keys.STYLE_MODE]?.let { runCatching { StyleMode.valueOf(it) }.getOrNull() }
-            ?: StyleMode.MODERN
         val theme = prefs[Keys.THEME_MODE]?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() }
             ?: ThemeMode.SYSTEM
         val fontScale = prefs[Keys.FONT_SCALE] ?: 1.0f
@@ -75,36 +68,19 @@ class AppPreferences(private val context: Context) {
             ?.map { it.trim() }
             ?.mapNotNull(::normalizeMirrorUrl)
             ?: emptyList()
-        val recentSearches = prefs[Keys.RECENT_SEARCHES]
-            ?.split("\n")
-            ?.map { it.trim() }
-            ?.filter { it.isNotEmpty() }
-            ?: emptyList()
         val savedUsername = prefs[Keys.SAVED_USERNAME].orEmpty()
-        val pinnedBoardFids = prefs[Keys.PINNED_BOARD_FIDS]
-            ?.split(",")
-            ?.map { it.trim() }
-            ?.filter { it.isNotEmpty() }
-            ?.distinct()
-            ?: emptyList()
-        val hiddenBoardFids = prefs[Keys.HIDDEN_BOARD_FIDS]
-            ?.split(",")
-            ?.map { it.trim() }
-            ?.filter { it.isNotEmpty() }
-            ?.toSet()
-            ?: emptySet()
+        val pinnedBoardFids = boardIds(prefs[Keys.PINNED_BOARD_FIDS])
+        val hiddenBoardFids = boardIds(prefs[Keys.HIDDEN_BOARD_FIDS]).toSet()
         val autoHideNewbieBoard = prefs[Keys.AUTO_HIDE_NEWBIE] ?: true
         val checkedInAccounts = prefs[Keys.CHECKED_ACCOUNTS].orEmpty()
         val ignoredUpdateVersion = prefs[Keys.IGNORED_UPDATE_VERSION].orEmpty()
 
         UserAppSettings(
-            styleMode = style,
             themeMode = theme,
             fontScale = fontScale,
             activeMirror = activeMirror,
             autoFailover = autoFailover,
             customMirrors = customMirrors,
-            recentSearches = recentSearches,
             savedUsername = savedUsername,
             pinnedBoardFids = pinnedBoardFids,
             hiddenBoardFids = hiddenBoardFids,
@@ -112,10 +88,6 @@ class AppPreferences(private val context: Context) {
             checkedInAccounts = checkedInAccounts,
             ignoredUpdateVersion = ignoredUpdateVersion
         )
-    }
-
-    suspend fun setStyleMode(mode: StyleMode) {
-        context.vefansDataStore.edit { it[Keys.STYLE_MODE] = mode.name }
     }
 
     suspend fun setThemeMode(mode: ThemeMode) {
@@ -159,76 +131,32 @@ class AppPreferences(private val context: Context) {
         }
     }
 
-    suspend fun addSearchHistory(query: String) {
-        val clean = query.trim()
-        if (clean.isEmpty()) return
-        context.vefansDataStore.edit { prefs ->
-            val current = prefs[Keys.RECENT_SEARCHES]?.split("\n")?.filter { it.isNotBlank() && it != clean }
-                ?.toMutableList() ?: mutableListOf()
-            current.add(0, clean)
-            prefs[Keys.RECENT_SEARCHES] = current.take(12).joinToString("\n")
-        }
-    }
-
-    suspend fun clearSearchHistory() {
-        context.vefansDataStore.edit { it.remove(Keys.RECENT_SEARCHES) }
-    }
-
     suspend fun setSavedUsername(username: String) {
         context.vefansDataStore.edit { it[Keys.SAVED_USERNAME] = username }
     }
 
-    suspend fun togglePinnedBoard(fid: String) {
-        val clean = fid.trim()
-        if (clean.isEmpty()) return
+    suspend fun togglePinnedBoard(fid: String) = toggleBoard(Keys.PINNED_BOARD_FIDS, fid)
+    suspend fun toggleHiddenBoard(fid: String) = toggleBoard(Keys.HIDDEN_BOARD_FIDS, fid)
+
+    private suspend fun toggleBoard(key: Preferences.Key<String>, fid: String) {
+        val id = fid.trim()
+        if (id.isEmpty()) return
         context.vefansDataStore.edit { prefs ->
-            val current = prefs[Keys.PINNED_BOARD_FIDS]
-                ?.split(",")
-                ?.map { it.trim() }
-                ?.filter { it.isNotEmpty() }
-                ?.toMutableList() ?: mutableListOf()
-            if (clean in current) {
-                current.remove(clean)
-            } else {
-                current.add(clean)
-            }
-            prefs[Keys.PINNED_BOARD_FIDS] = current.joinToString(",")
+            val current = boardIds(prefs[key]).toMutableList()
+            if (!current.remove(id)) current.add(id)
+            prefs[key] = current.joinToString(",")
         }
     }
 
     suspend fun movePinnedBoard(fid: String, delta: Int) {
-        val clean = fid.trim()
         context.vefansDataStore.edit { prefs ->
-            val current = prefs[Keys.PINNED_BOARD_FIDS]
-                ?.split(",")
-                ?.map { it.trim() }
-                ?.filter { it.isNotEmpty() }
-                ?.toMutableList() ?: return@edit
-            val idx = current.indexOf(clean)
-            if (idx == -1) return@edit
-            val target = (idx + delta).coerceIn(0, current.lastIndex)
-            if (target == idx) return@edit
-            val item = current.removeAt(idx)
-            current.add(target, item)
+            val current = boardIds(prefs[Keys.PINNED_BOARD_FIDS]).toMutableList()
+            val index = current.indexOf(fid.trim())
+            if (index < 0) return@edit
+            val target = (index.toLong() + delta).coerceIn(0, current.lastIndex.toLong()).toInt()
+            if (target == index) return@edit
+            current.add(target, current.removeAt(index))
             prefs[Keys.PINNED_BOARD_FIDS] = current.joinToString(",")
-        }
-    }
-
-    suspend fun toggleHiddenBoard(fid: String) {
-        val clean = fid.trim()
-        if (clean.isEmpty()) return
-        context.vefansDataStore.edit { prefs ->
-            val current = prefs[Keys.HIDDEN_BOARD_FIDS]
-                ?.split(",")
-                ?.map { it.trim() }
-                ?.filter { it.isNotEmpty() }
-                ?.toMutableSet() ?: mutableSetOf()
-            if (clean in current) {
-                current.remove(clean)
-            } else {
-                current.add(clean)
-            }
-            prefs[Keys.HIDDEN_BOARD_FIDS] = current.joinToString(",")
         }
     }
 
@@ -267,3 +195,6 @@ class AppPreferences(private val context: Context) {
         }
     }
 }
+
+
+internal fun boardIds(raw: String?) = raw.orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct()

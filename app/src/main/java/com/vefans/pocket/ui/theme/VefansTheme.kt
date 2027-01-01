@@ -46,7 +46,23 @@ data class VefansColors(
     val quoteBg: Color,
     val quoteBar: Color,
     val isDark: Boolean
-)
+) {
+    fun threadTagColors(label: String?, custom: Color? = null): Pair<Color, Color> {
+        val tag = label?.trim()
+        if (custom != null && tag !in listOf("免费", "免費", "付费", "付費")) {
+            return custom.copy(alpha = if (isDark) 0.22f else 0.12f) to custom
+        }
+        return when (tag) {
+            "免费", "免費", "原", "原创", "原創" ->
+                if (isDark) Color(0xFF162920) to success else Color(0xFFE8F7EE) to Color(0xFF16794B)
+            "付费", "付費" ->
+                if (isDark) Color(0xFF3A1720) to Color(0xFFFB7185) else Color(0xFFFDECEC) to primary
+            "转", "轉", "转载", "轉載" -> (if (isDark) Color(0xFF172538) else Color(0xFFEAF2FF)) to link
+            "改", "地图", "车头", "小车", "涂装", "精华", "精華" -> digestBg to digestInk
+            else -> tagBg to tagInk
+        }
+    }
+}
 
 @Immutable
 data class VefansDimens(
@@ -72,7 +88,7 @@ data class VefansDesignSystem(
 )
 
 // Crisp soft-gray canvas + pure white rounded cards + Vefans crimson accent (zero shadows/gradients)
-private val VefansLightColors = VefansColors(
+internal val VefansLightColors = VefansColors(
     canvas = Color(0xFFF4F5F7),
     surface = Color(0xFFFFFFFF),
     surfaceRaised = Color(0xFFF0F2F5),
@@ -90,7 +106,7 @@ private val VefansLightColors = VefansColors(
     stickyBg = Color(0xFFFDF0F3),
     stickyInk = Color(0xFFD11D42),
     digestBg = Color(0xFFFEF6E6),
-    digestInk = Color(0xFFB4690E),
+    digestInk = Color(0xFF995807),
     tagBg = Color(0xFFF0F2F5),
     tagInk = Color(0xFF525866),
     quoteBg = Color(0xFFF5F6F9),
@@ -98,7 +114,7 @@ private val VefansLightColors = VefansColors(
     isDark = false
 )
 
-private val VefansDarkColors = VefansColors(
+internal val VefansDarkColors = VefansColors(
     canvas = Color(0xFF0E1015),
     surface = Color(0xFF171A21),
     surfaceRaised = Color(0xFF20242E),
@@ -180,11 +196,18 @@ fun VefansTheme(
 ) {
     val darkTheme = when (themeMode) {
         ThemeMode.LIGHT -> false
-        ThemeMode.DARK -> true
+        ThemeMode.DARK, ThemeMode.OLED -> true
         ThemeMode.SYSTEM -> isSystemInDarkTheme()
     }
 
-    val vefansColors = if (darkTheme) VefansDarkColors else VefansLightColors
+    val vefansColors = when {
+        themeMode == ThemeMode.OLED -> VefansDarkColors.copy(
+            canvas = Color.Black, surface = Color.Black, surfaceRaised = Color(0xFF141414),
+            hairline = Color(0xFF292929), tagBg = Color(0xFF181818), quoteBg = Color(0xFF111111)
+        )
+        darkTheme -> VefansDarkColors
+        else -> VefansLightColors
+    }
     val scale = fontScale.coerceIn(0.85f, 1.35f)
 
     val typography = Typography(
@@ -257,33 +280,20 @@ fun VefansTheme(
         )
     )
 
-    val m3Scheme = if (darkTheme) {
-        darkColorScheme(
-            primary = vefansColors.primary,
-            onPrimary = vefansColors.onPrimary,
-            secondary = vefansColors.accent,
-            background = vefansColors.canvas,
-            surface = vefansColors.surface,
-            surfaceVariant = vefansColors.surfaceRaised,
-            onBackground = vefansColors.inkPrimary,
-            onSurface = vefansColors.inkPrimary,
-            onSurfaceVariant = vefansColors.inkSecondary,
-            outline = vefansColors.hairline,
-            error = vefansColors.danger
-        )
-    } else {
-        lightColorScheme(
-            primary = vefansColors.primary,
-            onPrimary = vefansColors.onPrimary,
-            secondary = vefansColors.accent,
-            background = vefansColors.canvas,
-            surface = vefansColors.surface,
-            surfaceVariant = vefansColors.surfaceRaised,
-            onBackground = vefansColors.inkPrimary,
-            onSurface = vefansColors.inkPrimary,
-            onSurfaceVariant = vefansColors.inkSecondary,
-            outline = vefansColors.hairline,
-            error = vefansColors.danger
+    val base = if (darkTheme) darkColorScheme() else lightColorScheme()
+    val m3Scheme = with(vefansColors) {
+        base.copy(
+            primary = primary, onPrimary = onPrimary, surfaceTint = primary,
+            secondary = accent, onSecondary = onPrimary,
+            primaryContainer = stickyBg, onPrimaryContainer = stickyInk,
+            secondaryContainer = surfaceRaised, onSecondaryContainer = inkPrimary,
+            background = canvas, onBackground = inkPrimary,
+            surface = surface, surfaceVariant = surfaceRaised,
+            surfaceContainerLowest = canvas, surfaceContainerLow = surface,
+            surfaceContainer = surface, surfaceContainerHigh = surface,
+            surfaceContainerHighest = surfaceRaised,
+            onSurface = inkPrimary, onSurfaceVariant = inkSecondary,
+            outline = hairline, outlineVariant = hairline, error = danger
         )
     }
 
@@ -296,6 +306,13 @@ fun VefansTheme(
     ) {
         MaterialTheme(
             colorScheme = m3Scheme,
+            shapes = androidx.compose.material3.Shapes(
+                extraSmall = RoundedCornerShape(DefaultDimens.buttonCornerRadius),
+                small = RoundedCornerShape(DefaultDimens.buttonCornerRadius),
+                medium = RoundedCornerShape(DefaultDimens.cardCornerRadius),
+                large = RoundedCornerShape(DefaultDimens.cardCornerRadius),
+                extraLarge = RoundedCornerShape(DefaultDimens.cardCornerRadius)
+            ),
             typography = typography,
             content = content
         )

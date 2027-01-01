@@ -173,7 +173,7 @@ internal object WysiwygDocument {
         val end = rangeEnd.coerceIn(start, textLength)
         if (start >= end) return normalizeSpans(spans, textLength)
 
-        val charStyles = Array(textLength) { InlineStyle() }
+        val charStyles = Array(textLength) { plain }
         for (s in spans) {
             val a = s.start.coerceIn(0, textLength)
             val b = s.end.coerceIn(a, textLength)
@@ -197,12 +197,29 @@ internal object WysiwygDocument {
         predicate: (InlineStyle) -> Boolean
     ): Boolean {
         if (rangeStart >= rangeEnd) return false
-        for (pos in rangeStart until rangeEnd) {
-            val style = spans.firstOrNull { pos in it.start until it.end }?.style ?: InlineStyle()
-            if (!predicate(style)) return false
+        // Predicates are pure. Imported overlapping spans retain first-match precedence.
+        var cursor = rangeStart
+        var previous = Int.MIN_VALUE
+        for (span in spans) {
+            if (span.start < previous || span.start >= span.end) {
+                return (rangeStart until rangeEnd).all { pos ->
+                    predicate(spans.firstOrNull { pos in it.start until it.end }?.style ?: plain)
+                }
+            }
+            previous = span.end
         }
-        return true
+        for (span in spans) {
+            if (span.end <= cursor || span.start >= span.end) continue
+            if (span.start >= rangeEnd) break
+            if (cursor < span.start && !predicate(plain)) return false
+            if (!predicate(span.style)) return false
+            cursor = span.end
+            if (cursor >= rangeEnd) return true
+        }
+        return predicate(plain)
     }
+
+    private val plain = InlineStyle()
 
     private fun spansFromCharStyles(charStyles: Array<InlineStyle>): List<InlineStyleSpan> {
         val out = mutableListOf<InlineStyleSpan>()
@@ -219,7 +236,16 @@ internal object WysiwygDocument {
 
     private fun normalizeSpans(spans: List<InlineStyleSpan>, textLength: Int): List<InlineStyleSpan> {
         if (textLength <= 0 || spans.isEmpty()) return emptyList()
-        val charStyles = Array(textLength) { InlineStyle() }
+        var end = 0
+        var last = plain
+        if (spans.all { span ->
+                val valid = span.start >= end && span.start < span.end && span.end <= textLength &&
+                    !span.style.isPlain && (span.start != end || span.style != last)
+                end = span.end
+                last = span.style
+                valid
+            }) return spans.toList()
+        val charStyles = Array(textLength) { plain }
         for (s in spans) {
             if (s.style.isPlain) continue
             val a = s.start.coerceIn(0, textLength)

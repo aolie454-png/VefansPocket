@@ -1,5 +1,7 @@
 package com.vefans.pocket.ui.screens.forum
 
+import com.vefans.pocket.ui.components.ThreadListCard
+import com.vefans.pocket.data.model.PortalHighlightItem
 import com.vefans.pocket.ui.components.PageFeedback
 import android.content.Intent
 import android.net.Uri
@@ -25,10 +27,8 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import com.vefans.pocket.ui.components.VefansFilterTab
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.NavigateBefore
-import androidx.compose.material.icons.automirrored.outlined.NavigateNext
-import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.CalendarToday
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.ChevronRight
@@ -63,25 +63,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
-import com.vefans.pocket.data.model.BoardItem
 import com.vefans.pocket.data.model.ThreadSummary
-import com.vefans.pocket.data.model.ThreadTypeFilter
+import com.vefans.pocket.data.repository.forBrowsing
 import com.vefans.pocket.data.repository.ActionResult
 import com.vefans.pocket.data.repository.VefansRepository
 import com.vefans.pocket.ui.components.ErrorStateView
 import com.vefans.pocket.ui.components.MonoStatText
 import com.vefans.pocket.ui.components.ScrollToTopButton
 import com.vefans.pocket.ui.components.ThreadListSkeleton
-import com.vefans.pocket.ui.components.ThreadPreviewImagesGrid
-import com.vefans.pocket.ui.components.ThreadStatPill
-import com.vefans.pocket.ui.components.ThreadTitleWithModTag
-import com.vefans.pocket.ui.components.VefansAvatar
 import com.vefans.pocket.ui.components.VefansBadge
 import com.vefans.pocket.ui.components.VefansCard
 import com.vefans.pocket.ui.components.VefansHairline
@@ -182,17 +175,20 @@ fun ForumScreen(
         requestNumber++
         val request = requestNumber
         val apiOrder = order?.apiValue.orEmpty()
+        val owner = repository.session.value?.username
         retryPage = { load(targetPage, typeId, digest, order, true, targetFid, scrollTop) }
         isRefreshing = refresh
         isLoading = true
         errorMsg = null
         scope.launch {
             val res = repository.loadForum(targetFid, targetPage, typeId, digest, apiOrder, forceRefresh = refresh)
-            if (request != requestNumber) return@launch
+                .forBrowsing { repository.getCachedForum(targetFid, targetPage, typeId, digest, apiOrder) }
+            if (request != requestNumber || owner != repository.session.value?.username) return@launch
             when (res) {
                 is ActionResult.Success -> {
+                    if (res.message != null) errorMsg = res.message
                     val loaded = res.data
-                    if (data != null && loaded.accessDeniedMessage != null && targetFid != data?.fid) {
+                    if (data != null && loaded.accessDeniedMessage != null && (targetFid != data?.fid || targetPage != page || typeId != selectedTypeId || digest != digestOnly)) {
                         errorMsg = loaded.accessDeniedMessage
                         isLoading = false
                         isRefreshing = false
@@ -315,7 +311,12 @@ fun ForumScreen(
                 )
                 data != null -> {
                     val forum = data!!
-                    val showBackToTop by remember { derivedStateOf { listState.firstVisibleItemIndex > 2 } }
+                    val showBackToTop by remember(listState) {
+                        derivedStateOf {
+                            listState.firstVisibleItemIndex > 2 &&
+                                listState.layoutInfo.visibleItemsInfo.none { it.key == "pagination" }
+                        }
+                    }
                     PullToRefreshBox(
                         isRefreshing = isRefreshing,
                         onRefresh = { load(page, selectedTypeId, digestOnly, refresh = true) },
@@ -510,7 +511,7 @@ fun ForumScreen(
                                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
                                         item {
-                                            FilterTabText(
+                                            VefansFilterTab(
                                                 label = "全部",
                                                 selected = selectedTypeId == null && !digestOnly,
                                                 onClick = {
@@ -519,7 +520,7 @@ fun ForumScreen(
                                             )
                                         }
                                         item {
-                                            FilterTabText(
+                                            VefansFilterTab(
                                                 label = "精华",
                                                 selected = digestOnly,
                                                 onClick = {
@@ -529,7 +530,7 @@ fun ForumScreen(
                                         }
                                         val activeTypeFilters = if (cachedTypeFilters.isNotEmpty()) cachedTypeFilters else forum.typeFilters
                                         items(activeTypeFilters, key = { it.typeId }) { tf ->
-                                            FilterTabText(
+                                            VefansFilterTab(
                                                 label = tf.name,
                                                 selected = selectedTypeId == tf.typeId,
                                                 onClick = {
@@ -662,66 +663,27 @@ fun ForumScreen(
                                                         }
                                                     }
                                                 }
-                                                VefansHairline()
-                                                visibleSticky.forEachIndexed { idx, thread ->
-                                                    val pinTint = when (thread.stickyLabel) {
-                                                        "全局置顶" -> colors.primary
-                                                        "分类置顶" -> colors.warning
-                                                        else -> colors.inkSecondary
-                                                    }
-                                                    Row(
-                                                        modifier = Modifier
-                                                            .fillMaxWidth()
-                                                            .clickable { onOpenThread(thread.tid, thread.title) }
-                                                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                                                        verticalAlignment = Alignment.Top,
-                                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                                    ) {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .padding(top = 2.dp)
-                                                                .size(20.dp)
-                                                                .clip(RoundedCornerShape(5.dp))
-                                                                .background(pinTint.copy(alpha = if (colors.isDark) 0.2f else 0.12f)),
-                                                            contentAlignment = Alignment.Center
-                                                        ) {
-                                                            Icon(
-                                                                imageVector = Icons.Outlined.PushPin,
-                                                                contentDescription = thread.stickyLabel ?: "置顶",
-                                                                tint = pinTint,
-                                                                modifier = Modifier.size(12.dp)
-                                                            )
-                                                        }
-                                                        ThreadTitleWithModTag(
-                                                            rawTitle = if (thread.isPoll) "[投票] ${thread.title}" else thread.title,
-                                                            titleColorHex = thread.titleColorHex,
-                                                            titleBold = thread.titleBold,
-                                                            titleItalic = thread.titleItalic,
-                                                            titleUnderline = thread.titleUnderline,
-                                                            textStyle = MaterialTheme.typography.bodyMedium,
-                                                            maxLines = 2,
-                                                            modifier = Modifier.weight(1f)
-                                                        )
-                                                    }
-                                                    if (idx < visibleSticky.lastIndex || (stickyThreads.size > 3 && !stickyExpanded)) {
-                                                        VefansHairline(modifier = Modifier.padding(horizontal = 14.dp))
-                                                    }
-                                                }
-                                                if (stickyThreads.size > 3 && !stickyExpanded) {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .fillMaxWidth()
-                                                            .clickable { stickyExpanded = true }
-                                                            .padding(vertical = 9.dp),
-                                                        contentAlignment = Alignment.Center
-                                                    ) {
-                                                        Text(
-                                                            text = "展开其余 ${stickyThreads.size - 3} 条置顶",
-                                                            style = MaterialTheme.typography.labelSmall,
-                                                            color = colors.primary
-                                                        )
-                                                    }
-                                                }
+                                            }
+                                        }
+                                    }
+                                    items(visibleSticky, key = { "sticky_" + it.tid }) { thread ->
+                                        ThreadSummaryRow(
+                                            thread, repository, avatarCache[thread.author],
+                                            effectiveSortOrder == ForumSortOrder.LAST_POST
+                                        ) { onOpenThread(thread.tid, thread.title) }
+                                    }
+                                    if (stickyThreads.size > 3 && !stickyExpanded) {
+                                        item(key = "sticky_expand") {
+                                            Box(
+                                                modifier = Modifier.fillMaxWidth().clickable { stickyExpanded = true }
+                                                    .padding(vertical = 9.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(
+                                                    text = "展开其余 " + (stickyThreads.size - 3) + " 条置顶",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = colors.primary
+                                                )
                                             }
                                         }
                                     }
@@ -795,71 +757,6 @@ fun ForumScreen(
     }
 }
 
-private fun forumTagPalette(label: String, isDark: Boolean): Pair<androidx.compose.ui.graphics.Color, androidx.compose.ui.graphics.Color> {
-    val clean = label.trim()
-    if (clean == "精华" || clean == "精華") {
-        // Digest is ALWAYS purple
-        return if (isDark) {
-            androidx.compose.ui.graphics.Color(0xFF2B1C42) to androidx.compose.ui.graphics.Color(0xFFC4B5FD)
-        } else {
-            androidx.compose.ui.graphics.Color(0xFFF3E8FF) to androidx.compose.ui.graphics.Color(0xFF7C3AED)
-        }
-    }
-    val lightPalette = listOf(
-        androidx.compose.ui.graphics.Color(0xFFEAF2FF) to androidx.compose.ui.graphics.Color(0xFF1D5FD1), // blue
-        androidx.compose.ui.graphics.Color(0xFFE8F7EE) to androidx.compose.ui.graphics.Color(0xFF16794B), // emerald
-        androidx.compose.ui.graphics.Color(0xFFFEF6E6) to androidx.compose.ui.graphics.Color(0xFFB4690E), // amber
-        androidx.compose.ui.graphics.Color(0xFFE6F6F8) to androidx.compose.ui.graphics.Color(0xFF0E7490), // cyan
-        androidx.compose.ui.graphics.Color(0xFFEEF2FF) to androidx.compose.ui.graphics.Color(0xFF4338CA), // indigo
-        androidx.compose.ui.graphics.Color(0xFFFDF2F4) to androidx.compose.ui.graphics.Color(0xFFBE123C)  // rose
-    )
-    val darkPalette = listOf(
-        androidx.compose.ui.graphics.Color(0xFF172538) to androidx.compose.ui.graphics.Color(0xFF60A5FA),
-        androidx.compose.ui.graphics.Color(0xFF162920) to androidx.compose.ui.graphics.Color(0xFF4ADE80),
-        androidx.compose.ui.graphics.Color(0xFF2C2415) to androidx.compose.ui.graphics.Color(0xFFFBBF24),
-        androidx.compose.ui.graphics.Color(0xFF132A30) to androidx.compose.ui.graphics.Color(0xFF22D3EE),
-        androidx.compose.ui.graphics.Color(0xFF1E2240) to androidx.compose.ui.graphics.Color(0xFF818CF8),
-        androidx.compose.ui.graphics.Color(0xFF331822) to androidx.compose.ui.graphics.Color(0xFFFB7185)
-    )
-    val palette = if (isDark) darkPalette else lightPalette
-    val idx = (clean.hashCode() and Int.MAX_VALUE) % palette.size
-    return palette[idx]
-}
-
-@Composable
-private fun FilterTabText(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit
-) {
-    val colors = VefansTheme.colors
-    val isAll = label == "全部"
-    val isDigest = label == "精华" || label == "精華"
-    val (softBg, accentInk) = if (isAll) {
-        colors.surfaceRaised to colors.inkSecondary
-    } else {
-        forumTagPalette(label, colors.isDark)
-    }
-    val selectedBg = when {
-        isDigest -> androidx.compose.ui.graphics.Color(0xFF7C3AED)
-        isAll -> colors.primary
-        else -> accentInk
-    }
-    Surface(
-        shape = RoundedCornerShape(8.dp),
-        color = if (selected) selectedBg else softBg,
-        modifier = Modifier.clickable(onClick = onClick)
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium,
-            fontWeight = if (selected || isDigest) FontWeight.SemiBold else FontWeight.Medium,
-            color = if (selected) androidx.compose.ui.graphics.Color.White else accentInk,
-            modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp)
-        )
-    }
-}
-
 @Composable
 private fun ThreadSummaryRow(
     thread: ThreadSummary,
@@ -869,149 +766,95 @@ private fun ThreadSummaryRow(
     onClick: () -> Unit
 ) {
     val colors = VefansTheme.colors
-    val dimens = VefansTheme.dimens
     val highlightPublish = !showLastPostTime
     val highlightReply = showLastPostTime
-
-    var preview by remember(thread.tid) {
-        mutableStateOf(repository.getCachedThreadPreview(thread.tid))
-    }
-    LaunchedEffect(thread.tid) {
-        if (preview == null) {
-            preview = repository.loadThreadPreview(thread.tid, thread.author)
+    val hasTags = thread.isSticky || !thread.typeName.isNullOrBlank() || thread.isDigest || !thread.price.isNullOrBlank()
+    val tags: (@Composable () -> Unit)? = if (!hasTags) null else {
+        {
+            if (thread.isSticky) {
+                VefansBadge(thread.stickyLabel ?: "置顶", colors.stickyBg, colors.stickyInk)
+            }
+            if (!thread.typeName.isNullOrBlank()) {
+                val (tBg, tInk) = colors.threadTagColors(thread.typeName)
+                VefansBadge(
+                    text = thread.typeName,
+                    backgroundColor = tBg,
+                    contentColor = tInk
+                )
+            }
+            if (thread.isDigest) {
+                val (dBg, dInk) = colors.threadTagColors("精华")
+                VefansBadge("精华", dBg, dInk)
+            }
+            if (!thread.price.isNullOrBlank()) {
+                VefansBadge("售价 ${thread.price}", colors.digestBg, colors.digestInk)
+            }
         }
     }
-
-    val avatarUrl = preview?.authorAvatarUrl?.takeIf { it.isNotBlank() } ?: cachedAvatarUrl
-    val previewImages = preview?.previewImages.orEmpty()
-    val totalImageCount = preview?.totalImageCount ?: previewImages.size
-
-    VefansCard(
-        onClick = onClick,
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(
-                horizontal = dimens.screenHorizontalPadding,
-                vertical = 5.dp
-            )
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp)
-        ) {
-            // Row 1: Badges + Avatar + Author (full remaining width, no truncation bug) + Replies/Views pill
+    val dates: (@Composable () -> Unit)? = if (thread.postDate.isBlank() && thread.lastPostTime.isBlank()) null else {
+        {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                if (!thread.typeName.isNullOrBlank()) {
-                    val (tBg, tInk) = forumTagPalette(thread.typeName, colors.isDark)
-                    VefansBadge(
-                        text = thread.typeName,
-                        backgroundColor = tBg,
-                        contentColor = tInk
-                    )
-                }
-                if (thread.isDigest) {
-                    val (dBg, dInk) = forumTagPalette("精华", colors.isDark)
-                    VefansBadge("精华", dBg, dInk)
-                }
-                if (!thread.price.isNullOrBlank()) {
-                    VefansBadge("售价 ${thread.price}", colors.digestBg, colors.digestInk)
-                }
-                VefansAvatar(
-                    avatarUrl = avatarUrl,
-                    name = thread.author,
-                    size = 20.dp
-                )
-                Text(
-                    text = thread.author,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = colors.inkSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                ThreadStatPill(replies = thread.replies, views = thread.views)
-            }
-
-            Spacer(Modifier.height(7.dp))
-
-            // Row 2: Thread Title (extracts [原]/[转]/[改] badge & preserves moderator highlight color/bold/italic/underline)
-            ThreadTitleWithModTag(
-                rawTitle = if (thread.isPoll) "[投票] ${thread.title}" else thread.title,
-                titleColorHex = thread.titleColorHex,
-                titleBold = thread.titleBold,
-                titleItalic = thread.titleItalic,
-                titleUnderline = thread.titleUnderline,
-                textStyle = MaterialTheme.typography.titleMedium,
-                maxLines = 2,
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            // Row 2.5: In-thread preview images (same 1/2/3-photo grid as Home feed)
-            if (previewImages.isNotEmpty()) {
-                Spacer(Modifier.height(9.dp))
-                ThreadPreviewImagesGrid(
-                    previewImages = previewImages,
-                    totalImageCount = totalImageCount,
-                    contentDescription = thread.title
-                )
-            }
-
-            // Row 3: Distinct Publish Date (left) vs Last Reply Date (right)
-            if (thread.postDate.isNotBlank() || thread.lastPostTime.isNotBlank()) {
-                Spacer(Modifier.height(9.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    if (thread.postDate.isNotBlank()) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.CalendarToday,
-                                contentDescription = "发布日期",
-                                tint = if (highlightPublish) colors.primary else colors.inkMuted,
-                                modifier = Modifier.size(12.dp)
-                            )
-                            Text(
-                                text = "发布 ${thread.postDate}",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = if (highlightPublish) FontWeight.Medium else FontWeight.Normal,
-                                color = if (highlightPublish) colors.inkPrimary else colors.inkMuted
-                            )
-                        }
-                    } else {
-                        Spacer(Modifier.width(1.dp))
+                if (thread.postDate.isNotBlank()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.CalendarToday,
+                            contentDescription = "发布日期",
+                            tint = if (highlightPublish) colors.primary else colors.inkMuted,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Text(
+                            text = "发布 ${thread.postDate}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = if (highlightPublish) FontWeight.Medium else FontWeight.Normal,
+                            color = if (highlightPublish) colors.inkPrimary else colors.inkMuted
+                        )
                     }
+                } else {
+                    Spacer(Modifier.width(1.dp))
+                }
 
-                    if (thread.lastPostTime.isNotBlank()) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.ChatBubbleOutline,
-                                contentDescription = "最后回复日期",
-                                tint = if (highlightReply) colors.primary else colors.inkMuted,
-                                modifier = Modifier.size(12.dp)
-                            )
-                            Text(
-                                text = "回复 ${thread.lastPostTime}",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = if (highlightReply) FontWeight.Medium else FontWeight.Normal,
-                                color = if (highlightReply) colors.inkPrimary else colors.inkMuted
-                            )
-                        }
+                if (thread.lastPostTime.isNotBlank()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.ChatBubbleOutline,
+                            contentDescription = "最后回复日期",
+                            tint = if (highlightReply) colors.primary else colors.inkMuted,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Text(
+                            text = "回复 ${thread.lastPostTime}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = if (highlightReply) FontWeight.Medium else FontWeight.Normal,
+                            color = if (highlightReply) colors.inkPrimary else colors.inkMuted
+                        )
                     }
                 }
             }
         }
     }
+    ThreadListCard(
+        PortalHighlightItem(
+            tid = thread.tid, title = thread.title, author = thread.author,
+            replies = thread.replies, views = thread.views, publishTime = thread.postDate,
+            lastPostTime = thread.lastPostTime, titleColorHex = thread.titleColorHex,
+            titleBold = thread.titleBold, titleItalic = thread.titleItalic, titleUnderline = thread.titleUnderline
+        ),
+        repository, onClick,
+        modifier = Modifier.padding(horizontal = VefansTheme.dimens.screenHorizontalPadding, vertical = 5.dp),
+        cachedAvatarUrl = cachedAvatarUrl,
+        poll = thread.isPoll,
+        showHeaderTime = false,
+        badges = tags,
+        footer = dates
+    )
 }

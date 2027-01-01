@@ -74,6 +74,16 @@ sealed interface ActionResult<out T> {
     data class Error(val message: String, val cause: Throwable? = null) : ActionResult<Nothing>
 }
 
+internal class ForumHttpError(val status: Int, reason: String) : IOException("HTTP $status: $reason")
+
+// Only the reader UI can opt into stale data. Never use this for submission confirmation.
+internal fun <T> ActionResult<T>.forBrowsing(cached: () -> T?): ActionResult<T> {
+    if (this !is ActionResult.Error || cause !is IOException) return this
+    if (cause is ForumHttpError && cause.status !in 500..599) return this
+    val page = cached() ?: return this
+    return ActionResult.Success(page, "网络不可用，正在显示缓存")
+}
+
 class VefansRepository(
     private val context: Context,
     val httpClient: VefansHttpClient,
@@ -98,6 +108,7 @@ class VefansRepository(
     private val _inboxUpdates = kotlinx.coroutines.flow.MutableSharedFlow<List<PmItem>>(extraBufferCapacity = 1)
     val inboxUpdates: kotlinx.coroutines.flow.SharedFlow<List<PmItem>> = _inboxUpdates
     private var localPmReads = emptySet<String>()
+    private var arrivals = PmArrivals()
     private var inboxRequest = 0L
     private var unreadPmIds = emptySet<String>()
     private var readThroughPmid = 0L
@@ -273,8 +284,6 @@ class VefansRepository(
     private data class TimedEntry<T>(val data: T, val savedAtMs: Long = System.currentTimeMillis())
     @Volatile
     private var portalCache: TimedEntry<PortalData>? = null
-    data class ReadingPosition(val page: Int, val pid: String, val offset: Int)
-    internal val readingPositions = LruCache<String, ReadingPosition>(100)
     private val forumCache = LruCache<String, TimedEntry<ForumPageData>>(24)
     private val threadCache = LruCache<String, TimedEntry<ThreadDetailData>>(30)
     private val userProfileCache = LruCache<String, TimedEntry<AuthSession>>(30)
@@ -288,7 +297,6 @@ class VefansRepository(
     @Synchronized
     private fun resetAccountData() {
         sessionGeneration++
-        readingPositions.evictAll()
         recentChat = null
         inFlightPreviews.values.forEach { it.cancel() }
         inFlightPreviews.clear()
@@ -306,6 +314,7 @@ class VefansRepository(
         _pmBodies.value = emptyMap()
         localPmReads = emptySet()
         inboxRequest++
+        arrivals = PmArrivals()
         readThroughPmid = 0L
         clearPersistedProfile()
         httpClient.imageLoader.memoryCache?.clear()
@@ -317,7 +326,8 @@ class VefansRepository(
     }
 
     private fun extractThreadPreview(detail: ThreadDetailData): ThreadPreviewMeta {
-        val op = detail.posts.firstOrNull()
+        if (detail.accessDeniedMessage != null || detail.currentPage != 1) return ThreadPreviewMeta()
+        val op = detail.poll?.opener ?: detail.posts.firstOrNull { it.floorNumber == 1 }
         val avatar = op?.avatarUrl?.takeIf { it.isNotBlank() }
         val images = buildList {
             if (op != null) {
@@ -334,7 +344,11 @@ class VefansRepository(
         return ThreadPreviewMeta(
             authorAvatarUrl = avatar,
             previewImages = images.take(3),
-            totalImageCount = images.size
+            totalImageCount = images.size,
+            forumName = detail.forumName,
+            author = op?.author.orEmpty(),
+            postTime = op?.postTime.orEmpty(),
+            isPoll = detail.poll != null
         )
     }
 
@@ -383,7 +397,7 @@ class VefansRepository(
                             checkAccount(generation)
                             threadPreviewCache.put(tid, meta)
                         }
-                        val opName = detail.posts.firstOrNull()?.author?.ifBlank { authorHint } ?: authorHint
+                        val opName = meta.author.ifBlank { authorHint }
                         if (opName.isNotBlank() && !meta.authorAvatarUrl.isNullOrBlank()) {
                             saveAvatarToCache(opName, meta.authorAvatarUrl)
                         }
@@ -428,7 +442,7 @@ class VefansRepository(
         val req = Request.Builder().url(url).get().build()
         httpClient.okHttpClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
-                throw IOException("HTTP ${resp.code}: ${resp.message}")
+                throw ForumHttpError(resp.code, resp.message)
             }
             resp.body?.string().orEmpty() to resp.request.url.toString()
         }
@@ -891,6 +905,7 @@ class VefansRepository(
 
     suspend fun searchThreads(keyword: String, page: Int = 1, nextPageUrl: String? = null): ActionResult<SearchPageData> =
         runCatching {
+            val generation = sessionGeneration
             var html = if (!nextPageUrl.isNullOrBlank()) {
                 getHtml(nextPageUrl)
             } else {
@@ -935,7 +950,7 @@ class VefansRepository(
                     return@runCatching ActionResult.Error(cleanMsg)
                 }
             }
-            preferences.addSearchHistory(keyword)
+            checkAccount(generation)
             ActionResult.Success(parsed)
         }.getOrElse { ActionResult.Error(it.message ?: "搜索失败", it) }
 
@@ -1098,12 +1113,13 @@ class VefansRepository(
             uid = cleanUid,
             avatarUrl = userAvatarCache[cleanName]?.takeIf { it.isNotBlank() }
         )
-        if (cleanUid != null) {
+        if (cleanUid != null || cleanName.isNotBlank()) {
+            val who = cleanUid?.let { "uid=$it" } ?: "username=" + URLEncoder.encode(cleanName, "UTF-8")
             val (spaceHtml, viewproHtml, threadsHtml) = coroutineScope {
-                val spaceDef = async(Dispatchers.IO) { runCatching { getHtml("space.php?uid=$cleanUid") }.getOrNull() }
-                val viewproDef = async(Dispatchers.IO) { runCatching { getHtmlAllowServerError("space.php?action=viewpro&uid=$cleanUid") }.getOrNull() }
-                val threadsDef = async(Dispatchers.IO) { runCatching { getHtml("space.php?$cleanUid/mythreads") }.getOrNull() }
-                Triple(spaceDef.await(), viewproDef.await(), threadsDef.await())
+                val space = async { runCatching { getHtml("space.php?$who") }.getOrNull() }
+                val profile = async { runCatching { getHtmlAllowServerError("space.php?action=viewpro&$who") }.getOrNull() }
+                val threads = cleanUid?.let { id -> async { runCatching { getHtml("space.php?$id/mythreads") }.getOrNull() } }
+                Triple(space.await(), profile.await(), threads?.await())
             }
             if (!spaceHtml.isNullOrBlank()) {
                 parser.parseUserProfile(spaceHtml, merged, isViewingOtherUser = true)?.let { merged = it }
@@ -1134,37 +1150,6 @@ class VefansRepository(
                 val fallbackPosts = parser.parseUserThreadRecords(threadsHtml)
                 if (fallbackPosts.isNotEmpty()) {
                     merged = currentMerged.copy(recentPosts = fallbackPosts.take(20))
-                }
-            }
-        } else if (cleanName.isNotBlank()) {
-            val enc = URLEncoder.encode(cleanName, "UTF-8")
-            val (spaceHtml, viewproHtml) = coroutineScope {
-                val spaceDef = async(Dispatchers.IO) { runCatching { getHtml("space.php?username=$enc") }.getOrNull() }
-                val viewproDef = async(Dispatchers.IO) { runCatching { getHtmlAllowServerError("space.php?action=viewpro&username=$enc") }.getOrNull() }
-                spaceDef.await() to viewproDef.await()
-            }
-            if (!spaceHtml.isNullOrBlank()) {
-                parser.parseUserProfile(spaceHtml, merged, isViewingOtherUser = true)?.let { merged = it }
-            }
-            if (!viewproHtml.isNullOrBlank()) {
-                parser.parseUserProfile(viewproHtml, merged, isViewingOtherUser = true)?.let { merged = it }
-            }
-            // If spaceHtml exposes an explicit 個人信息/个人信息 tab link and we still lack full details, follow it directly
-            val afterViewpro = merged
-            if (!spaceHtml.isNullOrBlank() && afterViewpro != null && afterViewpro.profileDetails.size <= 1 && afterViewpro.creditsSummary.isEmpty()) {
-                val profileTabHref = Jsoup.parse(spaceHtml)
-                    .select("a")
-                    .firstOrNull { a ->
-                        val t = a.text().trim()
-                        t == "個人信息" || t == "个人信息" || t == "詳細信息" || t == "详细信息"
-                    }
-                    ?.attr("href")
-                    ?.takeIf { it.isNotBlank() && !it.startsWith("#") }
-                if (profileTabHref != null) {
-                    val tabHtml = runCatching { getHtml(profileTabHref) }.getOrNull()
-                    if (!tabHtml.isNullOrBlank()) {
-                        parser.parseUserProfile(tabHtml, afterViewpro, isViewingOtherUser = true)?.let { merged = it }
-                    }
                 }
             }
         }
@@ -1900,8 +1885,39 @@ class VefansRepository(
     private fun applyLocalReads(items: List<PmItem>) =
         items.withPmReads(localPmReads, readThroughPmid)
 
-    fun syncPmCount(conversations: List<PmConversation>) {
-        syncInbox(conversations.flatMap { it.messages })
+    private fun saveArrivals(next: PmArrivals) {
+        val owner = _session.value?.username ?: return
+        if (next == arrivals) return
+        arrivals = next
+        profilePrefs.edit().putLong("pm_latest:$owner", next.latest)
+            .putStringSet("pm_arrivals:$owner", next.pending).apply()
+    }
+
+    private fun inboxRows(rows: List<PmItem>, firstPage: Boolean): List<PmItem> {
+        if (firstPage) saveArrivals(arrivals.observe(rows))
+        return applyLocalReads(arrivals.flag(rows))
+    }
+
+    private suspend fun fetchInboxFirstPage(): String {
+        for (path in listOf("pm.php?folder=inbox", "pm.php", "box.php")) {
+            try {
+                return getHtml(path)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (path == "box.php") throw e
+            }
+        }
+        error("收件箱加载失败")
+    }
+
+    private fun parseInbox(html: String): List<PmItem>? {
+        val rows = parser.parsePmList(html)
+        if (rows.isNotEmpty()) return rows
+        val doc = Jsoup.parse(html)
+        // Login screens, error pages and incomplete rows are not a confirmed empty inbox.
+        if (doc.selectFirst("tr[id^=pmrow_], a[id^=pm_view_]") != null) return null
+        return rows.takeIf { doc.selectFirst("table#pmlist, .pm_list") != null }
     }
 
     private fun syncInbox(items: List<PmItem>) {
@@ -1916,15 +1932,12 @@ class VefansRepository(
         inboxRequest++
         val request = inboxRequest
         try {
-            val html = getHtml("pm.php?folder=inbox")
+            val html = fetchInboxFirstPage()
             val (items, mentions) = withContext(Dispatchers.Default) {
-                val doc = Jsoup.parse(html)
-                if (doc.selectFirst("table#pmlist, .pm_list, tr[id^=pmrow_], a[id^=pm_view_]") == null &&
-                    doc.selectFirst("a[href*=action=logout]") == null) return@withContext null
-                parser.parsePmList(html) to parser.parseAtMentions(html)
+                parseInbox(html)?.let { it to parser.parseAtMentions(html) }
             } ?: return
             if (generation != sessionGeneration || owner != _session.value?.username || request != inboxRequest) return
-            val visible = applyLocalReads(items)
+            val visible = inboxRows(items, firstPage = true)
             syncInbox(visible)
             _unreadAtCount.value = mentions.count { it.noticeId !in dismissedAtIds }
             _inboxUpdates.tryEmit(visible)
@@ -1958,11 +1971,14 @@ class VefansRepository(
         suspend fun fetch(folder: String, page: Int?): String? {
             if (page == null) return null
             val suffix = if (page == 1) "" else "&page=$page"
-            return runCatching { getHtml("pm.php?folder=$folder$suffix") }
-                .recoverCatching {
-                    if (folder != "inbox" || page != 1) throw it
-                    runCatching { getHtml("pm.php") }.getOrElse { getHtml("box.php") }
-                }.getOrNull()?.takeIf { it.isNotBlank() }
+            return try {
+                (if (folder == "inbox" && page == 1) fetchInboxFirstPage()
+                 else getHtml("pm.php?folder=$folder$suffix")).takeIf { it.isNotBlank() }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
         }
         val (inbox, sent) = coroutineScope {
             val incoming = async { fetch("inbox", history.nextInbox) }
@@ -1972,29 +1988,39 @@ class VefansRepository(
         checkAccount(generation)
         if (inbox == null && sent == null) return ActionResult.Error("私信加载失败，请重试")
         val (incomingItems, outgoingItems) = withContext(Dispatchers.Default) {
-            inbox?.let { parser.parsePmList(it) }.orEmpty() to sent?.let { parser.parsePmList(it, isSentFolder = true) }.orEmpty()
+            inbox?.let { parseInbox(it) } to sent?.let { parser.parsePmList(it, isSentFolder = true) }.orEmpty()
         }
         checkAccount(generation)
-        val inboxItems = enrichPmAvatars(applyLocalReads(incomingItems))
+        if (incomingItems == null && history.nextInbox != null && sent == null) {
+            return ActionResult.Error("收件箱加载失败，请重试")
+        }
+        val inboxItems = enrichPmAvatars(inboxRows(incomingItems.orEmpty(),
+            firstPage = incomingItems != null && history.nextInbox == 1 && request == inboxRequest))
         val sentItems = enrichPmAvatars(outgoingItems)
-        val combined = (history.conversations.flatMap { it.messages } + inboxItems + sentItems).distinctBy { it.id }
-        if (inbox != null && request == inboxRequest) {
+        val combined = (inboxItems + sentItems + history.conversations.flatMap { it.messages }).distinctBy { it.id }
+        if (inbox != null && incomingItems != null && request == inboxRequest) {
             _unreadAtCount.value = unreadMentions(inbox).size
         }
         suspend fun next(html: String?, current: Int?): Int? {
             if (html == null || current == null) return current
             return withContext(Dispatchers.Default) { parser.nextPmPage(html, current) }
         }
-        val nextInbox = next(inbox, history.nextInbox)
+        val nextInbox = next(inbox?.takeIf { incomingItems != null }, history.nextInbox)
         val nextSent = next(sent, history.nextSent)
         checkAccount(generation)
         val grouped = groupConversations(combined)
-        if (inbox != null && request == inboxRequest && previous == null) syncPmCount(grouped)
+        if (incomingItems != null && request == inboxRequest) {
+            if (history.nextInbox == 1) syncInbox(grouped.flatMap { it.messages })
+            else {
+                unreadPmIds = unreadPmIds + applyLocalReads(inboxItems).filter { it.isUnread }.map { it.id }
+                _unreadPmCount.value = unreadPmIds.size
+            }
+        }
         ActionResult.Success(PmHistory(
             conversations = grouped,
             nextInbox = nextInbox,
             nextSent = nextSent,
-            partial = (inbox == null && history.nextInbox != null) || (sent == null && history.nextSent != null)
+            partial = (incomingItems == null && history.nextInbox != null) || (sent == null && history.nextSent != null)
         ))
     }.getOrElse { ActionResult.Error(it.message ?: "加载私信会话失败", it) }
 
@@ -2069,9 +2095,11 @@ class VefansRepository(
         readThroughPmid = maxOf(readThroughPmid, latest)
         profilePrefs.edit().putLong("read_through_pm:" + account.username, readThroughPmid).apply()
         markPmReadLocally(messages.filter { it.pmid <= 0 })
-        unreadPmIds = emptySet()
-        _unreadPmCount.value = 0
-        _session.value = account.copy(unreadPmCount = 0)
+        fun newer(id: String) = (id.removePrefix("r_").toLongOrNull() ?: Long.MAX_VALUE) > readThroughPmid
+        saveArrivals(arrivals.copy(pending = arrivals.pending.filterTo(mutableSetOf(), ::newer)))
+        unreadPmIds = unreadPmIds.filterTo(mutableSetOf(), ::newer)
+        _unreadPmCount.value = unreadPmIds.size
+        _session.value = account.copy(unreadPmCount = unreadPmIds.size)
     }
 
     fun markPmReadLocally(messages: List<PmItem>) {
@@ -2080,6 +2108,7 @@ class VefansRepository(
         if (ids.isEmpty()) return
         localPmReads = (localPmReads + ids).toList().takeLast(500).toSet()
         profilePrefs.edit().putStringSet("read_pm:" + account.username, localPmReads).apply()
+        saveArrivals(arrivals.copy(pending = arrivals.pending - ids.toSet()))
         unreadPmIds = unreadPmIds - ids.toSet()
         _unreadPmCount.value = unreadPmIds.size
         _session.value = account.copy(unreadPmCount = _unreadPmCount.value)
@@ -2088,6 +2117,10 @@ class VefansRepository(
     private fun restoreNotices(owner: String) {
         readThroughPmid = profilePrefs.getLong("read_through_pm:$owner", 0L)
         localPmReads = profilePrefs.getStringSet("read_pm:$owner", emptySet()).orEmpty().toSet()
+        arrivals = PmArrivals(
+            profilePrefs.getLong("pm_latest:$owner", if (readThroughPmid > 0) readThroughPmid else -1L),
+            profilePrefs.getStringSet("pm_arrivals:$owner", emptySet()).orEmpty().toSet()
+        )
         dismissedAtIds.clear()
         val key = "dismissed_at:$owner"
         val old = profilePrefs.getStringSet("dismissed_at_notice_ids", emptySet()).orEmpty()
@@ -2533,3 +2566,23 @@ internal fun List<PmItem>.withPmReads(ids: Set<String>, through: Long): List<PmI
             it.copy(isUnread = false)
         else it
     }
+
+// Some Discuz skins have no unread icon. Establish a baseline only from a valid first page.
+internal data class PmArrivals(val latest: Long = -1, val pending: Set<String> = emptySet()) {
+    fun observe(rows: List<PmItem>): PmArrivals {
+        val incoming = rows.filter { !it.isFromMe && it.pmid > 0 }
+        if (rows.isNotEmpty() && incoming.isEmpty()) return this
+        val next = pending.toMutableSet()
+        for (item in incoming) {
+            if (item.explicitlyRead) next.remove(item.id)
+            else if (latest >= 0 && item.pmid > latest && !item.isUnread) next.add(item.id)
+        }
+        return PmArrivals(maxOf(latest, incoming.maxOfOrNull { it.pmid } ?: 0L), next.takeLastIds())
+    }
+
+    private fun Set<String>.takeLastIds() = if (size <= 500) toSet() else toList().takeLast(500).toSet()
+
+    fun flag(rows: List<PmItem>) = rows.map {
+        if (!it.isFromMe && !it.explicitlyRead && it.id in pending) it.copy(isUnread = true) else it
+    }
+}

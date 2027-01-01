@@ -63,19 +63,40 @@ import coil.compose.AsyncImage
 import com.vefans.pocket.ui.theme.VefansTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
-private val BILI_BV_REGEX = Regex("""BV[0-9A-Za-z]{10}""")
-private val BILI_AV_REGEX = Regex("""(?:/video/|bilibili\.com/video/)av(\d+)""", RegexOption.IGNORE_CASE)
+private val videoId = Regex("""(?:BV[0-9a-z]{10}|av[0-9]+)""", RegexOption.IGNORE_CASE)
+
+internal fun videoLink(url: String): String {
+    val value = url.trim()
+    return when {
+        value.startsWith("//") -> "https:$value"
+        "://" in value.substringBefore('?').substringBefore('#') -> value
+        else -> "https://$value"
+    }
+}
+
+private fun HttpUrl.isShortVideo() =
+    (host == "b23.tv" || host.endsWith(".b23.tv")) && pathSegments.first().isNotBlank()
+
+private fun HttpUrl.pathVideoId(): String? {
+    if (host != "bilibili.com" && !host.endsWith(".bilibili.com")) return null
+    if (!pathSegments.first().equals("video", true)) return null
+    return pathSegments.getOrNull(1)?.takeIf(videoId::matches)
+}
+
+private fun isShortVideo(url: String) = videoLink(url).toHttpUrlOrNull()?.isShortVideo() == true
 
 fun isBilibiliVideoUrl(url: String): Boolean {
-    val lower = url.lowercase()
-    return (lower.contains("bilibili.com/video/") && (BILI_BV_REGEX.containsMatchIn(url) || BILI_AV_REGEX.containsMatchIn(url))) ||
-        lower.contains("b23.tv/")
+    if (!url.contains("bilibili.com", true) && !url.contains("b23.tv", true)) return false
+    val parsed = videoLink(url).toHttpUrlOrNull() ?: return false
+    return parsed.isShortVideo() || parsed.pathVideoId() != null
 }
 
 fun extractBilibiliDisplayId(url: String): String {
@@ -87,14 +108,22 @@ fun extractBilibiliDisplayId(url: String): String {
     }
 }
 
+private fun playerUrl(bvid: String?, aid: String?, fallback: String): String {
+    val query = when {
+        !bvid.isNullOrBlank() -> "bvid=$bvid"
+        !aid.isNullOrBlank() -> "aid=$aid"
+        else -> return fallback
+    }
+    return "https://player.bilibili.com/player.html?$query&high_quality=1&danmaku=0&autoplay=1"
+}
+
 private fun extractBiliIds(url: String): Pair<String?, String?> {
-    val bv = BILI_BV_REGEX.find(url)?.value
-    val av = BILI_AV_REGEX.find(url)?.groupValues?.getOrNull(1)
-    return bv to av
+    val id = videoLink(url).toHttpUrlOrNull()?.pathVideoId() ?: return null to null
+    return if (id.startsWith("BV", true)) ("BV" + id.drop(2)) to null else null to id.drop(2)
 }
 
 private suspend fun resolveBilibiliUrl(rawUrl: String): String = withContext(Dispatchers.IO) {
-    if (!rawUrl.contains("b23.tv", ignoreCase = true)) return@withContext rawUrl
+    if (!isShortVideo(rawUrl)) return@withContext rawUrl
     runCatching {
         val client = OkHttpClient.Builder()
             .connectTimeout(6, TimeUnit.SECONDS)
@@ -103,12 +132,12 @@ private suspend fun resolveBilibiliUrl(rawUrl: String): String = withContext(Dis
             .followSslRedirects(true)
             .build()
         val req = Request.Builder()
-            .url(rawUrl)
+            .url(videoLink(rawUrl))
             .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36")
             .get()
             .build()
         client.newCall(req).execute().use { resp -> resp.request.url.toString() }
-    }.getOrDefault(rawUrl)
+    }.getOrDefault(videoLink(rawUrl))
 }
 
 private fun openInBilibiliApp(context: Context, bvid: String?, aid: String?, fallbackUrl: String) {
@@ -146,7 +175,7 @@ fun BilibiliPlayerDialog(
     val colors = VefansTheme.colors
     val context = LocalContext.current
 
-    var resolvedUrl by remember(rawUrl) { mutableStateOf<String?>(if (rawUrl.contains("b23.tv", true)) null else rawUrl) }
+    var resolvedUrl by remember(rawUrl) { mutableStateOf<String?>(if (isShortVideo(rawUrl)) null else videoLink(rawUrl)) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var customFullscreenView by remember { mutableStateOf<View?>(null) }
     var customViewCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
@@ -174,13 +203,7 @@ fun BilibiliPlayerDialog(
     val (bvid, aid) = remember(finalUrl) {
         if (finalUrl != null) extractBiliIds(finalUrl) else (null to null)
     }
-    val embedUrl = remember(bvid, aid, finalUrl) {
-        when {
-            !bvid.isNullOrBlank() -> "https://player.bilibili.com/player.html?bvid=$bvid&high_quality=1&danmaku=0&autoplay=1"
-            !aid.isNullOrBlank() -> "https://player.bilibili.com/player.html?aid=$aid&high_quality=1&danmaku=0&autoplay=1"
-            else -> finalUrl
-        }
-    }
+    val embedUrl = remember(bvid, aid, finalUrl) { finalUrl?.let { playerUrl(bvid, aid, it) } }
     val videoLabel = when {
         !bvid.isNullOrBlank() -> bvid
         !aid.isNullOrBlank() -> "av$aid"
@@ -248,7 +271,7 @@ fun BilibiliPlayerDialog(
                             shape = RoundedCornerShape(7.dp),
                             color = colors.surfaceRaised,
                             modifier = Modifier.clickable {
-                                openInBilibiliApp(context, bvid, aid, finalUrl ?: rawUrl)
+                                openInBilibiliApp(context, bvid, aid, finalUrl ?: videoLink(rawUrl))
                             }
                         ) {
                             Row(
@@ -410,7 +433,7 @@ fun InlineBilibiliPlayerCard(
     val colors = VefansTheme.colors
     val context = LocalContext.current
 
-    var resolvedUrl by remember(rawUrl) { mutableStateOf<String?>(if (rawUrl.contains("b23.tv", true)) null else rawUrl) }
+    var resolvedUrl by remember(rawUrl) { mutableStateOf<String?>(if (isShortVideo(rawUrl)) null else videoLink(rawUrl)) }
     var isPlaying by remember(rawUrl) { mutableStateOf(false) }
     var meta by remember(rawUrl) { mutableStateOf<BiliMetaInfo?>(null) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
@@ -433,7 +456,7 @@ fun InlineBilibiliPlayerCard(
         }
     }
 
-    val finalUrl = resolvedUrl ?: rawUrl
+    val finalUrl = resolvedUrl ?: videoLink(rawUrl)
     val (bvid, aid) = remember(finalUrl) { extractBiliIds(finalUrl) }
     val videoLabel = remember(bvid, aid) {
         when {
@@ -442,13 +465,7 @@ fun InlineBilibiliPlayerCard(
             else -> "Bilibili"
         }
     }
-    val embedUrl = remember(bvid, aid, finalUrl) {
-        when {
-            !bvid.isNullOrBlank() -> "https://player.bilibili.com/player.html?bvid=$bvid&high_quality=1&danmaku=0&autoplay=1"
-            !aid.isNullOrBlank() -> "https://player.bilibili.com/player.html?aid=$aid&high_quality=1&danmaku=0&autoplay=1"
-            else -> finalUrl
-        }
-    }
+    val embedUrl = remember(bvid, aid, finalUrl) { playerUrl(bvid, aid, finalUrl) }
     val displayTitle = meta?.title?.takeIf { it.isNotBlank() }
         ?: linkLabel?.takeIf { it.isNotBlank() && !it.startsWith("http", true) }
 
@@ -520,7 +537,9 @@ fun InlineBilibiliPlayerCard(
                     .background(Color(0xFF11141B)),
                 contentAlignment = Alignment.Center
             ) {
-                if (!isPlaying) {
+                if (isPlaying && resolvedUrl == null) {
+                    CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(24.dp))
+                } else if (!isPlaying) {
                     if (!meta?.coverUrl.isNullOrBlank()) {
                         AsyncImage(
                             model = meta?.coverUrl,

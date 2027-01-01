@@ -1,12 +1,11 @@
 package com.vefans.pocket.ui.screens.thread
 
+import com.vefans.pocket.ui.library.*
 import com.vefans.pocket.ui.screens.post.PendingPostNotice
 import androidx.activity.compose.BackHandler
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.delay
 import com.vefans.pocket.ui.components.PageFeedback
-import com.vefans.pocket.ui.components.DiscardChangesDialog
 import com.vefans.pocket.ui.screens.post.ReplyTarget
 import androidx.compose.runtime.saveable.rememberSaveable
 import android.content.Intent
@@ -21,6 +20,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -52,10 +52,12 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.automirrored.outlined.NavigateBefore
 import androidx.compose.material.icons.automirrored.outlined.NavigateNext
 import androidx.compose.material.icons.automirrored.outlined.Reply
@@ -75,11 +77,16 @@ import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.MailOutline
-import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.ShoppingCart
 import androidx.compose.material.icons.outlined.SwapVert
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.ThumbUp
 import androidx.compose.material.icons.outlined.Verified
 import androidx.compose.ui.graphics.Color
@@ -111,7 +118,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -157,6 +163,7 @@ import com.vefans.pocket.data.model.PostRatingItem
 import com.vefans.pocket.data.model.PostItem
 import com.vefans.pocket.data.model.RateFormState
 import com.vefans.pocket.data.model.ThreadDetailData
+import com.vefans.pocket.data.repository.forBrowsing
 import com.vefans.pocket.data.repository.ActionResult
 import com.vefans.pocket.data.repository.VefansRepository
 import com.vefans.pocket.data.update.AppUpdateManager
@@ -171,8 +178,6 @@ import com.vefans.pocket.ui.components.isBilibiliVideoUrl
 import com.vefans.pocket.ui.components.MonoStatText
 import com.vefans.pocket.ui.components.PostDetailSkeleton
 import com.vefans.pocket.ui.components.ScrollToTopButton
-import com.vefans.pocket.ui.components.ThreadSharePosterData
-import com.vefans.pocket.ui.components.ThreadSharePosterDialog
 import com.vefans.pocket.ui.components.UserGroupBadge
 import com.vefans.pocket.ui.components.VefansAvatar
 import com.vefans.pocket.ui.components.VefansBadge
@@ -202,13 +207,14 @@ fun ThreadScreen(
     initialPage: Int,
     initialPid: String,
     initialLast: Boolean,
+    editDraftOnOpen: Boolean,
+    onLocate: (Int, String) -> Unit,
     onOpenForumLink: (String) -> Boolean,
     repository: VefansRepository,
     isLoggedIn: Boolean,
     onBack: () -> Unit,
     onOpenLogin: () -> Unit,
     onOpenThread: (tid: String, title: String) -> Unit,
-    onOpenBoard: (fid: String, name: String) -> Unit,
     onOpenUserProfile: (uid: String?, username: String) -> Unit = { _, _ -> }
 ) {
     val colors = VefansTheme.colors
@@ -219,11 +225,10 @@ fun ThreadScreen(
     val listState = rememberLazyListState()
 
     var currentPage by rememberSaveable(tid) { mutableIntStateOf(initialPage.coerceAtLeast(1)) }
-    var authorOnly by rememberSaveable(tid) { mutableStateOf(false) }
     var opened by rememberSaveable(tid) { mutableStateOf(false) }
     var originalAuthor by rememberSaveable(tid) { mutableStateOf(repository.getCachedThread(tid, 1, null)?.authorUid) }
     var data by remember(tid) {
-        mutableStateOf(repository.getCachedThread(tid, currentPage, originalAuthor.takeIf { authorOnly }))
+        mutableStateOf(repository.getCachedThread(tid, currentPage, null))
     }
     var isLoading by remember(tid) { mutableStateOf(data == null) }
     var errorMsg by remember(tid) { mutableStateOf<String?>(null) }
@@ -243,8 +248,9 @@ fun ThreadScreen(
 
     // Dialog states
     var showJumpDialog by remember { mutableStateOf(false) }
-    var jumpInput by remember { mutableStateOf("") }
-    var lightboxState by remember { mutableStateOf<Pair<List<String>, Int>?>(null) }
+    var showTopicMenu by remember(tid) { mutableStateOf(false) }
+    var pendingEdit by rememberSaveable(tid) { mutableStateOf(editDraftOnOpen) }
+    var lightboxState by remember { mutableStateOf<Pair<List<Pair<String, String>>, Int>?>(null) }
     var pendingPurchase by remember { mutableStateOf<Pair<String, String>?>(null) } // buyUrl to priceText
     var isPurchasing by remember { mutableStateOf(false) }
     var ratingPost by remember(tid) { mutableStateOf<PostItem?>(null) }
@@ -252,7 +258,7 @@ fun ThreadScreen(
     var downloadingAttachment by remember(tid) { mutableStateOf<AttachmentItem?>(null) }
     var pmTargetAuthor by rememberSaveable(tid) { mutableStateOf<String?>(null) }
     var activeBilibiliUrl by remember(tid) { mutableStateOf<String?>(null) }
-    var showSharePoster by remember(tid) { mutableStateOf(false) }
+    var showBookmark by remember(tid) { mutableStateOf(false) }
 
     var requestNumber by remember(tid) { mutableIntStateOf(0) }
     var voteConfirmed by remember(tid, isLoggedIn) { mutableStateOf(false) }
@@ -260,49 +266,30 @@ fun ThreadScreen(
     var voteError by remember(tid) { mutableStateOf<String?>(null) }
     var highlighted by remember(tid) { mutableStateOf<String?>(null) }
     var myReply by rememberSaveable(tid) { mutableStateOf<String?>(null) }
-    val reader = repository.session.value?.username.orEmpty()
-    val readingKey = "$tid:$reader"
-    var resume by remember(tid) {
-        mutableStateOf(repository.readingPositions.get(readingKey)?.takeIf {
-            !opened && initialPage == 1 && initialPid.isBlank() && !initialLast
-        })
-    }
+    val library = LocalLibrary.current
+    val reader = library.owner
     LaunchedEffect(highlighted) {
         if (highlighted != null) {
             delay(2200)
             highlighted = null
         }
     }
-    LaunchedEffect(listState, readingKey) {
-        snapshotFlow {
-            val first = listState.layoutInfo.visibleItemsInfo.firstOrNull()
-            val pid = first?.key as? String
-            val page = data
-            if (opened && !authorOnly && page != null && pid != null &&
-                page.posts.any { it.pid == pid } && (currentPage > 1 || first.index > 1 || first.offset < -300)
-            ) VefansRepository.ReadingPosition(currentPage, pid, (-first.offset).coerceAtLeast(0)) else null
-        }.collect { position ->
-            if (position != null && repository.session.value?.username.orEmpty() == reader) {
-                repository.readingPositions.put(readingKey, position)
-                resume = null
-            }
-        }
-    }
-
     var retryPage by remember(tid) { mutableStateOf<(() -> Unit)?>(null) }
     fun load(
-        targetPage: Int, onlyAuthor: Boolean, scrollTop: Boolean = true, forceRefresh: Boolean = false,
+        targetPage: Int, scrollTop: Boolean = true, forceRefresh: Boolean = false,
         locate: Boolean = false, voteResult: ActionResult<Unit>? = null,
-        destination: String = "", offset: Int = 0
+        destination: String = ""
     ) {
-        val authorUid = if (onlyAuthor) (originalAuthor ?: return) else null
         val request = ++requestNumber
-        retryPage = { load(targetPage, onlyAuthor, scrollTop, true, locate, voteResult, destination, offset) }
+        retryPage = { load(targetPage, scrollTop, true, locate, voteResult, destination) }
         isLoading = true
         errorMsg = null
         scope.launch {
-            val res = repository.loadThread(tid, targetPage, authorUid, forceRefresh = forceRefresh)
-            if (request != requestNumber) return@launch
+            val response = repository.loadThread(tid, targetPage, null, forceRefresh = forceRefresh)
+            if (repository.session.value?.username.orEmpty() != reader || request != requestNumber) return@launch
+            val res = if (voteResult == null) response.forBrowsing {
+                repository.getCachedThread(tid, targetPage, null)
+            } else response
             val refreshedPoll = (res as? ActionResult.Success)?.data?.poll
             voteError = when {
                 voteResult == null -> null
@@ -313,14 +300,38 @@ fun ThreadScreen(
             }
             when (res) {
                 is ActionResult.Success -> {
-                    if (targetPage == 1 && !onlyAuthor) originalAuthor = res.data.authorUid
+                    if (res.message != null) errorMsg = res.message
+                    // A stale findpost redirect can disagree with the explicit page in a quote.
+                    // Try the supplied page once before abandoning the requested PID.
+                    if (locate && !initialLast && initialPid.isNotEmpty() && targetPage != initialPage.coerceAtLeast(1) &&
+                        res.data.accessDeniedMessage == null && res.data.posts.none { it.pid == initialPid } &&
+                        res.data.poll?.opener?.pid != initialPid) {
+                        load(initialPage.coerceAtLeast(1), locate = true)
+                        return@launch
+                    }
+                    if (res.data.accessDeniedMessage != null && data != null && targetPage != currentPage) {
+                        errorMsg = res.data.accessDeniedMessage
+                        isLoading = false
+                        return@launch
+                    }
+                    if (targetPage == 1) originalAuthor = res.data.authorUid
                     val owner = originalAuthor
                     data = if (owner == null) res.data else res.data.copy(
                         authorUid = owner,
                         posts = res.data.posts.map { it.copy(isAuthor = it.authorUid == owner) }
                     )
+                    val detail = res.data
+                    if (detail.accessDeniedMessage == null && (detail.posts.isNotEmpty() || detail.poll != null)) {
+                        val title = detail.title.ifBlank { initialTitle.ifBlank { "主题 #$tid" } }
+                        if (res.message == null) library.visit(Topic(tid, title))
+                    }
+                    if (pendingEdit && res.message == null && detail.accessDeniedMessage == null) {
+                        pendingEdit = false
+                        editingPost = (detail.posts + listOfNotNull(detail.poll?.opener))
+                            .firstOrNull { it.pid == initialPid && !it.editUrl.isNullOrBlank() }
+                        if (editingPost == null) Toast.makeText(context, "该楼层暂时无法编辑，草稿已保留", Toast.LENGTH_LONG).show()
+                    }
                     opened = true
-                    authorOnly = onlyAuthor
                     currentPage = targetPage
                     if ((locate && (initialLast || initialPid.isNotEmpty())) || destination.isNotEmpty()) {
                         val index = if (locate && initialLast) res.data.posts.lastIndex
@@ -329,10 +340,11 @@ fun ThreadScreen(
                             val pollRows = res.data.poll?.let {
                                 it.options.size + it.intro.size + 2 + (if (it.opener != null) 1 else 0)
                             } ?: 0
-                            listState.requestScrollToItem(index + 1 + pollRows, offset)
+                            listState.requestScrollToItem(index + 1 + pollRows)
                             highlighted = res.data.posts[index].pid
-                            resume = null
                             if (highlighted == myReply) myReply = null
+                        } else if (res.data.poll?.opener?.pid == destination.ifEmpty { initialPid }) {
+                            listState.requestScrollToItem(0)
                         } else {
                             Toast.makeText(context, "未找到指定楼层，已打开帖子", Toast.LENGTH_SHORT).show()
                         }
@@ -350,11 +362,13 @@ fun ThreadScreen(
         isLoading = true
         errorMsg = null
         if (opened) {
-            load(currentPage, authorOnly, scrollTop = false)
+            load(currentPage, scrollTop = false)
         } else if (initialPage <= 1 && initialPid.isEmpty() && !initialLast) {
-            load(1, false, scrollTop = false)
+            load(1, scrollTop = false)
         } else {
-            val first = repository.loadThread(tid, 1, forceRefresh = initialLast)
+            val first = if (initialLast)
+                repository.loadThread(tid, 1, forceRefresh = true).forBrowsing { repository.getCachedThread(tid, 1, null) }
+            else repository.getCachedThread(tid, 1, null)?.let { ActionResult.Success(it) }
             if (requestNumber != 0) return@LaunchedEffect
             if (first is ActionResult.Success) originalAuthor = first.data.authorUid
             val page = when {
@@ -364,10 +378,15 @@ fun ThreadScreen(
                     isLoading = false
                     return@LaunchedEffect
                 }
-                initialPid.isNotEmpty() -> repository.findPostLocation(tid, initialPid)?.second ?: initialPage
+                initialPid.isNotEmpty() -> {
+                    val local = repository.getCachedThread(tid, initialPage, null)
+                    if (!editDraftOnOpen && local?.posts?.any { it.pid == initialPid } == true) initialPage
+                    else repository.findPostLocation(tid, initialPid)?.second ?: initialPage
+                }
                 else -> initialPage
             }
-            if (requestNumber == 0) load(page.coerceAtLeast(1), false, forceRefresh = true, locate = true)
+            if (requestNumber == 0) load(page.coerceAtLeast(1),
+                forceRefresh = editDraftOnOpen || initialLast, locate = true)
         }
     }
 
@@ -427,17 +446,53 @@ fun ThreadScreen(
         ).show()
     }
 
-    fun handleLinkClick(url: String) {
+    fun openQuote(quote: PostContentBlock.Quote) {
+        if (quote.sourceUrl?.let(onOpenForumLink) == true || isLoading) return
+        val request = ++requestNumber
+        isLoading = true
+        scope.launch {
+            try {
+                val ref = locateQuote(quote) { page ->
+                    when (val result = repository.loadThread(tid, page).forBrowsing {
+                        repository.getCachedThread(tid, page, null)
+                    }) {
+                        is ActionResult.Success -> result.data
+                        is ActionResult.Error -> error(result.message)
+                    }
+                }
+                if (request != requestNumber || repository.session.value?.username.orEmpty() != reader) return@launch
+                if (ref != null) onLocate(ref.first, ref.second)
+                else Toast.makeText(context, "找不到引用的原楼层", Toast.LENGTH_SHORT).show()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (request == requestNumber) Toast.makeText(context, "未能加载引用，请重试", Toast.LENGTH_SHORT).show()
+            } finally {
+                if (request == requestNumber) isLoading = false
+            }
+        }
+    }
+
+    var phrases by remember(tid) { mutableStateOf(false) }
+    var repeatDownload by remember(tid) { mutableStateOf<AttachmentItem?>(null) }
+
+    fun download(file: AttachmentItem) {
+        if (file.needsPurchase) {
+            if (!isLoggedIn) onOpenLogin()
+            else if (!file.buyUrl.isNullOrBlank()) pendingPurchase = file.buyUrl to (file.priceText ?: "付费附件")
+            else Toast.makeText(context, "请在原帖购买后下载", Toast.LENGTH_SHORT).show()
+        } else if (library.downloads.any { it.key == file.downloadKey }) repeatDownload = file
+        else downloadingAttachment = file
+    }
+
+    fun handleLinkClick(url: String, source: PostItem?) {
+        val code = source?.let { cloudPasscode(it, url) }
+        if (!code.isNullOrBlank()) {
+            clipboardManager.setText(AnnotatedString(code))
+            Toast.makeText(context, "已复制提取码", Toast.LENGTH_SHORT).show()
+        }
         if (onOpenForumLink(url)) return
-        val targetTid = repository.parser.extractTid(url)
-        val targetFid = repository.parser.extractFid(url)
         when {
-            targetTid != null && url.contains("viewthread", ignoreCase = true) -> {
-                onOpenThread(targetTid, "主题 #$targetTid")
-            }
-            targetFid != null && url.contains("forumdisplay", ignoreCase = true) -> {
-                onOpenBoard(targetFid, "板块 #$targetFid")
-            }
             isBilibiliVideoUrl(url) -> {
                 activeBilibiliUrl = url
             }
@@ -449,103 +504,89 @@ fun ThreadScreen(
         }
     }
 
+    val topic = Topic(tid, data?.title.orEmpty().ifBlank { initialTitle.ifBlank { "主题 #$tid" } })
+    val bookmarked = (library.items[tid]?.saved ?: 0L) > 0L
     Scaffold(
         containerColor = colors.canvas,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             Column {
                 VefansTopBar(
-                    title = data?.title?.takeIf { it.isNotBlank() } ?: initialTitle.ifBlank { "主题 #$tid" },
-                    subtitle = buildString {
-                        data?.forumName?.takeIf { it.isNotBlank() }?.let {
-                            append(it.removeSurrounding("「", "」"))
-                            append(" · ")
-                        }
-                        data?.let { append("P${it.currentPage}/${it.totalPages}") }
-                    }.takeIf { it.isNotBlank() },
+                    title = topic.title,
+                    subtitle = data?.let { page ->
+                        listOf(page.forumName.removeSurrounding("「", "」"), "第" + page.currentPage + "/" + page.totalPages + "页")
+                            .filter { it.isNotBlank() }.joinToString(" · ")
+                    },
                     onBack = onBack,
                     actions = {
-                        Surface(
-                            shape = dimens.badgeShape,
-                            color = if (authorOnly) colors.primary else colors.surface,
-                            border = BorderStroke(dimens.borderWidth, colors.hairline),
-                            modifier = Modifier
-                                .padding(end = 2.dp)
-                                .clickable(enabled = originalAuthor != null) {
-                                    load(1, !authorOnly)
-                                }
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                        if ((data?.totalPages ?: 1) <= 1) {
+                            IconButton(enabled = !isLoading, onClick = {
+                                load(currentPage, scrollTop = false, forceRefresh = true)
+                            }) {
+                                Icon(Icons.Outlined.Refresh, "刷新帖子", modifier = Modifier.size(21.dp))
+                            }
+                        } else Box {
+                            IconButton(onClick = { showTopicMenu = true }) {
+                                Icon(Icons.Outlined.MoreVert, "更多操作", tint = colors.inkPrimary, modifier = Modifier.size(21.dp))
+                            }
+                            DropdownMenu(
+                                expanded = showTopicMenu,
+                                onDismissRequest = { showTopicMenu = false },
+                                containerColor = colors.surface,
+                                shape = dimens.cardShape
                             ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.Person,
-                                    contentDescription = "只看楼主",
-                                    tint = if (authorOnly) colors.onPrimary else colors.inkSecondary,
-                                    modifier = Modifier.size(13.dp)
+                                DropdownMenuItem(
+                                    text = { Text("刷新帖子") },
+                                    leadingIcon = { Icon(Icons.Outlined.Refresh, null, Modifier.size(20.dp)) },
+                                    enabled = !isLoading,
+                                    onClick = {
+                                        showTopicMenu = false
+                                        load(currentPage, scrollTop = false, forceRefresh = true)
+                                    }
                                 )
-                                Spacer(Modifier.width(3.dp))
-                                Text(
-                                    text = "只看楼主",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (authorOnly) colors.onPrimary else colors.inkSecondary
+                                DropdownMenuItem(
+                                    text = { Text("跳页") },
+                                    leadingIcon = { Icon(Icons.Outlined.SwapVert, null, Modifier.size(20.dp)) },
+                                    onClick = { showTopicMenu = false; showJumpDialog = true }
                                 )
                             }
                         }
-                        IconButton(
-                            onClick = { showSharePoster = true },
-                            enabled = data != null,
-                            modifier = Modifier.size(48.dp)
-                        ) {
-                            Icon(Icons.Outlined.Share, "分享为图片", tint = colors.inkPrimary, modifier = Modifier.size(19.dp))
+                        IconButton(onClick = { showBookmark = true }) {
+                            Icon(
+                                if (bookmarked) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
+                                if (bookmarked) "管理收藏" else "收藏帖子",
+                                tint = if (bookmarked) colors.primary else colors.inkPrimary,
+                                modifier = Modifier.size(21.dp)
+                            )
                         }
-                        IconButton(
-                            onClick = {
-                                jumpInput = currentPage.toString()
-                                showJumpDialog = true
-                            },
-                            modifier = Modifier.size(48.dp)
-                        ) {
-                            Icon(Icons.Outlined.SwapVert, "跳页", tint = colors.inkPrimary, modifier = Modifier.size(20.dp))
+                        IconButton(onClick = { library.share = topic }) {
+                            Icon(Icons.Outlined.Share, "分享帖子", tint = colors.inkPrimary, modifier = Modifier.size(21.dp))
                         }
                     }
                 )
                 if (data != null) PageFeedback(isLoading, errorMsg) { retryPage?.invoke() }
                 PendingPostNotice(draft, repository, isSendingReply) {
                     myReply = it
-                    load(currentPage, authorOnly, scrollTop = false, forceRefresh = true)
+                    load(currentPage, scrollTop = false, forceRefresh = true)
                 }
                 val replyId = myReply
-                val position = resume
-                if (replyId != null || position != null) {
+                if (replyId != null) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                         TextButton(enabled = !isLoading, onClick = {
-                            if (replyId != null) {
-                                isLoading = true
-                                val request = ++requestNumber
-                                scope.launch {
-                                    val target = repository.findPostLocation(tid, replyId)
-                                    if (request != requestNumber) return@launch
-                                    if (target?.first == tid) {
-                                        load(target.second, false, forceRefresh = true, destination = replyId)
-                                    } else {
-                                        isLoading = false
-                                        Toast.makeText(context, "暂时找不到回复，请稍后再试", Toast.LENGTH_SHORT).show()
-                                    }
-                                }
-                            } else if (position != null) {
-                                isLoading = true
-                                val request = ++requestNumber
-                                scope.launch {
-                                    val location = repository.findPostLocation(tid, position.pid)
-                                    if (request != requestNumber) return@launch
-                                    val page = location?.takeIf { it.first == tid }?.second ?: position.page
-                                    load(page, false, forceRefresh = true, destination = position.pid, offset = position.offset)
+                            isLoading = true
+                            val request = ++requestNumber
+                            scope.launch {
+                                val target = repository.findPostLocation(tid, replyId)
+                                if (request != requestNumber) return@launch
+                                if (target?.first == tid) {
+                                    load(target.second, forceRefresh = true, destination = replyId)
+                                } else {
+                                    isLoading = false
+                                    Toast.makeText(context, "暂时找不到回复，请稍后再试", Toast.LENGTH_SHORT).show()
                                 }
                             }
-                        }) { Text(if (replyId != null) "查看我的回复" else "继续上次阅读 · 第 ${position?.page} 页") }
-                        TextButton(onClick = { myReply = null; resume = null }) { Text("关闭") }
+                        }) { Text("查看我的回复") }
+                        TextButton(onClick = { myReply = null }) { Text("关闭") }
                     }
                 }
             }
@@ -629,49 +670,13 @@ fun ThreadScreen(
                         }
 
                         if (pendingReplyFiles.isNotEmpty()) {
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                                modifier = Modifier.padding(bottom = 8.dp)
-                            ) {
-                                pendingReplyFiles.forEachIndexed { idx, file ->
-                                    Row(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(colors.surfaceRaised)
-                                            .border(0.75.dp, colors.hairline, RoundedCornerShape(8.dp))
-                                            .padding(start = 4.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        if (file.isImage && !file.previewUri.isNullOrBlank()) {
-                                            AsyncImage(
-                                                model = file.previewUri,
-                                                contentDescription = file.fileName,
-                                                contentScale = ContentScale.Crop,
-                                                modifier = Modifier
-                                                    .size(28.dp)
-                                                    .clip(RoundedCornerShape(5.dp))
-                                            )
-                                        } else {
-                                            Icon(Icons.Outlined.AttachFile, null, tint = colors.inkSecondary, modifier = Modifier.size(14.dp))
-                                        }
-                                        Text(
-                                            text = "图${idx + 1}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = colors.inkPrimary
-                                        )
-                                        Icon(
-                                            imageVector = Icons.Outlined.Close,
-                                            contentDescription = "移除",
-                                            tint = colors.inkMuted,
-                                            modifier = Modifier
-                                                .size(14.dp)
-                                                .clickable(enabled = !isSendingReply) { draft.remove(file) }
-                                        )
-                                    }
+                            com.vefans.pocket.ui.screens.post.ImageOrder(draft, !isSendingReply && !isUploadingAttach && !draft.pending)
+                            pendingReplyFiles.filterNot { it.isImage }.forEach { file ->
+                                TextButton(enabled = !isSendingReply && !draft.pending, onClick = { draft.remove(file) }) {
+                                    Text("移除 " + file.fileName)
                                 }
                             }
+                            Spacer(Modifier.height(6.dp))
                         }
 
                         // Real Forum Smiley Picker (本地表情 / QQ表情 / 皮揣子猫 / 悠嘻猴)
@@ -693,6 +698,13 @@ fun ThreadScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
+                            IconButton(
+                                enabled = !isSendingReply && !draft.pending,
+                                onClick = { keyboard?.hide(); phrases = true },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(Icons.Outlined.ChatBubbleOutline, "常用回复", tint = colors.inkSecondary, modifier = Modifier.size(20.dp))
+                            }
                             IconButton(
                                 enabled = !isSendingReply,
                                 onClick = { if (!showSmileyBar) keyboard?.hide(); showSmileyBar = !showSmileyBar },
@@ -788,7 +800,7 @@ fun ThreadScreen(
                                                     myReply = res.data.pid
                                                     Toast.makeText(context, res.data.notice.ifBlank { "回复已发送" }, Toast.LENGTH_LONG).show()
                                                     // Auto-refresh current page (unlocks 回复可见 on page 1!)
-                                                    load(currentPage, authorOnly, scrollTop = false, forceRefresh = true)
+                                                    load(currentPage, scrollTop = false, forceRefresh = true)
                                                 }
                                                 is ActionResult.Error -> {
                                                     Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
@@ -854,7 +866,7 @@ fun ThreadScreen(
                                     selection.checked = emptySet()
                                 }
                                 if (data?.poll != null) {
-                                    load(currentPage, authorOnly, scrollTop = false, forceRefresh = true, voteResult = result)
+                                    load(currentPage, scrollTop = false, forceRefresh = true, voteResult = result)
                                 }
                             } finally {
                                 votePending = false
@@ -902,12 +914,20 @@ fun ThreadScreen(
                                         }
                                         MonoStatText(text = "共 ${thread.totalPages} 页")
                                     }
+                                    val opener = thread.poll?.opener ?: thread.posts.firstOrNull { it.floorNumber == 1 }
+                                        ?: repository.getCachedThread(tid, 1, null)?.posts?.firstOrNull { it.floorNumber == 1 }
+                                    opener?.lastEditTime?.takeIf { it.isNotBlank() }?.let {
+                                        Text("主帖最后编辑于 " + it, style = MaterialTheme.typography.bodySmall,
+                                            color = colors.inkSecondary, modifier = Modifier.padding(top = 8.dp))
+                                    }
                                 }
                             }
                         }
 
                         if (poll != null) {
-                            pollContent(poll, selection, isLoggedIn, onOpenLogin, ::handleLinkClick, photos,
+                            pollContent(poll, selection, isLoggedIn, onOpenLogin, { url ->
+                                handleLinkClick(url, poll.opener?.let { it.copy(blocks = (it.blocks + poll.intro).distinct()) })
+                            }, photos,
                                 isLoading || votePending, voteConfirmed, voteError) { opener ->
                                 PostAuthorHeader(opener, onOpenUserProfile, { sendPm(opener) }, { copyPostLink(opener) })
                             }
@@ -918,6 +938,7 @@ fun ThreadScreen(
                                 highlighted = highlighted == post.pid,
                                 loadRatings = { repository.loadRatingRecords(tid, post.pid) },
                                 post = post,
+                                onQuoteSource = ::openQuote,
                                 onQuote = {
                                     if (!isSendingReply) draft.target = ReplyTarget.from(post, true)
                                     runCatching { replyFocusRequester.requestFocus() }
@@ -940,11 +961,11 @@ fun ThreadScreen(
                                 onImageClick = { imgUrl ->
                                     val found = allThreadImages.indexOf(imgUrl)
                                         .takeIf { it >= 0 }
-                                        ?: allThreadOriginalImages.indexOf(imgUrl).coerceAtLeast(0)
-                                    val imgs = if (allThreadImages.isNotEmpty()) allThreadImages else listOf(imgUrl)
-                                    lightboxState = imgs to found
+                                        ?: allThreadOriginalImages.indexOf(imgUrl)
+                                    lightboxState = if (found >= 0) allThreadImagePairs to found
+                                        else listOf(imgUrl to imgUrl) to 0
                                 },
-                                onLinkClick = ::handleLinkClick,
+                                onLinkClick = { url -> handleLinkClick(url, post) },
                                 onFocusReply = { requiresLogin ->
                                     if (!isLoggedIn || requiresLogin) {
                                         Toast.makeText(context, "请先登录后查看隐藏内容", Toast.LENGTH_SHORT).show()
@@ -971,9 +992,7 @@ fun ThreadScreen(
                                         pendingPurchase = buyUrl to priceText
                                     }
                                 },
-                                onDownloadAttachment = { attach ->
-                                    downloadingAttachment = attach
-                                },
+                                onDownloadAttachment = ::download,
                                 onRate = {
                                     if (!isLoggedIn) {
                                         Toast.makeText(context, "请先登录后再评分", Toast.LENGTH_SHORT).show()
@@ -996,13 +1015,18 @@ fun ThreadScreen(
                                 VefansPaginationBar(
                                     currentPage = thread.currentPage,
                                     totalPages = thread.totalPages,
-                                    onSelectPage = { target -> load(target, authorOnly) }
+                                    onSelectPage = { target -> load(target) }
                                 )
                             }
                         }
                     }
 
-                    val showBackToTop by remember { derivedStateOf { listState.firstVisibleItemIndex > 1 } }
+                    val showBackToTop by remember(listState) {
+                        derivedStateOf {
+                            listState.firstVisibleItemIndex > 1 &&
+                                listState.layoutInfo.visibleItemsInfo.none { it.key == "thread_pagination" }
+                        }
+                    }
                     ScrollToTopButton(
                         visible = showBackToTop,
                         onClick = { scope.launch { listState.animateScrollToItem(0) } },
@@ -1015,12 +1039,25 @@ fun ThreadScreen(
         }
     }
 
+    if (phrases) PhraseDialog(close = { phrases = false }) {
+        replyText += (if (replyText.isBlank() || replyText.endsWith(" ")) "" else " ") + it
+        phrases = false
+        runCatching { replyFocusRequester.requestFocus() }
+    }
+    repeatDownload?.let { file ->
+        AlertDialog(onDismissRequest = { repeatDownload = null }, title = { Text("已下载过此附件") },
+            text = { Text(file.fileName + " 可在「我的」下载记录中查看。") },
+            confirmButton = { TextButton(onClick = { repeatDownload = null; downloadingAttachment = file }) { Text("重新下载") } },
+            dismissButton = { TextButton(onClick = { repeatDownload = null }) { Text("取消") } })
+    }
+    if (showBookmark) TopicMenu(topic, close = { showBookmark = false }, bookmarkOnly = true)
+
     // Lightbox dialog
-    lightboxState?.let { (imgs, idx) ->
+    lightboxState?.let { (pairs, idx) ->
         ImageLightboxDialog(
-            images = imgs,
+            images = pairs.map { it.first },
             initialIndex = idx,
-            originalUrls = if (imgs === allThreadImages) allThreadOriginalImages else null,
+            originalUrls = pairs.map { it.second },
             onDismiss = { lightboxState = null }
         )
     }
@@ -1034,7 +1071,7 @@ fun ThreadScreen(
             onDismiss = { showJumpDialog = false },
             onJump = { target ->
                 showJumpDialog = false
-                load(target, authorOnly)
+                load(target)
             }
         )
     }
@@ -1058,7 +1095,7 @@ fun ThreadScreen(
                                 is ActionResult.Success -> {
                                     Toast.makeText(context, res.data, Toast.LENGTH_SHORT).show()
                                     pendingPurchase = null
-                                    load(currentPage, authorOnly, scrollTop = false, forceRefresh = true)
+                                    load(currentPage, scrollTop = false, forceRefresh = true)
                                 }
                                 is ActionResult.Error -> {
                                     Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
@@ -1077,26 +1114,6 @@ fun ThreadScreen(
         )
     }
 
-    // Share thread as PNG poster with embedded QR code
-    if (showSharePoster) {
-        val currentData = data
-        val firstPost = currentData?.poll?.opener ?: currentData?.posts?.firstOrNull()
-        val firstImgUrl = firstPost?.blocks?.filterIsInstance<PostContentBlock.Image>()
-            ?.firstOrNull()?.let { it.originalUrl ?: it.url }
-        val shareUrl = repository.mirrorManager.buildUrl("viewthread.php?tid=$tid")
-        ThreadSharePosterDialog(
-            data = ThreadSharePosterData(
-                tid = tid,
-                title = currentData?.title?.ifBlank { initialTitle } ?: initialTitle,
-                forumName = currentData?.forumName.orEmpty(),
-                author = firstPost?.author.orEmpty(),
-                postTime = firstPost?.postTime.orEmpty(),
-                coverImageUrl = firstImgUrl,
-                shareUrl = shareUrl
-            ),
-            onDismiss = { showSharePoster = false }
-        )
-    }
 
     // Open QQ-style two-way PM chat directly with post author
     pmTargetAuthor?.let { targetAuthor ->
@@ -1131,6 +1148,7 @@ fun ThreadScreen(
     downloadingAttachment?.let { targetAttach ->
         AttachmentDownloadDialog(
             attachment = targetAttach,
+            topic = topic,
             repository = repository,
             onDismiss = { downloadingAttachment = null }
         )
@@ -1148,7 +1166,7 @@ fun ThreadScreen(
                 onDismiss = { editingPost = null },
                 onSaved = {
                     editingPost = null
-                    load(currentPage, authorOnly, scrollTop = false, forceRefresh = true)
+                    load(currentPage, scrollTop = false, forceRefresh = true)
                 }
             )
         }
@@ -1171,7 +1189,7 @@ fun ThreadScreen(
             onDismiss = { ratingPost = null },
             onRated = {
                 ratingPost = null
-                load(currentPage, authorOnly, scrollTop = false, forceRefresh = true)
+                load(currentPage, scrollTop = false, forceRefresh = true)
             }
         )
     }
@@ -1509,7 +1527,7 @@ private fun RatePostDialog(
     )
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 private fun PostAuthorHeader(
     post: PostItem,
@@ -1605,18 +1623,28 @@ private fun PostAuthorHeader(
         }
         val copyText = remember(post.blocks) { copyablePostText(post.blocks) }
         if (copyText.isNotBlank()) {
-            IconButton(
-                onClick = {
-                    clipboard.setText(AnnotatedString(copyText))
-                    com.vefans.pocket.ui.navigation.VefansClipboardGuard.lastSelfCopiedUrl = copyText
-                    if (android.os.Build.VERSION.SDK_INT < 33) {
-                        Toast.makeText(context, "已复制本楼正文", Toast.LENGTH_SHORT).show()
+            var selectBody by remember(post.pid) { mutableStateOf(false) }
+            fun copyAll() {
+                clipboard.setText(AnnotatedString(copyText))
+                com.vefans.pocket.ui.navigation.VefansClipboardGuard.lastSelfCopiedUrl = copyText
+                selectBody = false
+                if (android.os.Build.VERSION.SDK_INT < 33) Toast.makeText(context, "已复制本楼正文", Toast.LENGTH_SHORT).show()
+            }
+            Box(Modifier.size(48.dp).clip(CircleShape).combinedClickable(
+                onClick = ::copyAll, onLongClickLabel = "选取正文", onLongClick = { selectBody = true }
+            ), contentAlignment = Alignment.Center) {
+                Icon(Icons.Outlined.ContentCopy, "复制正文，长按选取", tint = colors.inkMuted, modifier = Modifier.size(18.dp))
+            }
+            if (selectBody) AlertDialog(
+                onDismissRequest = { selectBody = false }, title = { Text("长按选择文字") },
+                text = {
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        SelectionContainer { Text(copyText, color = colors.inkPrimary) }
                     }
                 },
-                modifier = Modifier.size(48.dp)
-            ) {
-                Icon(Icons.Outlined.ContentCopy, "复制本楼正文", tint = colors.inkMuted, modifier = Modifier.size(18.dp))
-            }
+                confirmButton = { TextButton(onClick = ::copyAll) { Text("复制全部") } },
+                dismissButton = { TextButton(onClick = { selectBody = false }) { Text("关闭") } }
+            )
         }
         IconButton(
             onClick = onCopyLink,
@@ -1638,6 +1666,7 @@ private fun PostFloorCard(
     highlighted: Boolean,
     loadRatings: suspend () -> ActionResult<List<PostRatingItem>>,
     post: PostItem,
+    onQuoteSource: (PostContentBlock.Quote) -> Unit,
     onQuote: () -> Unit,
     onReplyFloor: () -> Unit,
     onMentionAuthor: () -> Unit,
@@ -1852,12 +1881,14 @@ private fun PostFloorCard(
                     }
 
                     is PostContentBlock.Quote -> {
+                        val hasSource = block.title != "提示" && (block.sourceUrl != null || quoteFloor(block) != null)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(IntrinsicSize.Min)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(colors.surfaceRaised)
+                                .clickable(enabled = hasSource) { onQuoteSource(block) }
                         ) {
                             Box(
                                 modifier = Modifier
@@ -1882,7 +1913,7 @@ private fun PostFloorCard(
                                     )
                                     Spacer(Modifier.width(5.dp))
                                     Text(
-                                        text = block.title,
+                                        text = if (hasSource) block.title + " · 查看原楼层" else block.title,
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = FontWeight.SemiBold,
                                         color = colors.inkSecondary,
@@ -2865,7 +2896,9 @@ private fun AttachmentDownloadCard(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
+                    val downloaded = LocalLibrary.current.downloads.any { it.key == attach.downloadKey }
                     val metaLine = listOfNotNull(
+                        if (downloaded) "已下载" else null,
                         attach.sizeText.takeIf { it.isNotBlank() },
                         attach.downloadsText.takeIf { it.isNotBlank() }
                     ).joinToString(" · ")
@@ -2939,7 +2972,7 @@ private fun EditPostDialog(
     var isPreviewMode by remember(post.pid) { mutableStateOf(false) }
     var submitting by remember(post.pid) { mutableStateOf(false) }
 
-    val serverAttachments = remember(post, formState) {
+    fun attachments(existingFiles: List<AttachmentItem>): Map<String, AttachmentItem> =
         buildMap {
             post.attachments.forEach { put(it.aid, it) }
             post.blocks.filterIsInstance<PostContentBlock.Attachment>().forEach { put(it.item.aid, it.item) }
@@ -2959,7 +2992,7 @@ private fun EditPostDialog(
                     )
                 }
             }
-            formState?.existingAttachments?.forEach { existing ->
+            existingFiles.forEach { existing ->
                 val prev = get(existing.aid)
                 if (prev == null) {
                     put(existing.aid, existing)
@@ -2968,7 +3001,7 @@ private fun EditPostDialog(
                 }
             }
         }
-    }
+    val serverAttachments = remember(post, formState) { attachments(formState?.existingAttachments.orEmpty()) }
     val resolveAttachUrl: (String) -> String = remember(repository) {
         { aid -> repository.mirrorManager.buildUrl("attachment.php?aid=$aid&noupdate=yes") }
     }
@@ -2984,29 +3017,7 @@ private fun EditPostDialog(
             is ActionResult.Success -> {
                 formState = res.data
                 subjectText = res.data.subject
-                val merged = buildMap {
-                    post.attachments.forEach { put(it.aid, it) }
-                    post.blocks.filterIsInstance<PostContentBlock.Attachment>().forEach { put(it.item.aid, it.item) }
-                    post.blocks.filterIsInstance<PostContentBlock.Image>().forEach { img ->
-                        val url = img.originalUrl ?: img.url
-                        val aid = Regex("""[?&]aid=(\d+)""").find(url)?.groupValues?.get(1)
-                        if (aid != null && !containsKey(aid)) {
-                            put(
-                                aid,
-                                AttachmentItem(
-                                    aid = aid,
-                                    fileName = img.caption.orEmpty().ifBlank { "图片 #$aid" },
-                                    downloadUrl = url,
-                                    previewImageUrl = img.url,
-                                    isImage = true
-                                )
-                            )
-                        }
-                    }
-                    res.data.existingAttachments.forEach { existing ->
-                        if (!containsKey(existing.aid)) put(existing.aid, existing)
-                    }
-                }
+                val merged = attachments(res.data.existingAttachments)
                 editorState.resetFromBbcode(
                     rawBbcode = res.data.message,
                     serverAttachments = merged,
@@ -3047,10 +3058,18 @@ private fun EditPostDialog(
             editDraft.subject = if (changed) subjectText else ""
         }
     }
-    if (discard) DiscardChangesDialog({ discard = false }) {
-        editDraft.clear()
-        onDismiss()
-    }
+    if (discard) AlertDialog(
+        onDismissRequest = { discard = false },
+        title = { Text("保留这次修改？") },
+        text = { Text("可以稍后从「我的」里的草稿箱继续编辑。") },
+        confirmButton = { TextButton(onClick = { editDraft.persist(); onDismiss() }) { Text("保留草稿") } },
+        dismissButton = {
+            Row {
+                TextButton(onClick = { discard = false }) { Text("继续编辑") }
+                TextButton(onClick = { editDraft.clear(); onDismiss() }) { Text("放弃修改") }
+            }
+        }
+    )
     Dialog(
         onDismissRequest = ::closeEditor,
         properties = DialogProperties(
@@ -3196,12 +3215,14 @@ private fun EditPostDialog(
 @Composable
 private fun AttachmentDownloadDialog(
     attachment: AttachmentItem,
+    topic: Topic,
     repository: VefansRepository,
     onDismiss: () -> Unit
 ) {
     val colors = VefansTheme.colors
     val context = LocalContext.current
 
+    val library = LocalLibrary.current
     var retryKey by remember(attachment.aid) { mutableIntStateOf(0) }
     var isDownloading by remember(attachment.aid) { mutableStateOf(true) }
     var downloadedBytes by remember(attachment.aid) { mutableLongStateOf(0L) }
@@ -3221,7 +3242,13 @@ private fun AttachmentDownloadDialog(
                 if (total > 0L) totalBytes = total
             }
         ) {
-            is ActionResult.Success -> completed = res.data
+            is ActionResult.Success -> {
+                val file = res.data
+                completed = file
+                val record = DownloadRecord(attachment.downloadKey, topic.id, topic.title, file.fileName,
+                    file.openUri.toString(), file.mimeType, System.currentTimeMillis())
+                library.saveDownloads(listOf(record) + library.downloads)
+            }
             is ActionResult.Error -> errorMsg = res.message
         }
         isDownloading = false
@@ -3258,44 +3285,7 @@ private fun AttachmentDownloadDialog(
             ) {
                 when {
                     isDownloading -> {
-                        if (totalBytes > 0L) {
-                            val progress = (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                MonoStatText(
-                                    text = "${AppUpdateManager.formatBytes(downloadedBytes)} / ${AppUpdateManager.formatBytes(totalBytes)}",
-                                    color = colors.inkSecondary
-                                )
-                                MonoStatText(
-                                    text = "${(progress * 100).toInt()}%",
-                                    color = colors.primary
-                                )
-                            }
-                            LinearProgressIndicator(
-                                progress = { progress },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(6.dp)
-                                    .clip(RoundedCornerShape(3.dp)),
-                                color = colors.primary,
-                                trackColor = colors.surfaceRaised
-                            )
-                        } else {
-                            MonoStatText(
-                                text = "已下载 ${AppUpdateManager.formatBytes(downloadedBytes)}",
-                                color = colors.inkSecondary
-                            )
-                            LinearProgressIndicator(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(6.dp)
-                                    .clip(RoundedCornerShape(3.dp)),
-                                color = colors.primary,
-                                trackColor = colors.surfaceRaised
-                            )
-                        }
+                        com.vefans.pocket.ui.components.DownloadProgress(downloadedBytes, totalBytes)
                     }
                     completed != null -> {
                         val done = completed!!
@@ -3396,3 +3386,35 @@ internal fun copyablePostText(blocks: List<PostContentBlock>): String =
             else -> null
         }?.takeIf { it.isNotBlank() }
     }.joinToString("\n\n")
+
+@Composable
+private fun PhraseDialog(close: () -> Unit, insert: (String) -> Unit) {
+    val library = LocalLibrary.current
+    var input by rememberSaveable(library.owner) { mutableStateOf("") }
+    var editing by rememberSaveable(library.owner) { mutableStateOf<String?>(null) }
+    AlertDialog(onDismissRequest = close, title = { Text("常用回复") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                library.phrases.forEach { phrase ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(phrase, Modifier.weight(1f).clickable { insert(phrase) }.padding(vertical = 12.dp))
+                        TextButton(onClick = { input = phrase; editing = phrase }) { Text("编辑") }
+                        TextButton(onClick = {
+                            library.savePhrases(library.phrases - phrase)
+                            if (editing == phrase) { editing = null; input = "" }
+                        }) { Text("删除") }
+                    }
+                }
+                OutlinedTextField(input, { input = it }, label = { Text(if (editing == null) "新增回复" else "编辑回复") },
+                    modifier = Modifier.fillMaxWidth(), maxLines = 5)
+                Text("点选已保存的回复即可插入，发送前可继续编辑。", style = MaterialTheme.typography.bodySmall)
+            }
+        },
+        confirmButton = { TextButton(enabled = input.isNotBlank(), onClick = {
+            library.savePhrases(if (editing == null) listOf(input) + library.phrases
+                else library.phrases.map { if (it == editing) input else it })
+            editing = null
+            input = ""
+        }) { Text("保存") } },
+        dismissButton = { TextButton(onClick = close) { Text("关闭") } })
+}

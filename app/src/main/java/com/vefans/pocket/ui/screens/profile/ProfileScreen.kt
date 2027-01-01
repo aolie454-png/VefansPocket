@@ -1,5 +1,6 @@
 package com.vefans.pocket.ui.screens.profile
 
+import com.vefans.pocket.ui.library.*
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -22,6 +23,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Article
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.ui.draw.clip
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.Icon
@@ -47,7 +53,6 @@ import com.vefans.pocket.ui.components.UserGroupBadge
 import com.vefans.pocket.ui.components.VefansAvatar
 import com.vefans.pocket.ui.components.VefansBadge
 import com.vefans.pocket.ui.components.VefansCard
-import com.vefans.pocket.ui.components.VefansHairline
 import com.vefans.pocket.ui.components.VefansPrimaryButton
 import com.vefans.pocket.ui.components.VefansTopBar
 import com.vefans.pocket.ui.theme.VefansTheme
@@ -61,6 +66,7 @@ fun ProfileScreen(
     onOpenLogin: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenProfileEdit: () -> Unit,
+    onLibrary: (Int) -> Unit,
     onOpenMyThreads: () -> Unit,
     onOpenThread: (tid: String, title: String) -> Unit
 ) {
@@ -226,6 +232,18 @@ fun ProfileScreen(
                 }
             }
 
+            item(key = "library") {
+                val icons = listOf(Icons.Outlined.History, Icons.Outlined.BookmarkBorder, Icons.Outlined.Description, Icons.Outlined.Download)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    sections.forEachIndexed { index, title ->
+                        ProfileQuickAction(
+                            icon = icons[index], label = title, onClick = { onLibrary(index) },
+                            modifier = Modifier.weight(1f), stacked = true
+                        )
+                    }
+                }
+            }
+
             if (session != null) {
                 // 2. Desktop Credits & Forum Stats Card
                 if (session.creditsSummary.isNotEmpty()) {
@@ -364,13 +382,28 @@ private fun ProfileQuickAction(
     icon: ImageVector,
     label: String,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    stacked: Boolean = false
 ) {
     val colors = VefansTheme.colors
     val dimens = VefansTheme.dimens
+    if (stacked) {
+        VefansCard(modifier) {
+            Column(
+                Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = dimens.rowVerticalPadding),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(icon, null, tint = colors.inkPrimary, modifier = Modifier.size(20.dp))
+                Text(label, style = MaterialTheme.typography.labelLarge, color = colors.inkPrimary)
+            }
+        }
+        return
+    }
     Row(
         modifier = modifier
-            .background(colors.surfaceRaised, dimens.buttonShape)
+            .clip(dimens.buttonShape)
+            .background(colors.surfaceRaised)
             .clickable(onClick = onClick)
             .padding(vertical = 10.dp),
         horizontalArrangement = Arrangement.Center,

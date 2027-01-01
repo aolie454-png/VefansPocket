@@ -1,7 +1,16 @@
 package com.vefans.pocket.ui.screens.search
 
+import com.vefans.pocket.ui.library.*
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import com.vefans.pocket.ui.components.ThreadListCard
+import com.vefans.pocket.data.model.PortalHighlightItem
 import androidx.compose.foundation.layout.navigationBarsPadding
 import com.vefans.pocket.ui.components.PageFeedback
+import com.vefans.pocket.ui.components.VefansSearchField
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -21,24 +30,16 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Clear
 import androidx.compose.material.icons.outlined.DeleteOutline
-import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -50,35 +51,27 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.vefans.pocket.data.model.SearchPageData
 import com.vefans.pocket.data.model.SearchResultItem
 import com.vefans.pocket.data.repository.ActionResult
+import com.vefans.pocket.data.repository.forBrowsing
 import com.vefans.pocket.data.repository.VefansRepository
 import com.vefans.pocket.ui.components.ErrorStateView
 import com.vefans.pocket.ui.components.LoadingStateView
-import com.vefans.pocket.ui.components.ThreadPreviewImagesGrid
-import com.vefans.pocket.ui.components.ThreadStatPill
-import com.vefans.pocket.ui.components.ThreadTitleWithModTag
-import com.vefans.pocket.ui.components.VefansAvatar
-import com.vefans.pocket.ui.components.VefansBadge
-import com.vefans.pocket.ui.components.VefansCard
-import com.vefans.pocket.ui.components.VefansHairline
 import com.vefans.pocket.ui.components.VefansPaginationBar
 import com.vefans.pocket.ui.components.VefansPrimaryButton
 import com.vefans.pocket.ui.components.VefansTopBar
 import com.vefans.pocket.ui.theme.VefansTheme
-import com.vefans.pocket.ui.theme.boardTagColors
 import kotlinx.coroutines.launch
 
 // Owned by the search back-stack entry. Popping that entry discards its results.
 internal data class SearchRequest(val keyword: String, val page: Int, val url: String?)
 
 internal class SearchState : ViewModel() {
+    private val pages = linkedMapOf<Pair<String, Int>, SearchPageData>()
     var request by mutableStateOf<SearchRequest?>(null)
     var query by mutableStateOf("")
     var resultVersion by mutableIntStateOf(0)
@@ -95,10 +88,20 @@ internal class SearchState : ViewModel() {
         busy = true
         error = null
         try {
-            when (val response = load()) {
+            val target = request?.let { it.keyword to it.page }
+            val response = load().forBrowsing { target?.let { pages[it] } }
+            when (response) {
                 is ActionResult.Success -> {
-                    result = response.data
-                    resultVersion++
+                    val page = response.data
+                    if (response.message == null && target != null) {
+                        pages.remove(target)
+                        pages[target] = page
+                        if (pages.size > 12) pages.remove(pages.keys.first())
+                    }
+                    if (result?.keyword != page.keyword || result?.currentPage != page.currentPage || response.message == null)
+                        resultVersion++
+                    result = page
+                    error = response.message
                 }
                 is ActionResult.Error -> error = response.message
             }
@@ -108,7 +111,7 @@ internal class SearchState : ViewModel() {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun SearchScreen(
     repository: VefansRepository,
@@ -124,6 +127,7 @@ fun SearchScreen(
     val avatarCache by repository.avatarCache.collectAsState()
 
     val session by repository.session.collectAsState()
+    val library = LocalLibrary.current
     val owner = session?.username
     val search: SearchState = viewModel(key = "search:$owner")
     var query by search::query
@@ -131,7 +135,7 @@ fun SearchScreen(
     val listState = key(owner, search.resultVersion) { rememberLazyListState() }
     val isSearching = search.busy
     val result = search.result
-    val errorMsg = search.error?.let { "「" + search.request?.keyword.orEmpty() + "」搜索失败，" + it }
+    val errorMsg = search.error?.let { "「" + search.request?.keyword.orEmpty() + "」" + it }
 
     fun executeSearch(keyword: String, page: Int = 1, nextUrl: String? = null, updateInput: Boolean = true) {
         val clean = keyword.trim()
@@ -140,7 +144,11 @@ fun SearchScreen(
         if (updateInput) query = clean
         keyboardController?.hide()
         scope.launch {
-            search.runSearch { repository.searchThreads(clean, page, nextUrl) }
+            search.runSearch {
+                repository.searchThreads(clean, page, nextUrl).also {
+                    if (it is ActionResult.Success && updateInput && repository.session.value?.username == owner) library.search(clean)
+                }
+            }
         }
     }
 
@@ -165,29 +173,9 @@ fun SearchScreen(
                 .padding(horizontal = dimens.screenHorizontalPadding, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            OutlinedTextField(
-                value = query,
-                onValueChange = { query = it },
-                placeholder = { Text("搜索帖子") },
-                singleLine = true,
-                leadingIcon = { Icon(Icons.Outlined.Search, null, tint = colors.inkMuted) },
-                trailingIcon = {
-                    if (query.isNotEmpty()) {
-                        IconButton(onClick = { query = "" }) {
-                            Icon(Icons.Outlined.Clear, "清除", tint = colors.inkMuted)
-                        }
-                    }
-                },
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { executeSearch(query) }),
-                shape = dimens.buttonShape,
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = colors.surface,
-                    unfocusedContainerColor = colors.surface,
-                    focusedBorderColor = colors.primary,
-                    unfocusedBorderColor = colors.hairline
-                ),
-                modifier = Modifier.weight(1f)
+            VefansSearchField(
+                query, { query = it }, "搜索帖子", Modifier.weight(1f),
+                onSearch = { executeSearch(query) }
             )
             Spacer(Modifier.width(8.dp))
             VefansPrimaryButton(
@@ -211,6 +199,7 @@ fun SearchScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
                         .padding(dimens.screenHorizontalPadding)
                 ) {
                     if (recentSearches.isNotEmpty()) {
@@ -219,9 +208,9 @@ fun SearchScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("最近搜索", style = MaterialTheme.typography.titleSmall, color = colors.inkSecondary)
-                            IconButton(onClick = onClearHistory) {
-                                Icon(Icons.Outlined.DeleteOutline, "清空", tint = colors.inkMuted)
+                            Text("搜索历史 · 长按管理", style = MaterialTheme.typography.titleSmall, color = colors.inkSecondary)
+                            IconButton(onClick = onClearHistory, enabled = recentSearches.any { it !in library.pins }) {
+                                Icon(Icons.Outlined.DeleteOutline, "清空未固定的搜索词", tint = colors.inkMuted)
                             }
                         }
                         Spacer(Modifier.height(8.dp))
@@ -230,18 +219,30 @@ fun SearchScreen(
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             recentSearches.forEach { term ->
-                                Surface(
-                                    shape = dimens.buttonShape,
-                                    color = colors.surface,
-                                    border = BorderStroke(dimens.borderWidth, colors.hairline),
-                                    modifier = Modifier.clickable { executeSearch(term) }
-                                ) {
-                                    Text(
-                                        text = term,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = colors.inkPrimary,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                                    )
+                                androidx.compose.runtime.key(term) {
+                                    var menu by remember { mutableStateOf(false) }
+                                    val pinned = term in library.pins
+                                    androidx.compose.foundation.layout.Box {
+                                        Surface(
+                                            shape = dimens.buttonShape,
+                                            color = if (pinned) colors.stickyBg else colors.surface,
+                                            border = BorderStroke(dimens.borderWidth, colors.hairline),
+                                            modifier = Modifier.combinedClickable(
+                                                onClick = { executeSearch(term) },
+                                                onLongClick = { menu = true }
+                                            )
+                                        ) {
+                                            Text(term, style = MaterialTheme.typography.labelMedium,
+                                                color = if (pinned) colors.stickyInk else colors.inkPrimary,
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+                                        }
+                                        DropdownMenu(menu, { menu = false }) {
+                                            DropdownMenuItem(text = { Text(if (pinned) "取消固定" else "固定") },
+                                                onClick = { menu = false; library.manageSearch(term, false) })
+                                            DropdownMenuItem(text = { Text("删除") },
+                                                onClick = { menu = false; library.manageSearch(term, true) })
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -307,6 +308,7 @@ fun SearchScreen(
                         items(data.results, key = { it.tid }) { item ->
                             SearchResultThreadCard(
                                 item = item,
+                                keyword = data.keyword,
                                 repository = repository,
                                 cachedAvatarUrl = avatarCache[item.author],
                                 onClick = { onOpenThread(item.tid, item.title) }
@@ -338,103 +340,19 @@ fun SearchScreen(
 @Composable
 private fun SearchResultThreadCard(
     item: SearchResultItem,
+    keyword: String,
     repository: VefansRepository,
     cachedAvatarUrl: String?,
     onClick: () -> Unit
 ) {
-    val colors = VefansTheme.colors
-    val dimens = VefansTheme.dimens
-    val cleanForum = item.forumName.removeSurrounding("「", "」")
-    val (tagBg, tagInk) = boardTagColors(cleanForum, colors.isDark)
-    val displayTime = item.lastPostTime.removePrefix("2026-").removePrefix("2025-")
-
-    var preview by remember(item.tid) {
-        mutableStateOf(repository.getCachedThreadPreview(item.tid))
-    }
-    LaunchedEffect(item.tid) {
-        if (preview == null) {
-            preview = repository.loadThreadPreview(item.tid, item.author)
-        }
-    }
-
-    val avatarUrl = preview?.authorAvatarUrl?.takeIf { it.isNotBlank() } ?: cachedAvatarUrl
-    val previewImages = preview?.previewImages.orEmpty()
-    val totalImageCount = preview?.totalImageCount ?: previewImages.size
-
-    VefansCard(
-        onClick = onClick,
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = dimens.screenHorizontalPadding)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 13.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (cleanForum.isNotBlank()) {
-                    VefansBadge(text = cleanForum, backgroundColor = tagBg, contentColor = tagInk)
-                    Spacer(Modifier.width(8.dp))
-                }
-                if (item.author.isNotBlank()) {
-                    VefansAvatar(
-                        avatarUrl = avatarUrl,
-                        name = item.author,
-                        size = 20.dp
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = item.author,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = colors.inkSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                } else {
-                    Spacer(Modifier.weight(1f))
-                }
-                if (displayTime.isNotBlank()) {
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = displayTime,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.inkMuted
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(8.dp))
-
-            ThreadTitleWithModTag(
-                rawTitle = item.title,
-                textStyle = MaterialTheme.typography.titleMedium,
-                maxLines = 2,
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            if (previewImages.isNotEmpty()) {
-                Spacer(Modifier.height(10.dp))
-                ThreadPreviewImagesGrid(
-                    previewImages = previewImages,
-                    totalImageCount = totalImageCount,
-                    contentDescription = item.title
-                )
-            }
-
-            if (item.replies.isNotBlank() || item.views.isNotBlank()) {
-                Spacer(Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
-                ) {
-                    ThreadStatPill(replies = item.replies, views = item.views)
-                }
-            }
-        }
-    }
+    ThreadListCard(
+        PortalHighlightItem(
+            tid = item.tid, title = item.title, author = item.author, forumName = item.forumName,
+            replies = item.replies, views = item.views, lastPostTime = item.lastPostTime
+        ),
+        repository, onClick,
+        modifier = Modifier.padding(horizontal = VefansTheme.dimens.screenHorizontalPadding),
+        keyword = keyword,
+        cachedAvatarUrl = cachedAvatarUrl
+    )
 }

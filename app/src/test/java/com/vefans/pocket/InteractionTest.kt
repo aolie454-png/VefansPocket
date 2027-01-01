@@ -2,7 +2,8 @@ package com.vefans.pocket
 
 import com.vefans.pocket.data.model.*
 import com.vefans.pocket.data.repository.matchingReplyPid
-import com.vefans.pocket.ui.components.compactPager
+import com.vefans.pocket.ui.components.buildPaginationTokens
+import com.vefans.pocket.ui.components.PaginationToken
 import com.vefans.pocket.ui.screens.messages.followsNewMessages
 import com.vefans.pocket.ui.screens.messages.mergeMessages
 import com.vefans.pocket.ui.screens.post.ReplyTarget
@@ -60,12 +61,25 @@ class InteractionTest {
         assertNull(matchingReplyPid(before, after, user, "other", emptyList()))
     }
 
-    @Test fun narrowScreensKeepBothPagerArrowsAndTheJumpAction() {
-        assertTrue(compactPager(320f, 7, 800, 1f))
-        // Nine 48 dp controls and eight 4 dp gaps need exactly 464 dp.
-        assertTrue(compactPager(463f, 7, 800, 1f))
-        assertFalse(compactPager(464f, 7, 800, 1f))
-        assertFalse(compactPager(360f, 5, 800, 1f))
-        assertTrue(compactPager(464f, 7, 80000, 1.8f))
+    @Test fun pagerFollowsBothDirectionsAndKeepsBothNeighbours() {
+        fun numbers(page: Int, total: Int) = buildPaginationTokens(page, total)
+            .map { (it as? PaginationToken.Page)?.number }
+        assertEquals(listOf(2, 3, 4, null, 619), numbers(3, 619))
+        assertEquals(listOf(3, 4, 5, null, 619), numbers(4, 619))
+        assertEquals(listOf(1, null, 617, 618, 619), numbers(619, 619))
+        assertEquals(listOf(1, null, 617, 618, 619), numbers(618, 619))
+        assertEquals(listOf(1, null, 616, 617, 618), numbers(617, 619))
+        assertEquals(listOf(1, null, 615, 616, 617), numbers(616, 619))
+        for (total in (2..30) + listOf(619, 10000)) for (page in 1..total) {
+            val slots = numbers(page, total)
+            val pages = slots.filterNotNull()
+            assertEquals(minOf(5, total), slots.size)
+            assertEquals(pages.distinct().sorted(), pages)
+            assertTrue(page in pages)
+            assertTrue(pages.all { it in 1..total })
+            if (page > 1) assertTrue(page - 1 in pages)
+            if (page < total) assertTrue(page + 1 in pages)
+            if (total > 5) assertEquals(1, slots.count { it == null })
+        }
     }
 }

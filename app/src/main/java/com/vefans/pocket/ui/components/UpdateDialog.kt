@@ -124,44 +124,7 @@ fun AppUpdateDialog(
                         .padding(top = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    if (totalBytes > 0L) {
-                        val progress = (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            MonoStatText(
-                                text = "正在下载 ${AppUpdateManager.formatBytes(downloadedBytes)} / ${AppUpdateManager.formatBytes(totalBytes)}",
-                                color = colors.inkSecondary
-                            )
-                            MonoStatText(
-                                text = "${(progress * 100).toInt()}%",
-                                color = colors.primary
-                            )
-                        }
-                        LinearProgressIndicator(
-                            progress = { progress },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(6.dp)
-                                .clip(RoundedCornerShape(3.dp)),
-                            color = colors.primary,
-                            trackColor = colors.surfaceRaised
-                        )
-                    } else {
-                        MonoStatText(
-                            text = "正在下载 ${AppUpdateManager.formatBytes(downloadedBytes)}",
-                            color = colors.inkSecondary
-                        )
-                        LinearProgressIndicator(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(6.dp)
-                                .clip(RoundedCornerShape(3.dp)),
-                            color = colors.primary,
-                            trackColor = colors.surfaceRaised
-                        )
-                    }
+                    DownloadProgress(downloadedBytes, totalBytes)
                 }
             } else {
                 Row(
@@ -397,5 +360,23 @@ private fun renderInlineMarkdown(
     }
     if (cursor < text.length) {
         append(text.substring(cursor))
+    }
+}
+
+@Composable
+internal fun DownloadProgress(downloaded: Long, total: Long) {
+    val colors = VefansTheme.colors
+    val amount = AppUpdateManager.formatBytes(downloaded)
+    val bar = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp))
+    if (total > 0) {
+        val fraction = (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            MonoStatText("正在下载 $amount / " + AppUpdateManager.formatBytes(total), color = colors.inkSecondary)
+            MonoStatText((fraction * 100).toInt().toString() + "%", color = colors.primary)
+        }
+        LinearProgressIndicator(progress = { fraction }, modifier = bar, color = colors.primary, trackColor = colors.surfaceRaised)
+    } else {
+        MonoStatText("已下载 $amount", color = colors.inkSecondary)
+        LinearProgressIndicator(modifier = bar, color = colors.primary, trackColor = colors.surfaceRaised)
     }
 }

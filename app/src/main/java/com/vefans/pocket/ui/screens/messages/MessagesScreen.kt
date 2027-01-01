@@ -103,6 +103,38 @@ internal class MailboxState : ViewModel() {
     var mentions by mutableStateOf<List<AtMentionItem>?>(null)
 }
 
+private val noticeSenders = setOf("系统通知", "系统消息", "系統消息", "系統通知", "论坛通知", "論壇通知")
+private val replyPhrases = listOf("您有新回复", "您有新的回复", "回复了你的", "回复了您的", "回复了你", "回复了您", "回覆了您", "回覆了你",
+        "主题回复通知", "帖子回复通知", "回帖通知")
+private val replyWords = listOf("回复", "回覆", "回帖", "回贴")
+
+internal fun PmItem.messageTab(): Int {
+    if (isFromMe) return 0
+    val text = subject + " " + preview
+    val notice = sender in noticeSenders ||
+        senderUid == "0" || subject.contains("NOTIF_B64:") || subject.contains("[TID:", ignoreCase = true)
+    val reply = replyPhrases.any { text.contains(it) }
+    if ((reply && (notice || subject.contains("通知") || subject.startsWith("您有") || text.contains("tid=", true))) || notice && replyWords.any { text.contains(it) }) return 3
+    return if (notice) 2 else 0
+}
+
+internal fun List<PmConversation>.messageCategories(): Map<Int, List<PmConversation>> {
+    val categories = mutableMapOf<Int, MutableList<PmConversation>>()
+    for (conv in this) {
+        for ((tab, rows) in conv.messages.groupBy { it.messageTab() }) {
+            categories.getOrPut(tab) { mutableListOf() }.add(
+                conv.copy(messages = rows, unreadCount = rows.count { it.isUnread && !it.isFromMe })
+            )
+        }
+    }
+    val order = compareByDescending<PmConversation> { it.unreadCount > 0 }
+        .thenByDescending { it.latestMessage?.pmid ?: 0L }
+    categories.values.forEach { it.sortWith(order) }
+    return categories
+}
+
+internal fun List<PmConversation>.forMessageTab(tab: Int) = messageCategories()[tab].orEmpty()
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MessagesScreen(
@@ -122,7 +154,7 @@ fun MessagesScreen(
     val previewBodies by repository.pmBodies.collectAsState()
 
     val mailbox: MailboxState = viewModel(key = "mailbox:${currentSession?.username}")
-    var selectedTab by rememberSaveable { mutableIntStateOf(0) } // 0 = 私信, 1 = @我的
+    var selectedTab by rememberSaveable(currentSession?.username) { mutableIntStateOf(0) }
     var history by mailbox::history
     var loadingOlder by remember { mutableStateOf(false) }
     var conversations by mailbox::conversations
@@ -133,6 +165,13 @@ fun MessagesScreen(
 
     var showComposeDialog by rememberSaveable { mutableStateOf(false) }
     var activeConversation by mailbox::active
+    val categories = remember(conversations) {
+        conversations.orEmpty().messageCategories()
+    }
+    val visibleConversations = categories[selectedTab].orEmpty()
+    val systemList = rememberLazyListState()
+    val replyList = rememberLazyListState()
+    val privateList = rememberLazyListState()
 
     if (activeConversation != null || showComposeDialog) {
         androidx.compose.runtime.DisposableEffect(Unit) {
@@ -148,11 +187,14 @@ fun MessagesScreen(
             errorMsg = null
             when (val res = repository.loadPmConversations()) {
                 is ActionResult.Success -> {
-                    history = res.data
-                    conversations = res.data.conversations
-                    repository.syncPmCount(res.data.conversations)
+                    val fresh = res.data.conversations
+                    val rows = if (res.data.partial && conversations != null) {
+                        repository.groupConversations((fresh + conversations.orEmpty()).flatMap { it.messages }.distinctBy { it.id })
+                    } else fresh
+                    history = res.data.copy(conversations = rows)
+                    conversations = rows
                     activeConversation?.let { open ->
-                        res.data.conversations.firstOrNull { it.peerName == open.peerName }?.let { updated ->
+                        rows.forMessageTab(selectedTab).firstOrNull { it.peerName == open.peerName }?.let { updated ->
                             activeConversation = updated.copy(messages = mergeMessages(open.messages, updated.messages))
                         }
                     }
@@ -178,7 +220,6 @@ fun MessagesScreen(
                 is ActionResult.Success -> {
                     history = res.data
                     conversations = res.data.conversations
-                    repository.syncPmCount(res.data.conversations)
                 }
                 is ActionResult.Error -> Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
             }
@@ -193,10 +234,9 @@ fun MessagesScreen(
             if (isRefreshing || loadingOlder || isLoading) return@collect
             val merged = (incoming + existing.flatMap { it.messages }).distinctBy { it.id }
             val updated = repository.groupConversations(merged)
-            repository.syncPmCount(updated)
             conversations = updated
             activeConversation?.let { current ->
-                updated.firstOrNull { it.peerName == current.peerName }?.let {
+                updated.forMessageTab(selectedTab).firstOrNull { it.peerName == current.peerName }?.let {
                     activeConversation = it.copy(messages = mergeMessages(current.messages, it.messages))
                 }
             }
@@ -217,17 +257,33 @@ fun MessagesScreen(
             title = "消息",
             actions = {
                 if (isLoggedIn) {
-                    val unread = conversations.orEmpty().any { it.unreadCount > 0 }
-                    if (selectedTab == 0 && unread) {
-                        TextButton(
-                            enabled = !isRefreshing && !isLoading && !loadingOlder,
-                            onClick = {
-                                val items = conversations.orEmpty().flatMap { it.messages }
-                                repository.markAllPmReadLocally(items)
-                                conversations = repository.groupConversations(items)
-                                Toast.makeText(context, "本机私信已全部标为已读", Toast.LENGTH_SHORT).show()
+                    if (selectedTab != 1 && conversations.orEmpty().any { it.unreadCount > 0 }) {
+                        var readMenu by remember { mutableStateOf(false) }
+                        Box {
+                            TextButton(enabled = !isRefreshing && !isLoading && !loadingOlder, onClick = { readMenu = true }) {
+                                Text("标为已读")
                             }
-                        ) { Text("全部已读") }
+                            androidx.compose.material3.DropdownMenu(readMenu, { readMenu = false }) {
+                                androidx.compose.material3.DropdownMenuItem(
+                                    text = { Text("本分类已加载消息") },
+                                    enabled = visibleConversations.any { it.unreadCount > 0 },
+                                    onClick = {
+                                        readMenu = false
+                                        repository.markPmReadLocally(visibleConversations.flatMap { it.messages })
+                                        conversations = repository.groupConversations(conversations.orEmpty().flatMap { it.messages })
+                                    }
+                                )
+                                androidx.compose.material3.DropdownMenuItem(
+                                    text = { Text("全部私信和通知") },
+                                    onClick = {
+                                        readMenu = false
+                                        val rows = conversations.orEmpty().flatMap { it.messages }
+                                        repository.markAllPmReadLocally(rows)
+                                        conversations = repository.groupConversations(rows)
+                                    }
+                                )
+                            }
+                        }
                     }
                     IconButton(onClick = { showComposeDialog = true }, modifier = Modifier.size(48.dp)) {
                         Icon(Icons.Outlined.Create, "写私信", tint = colors.inkPrimary, modifier = Modifier.size(20.dp))
@@ -258,50 +314,31 @@ fun MessagesScreen(
                 VefansPrimaryButton(text = "登录", onClick = onOpenLogin)
             }
         } else {
-            // Clean 2-tab segmented bar: 私信 / @我的 (with unread red dots)
-            val unreadPmTotal = conversations.orEmpty().sumOf { it.unreadCount }
             val mentionCount by repository.unreadAtCount.collectAsState()
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(colors.surface)
-                    .padding(horizontal = dimens.screenHorizontalPadding, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                modifier = Modifier.fillMaxWidth().background(colors.surface)
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                listOf(
-                    Triple(0, if (unreadPmTotal > 0) "私信 ($unreadPmTotal)" else "私信", unreadPmTotal > 0),
-                    Triple(1, if (mentionCount > 0) "@我的 ($mentionCount)" else "@我的", mentionCount > 0)
-                ).forEach { (tabIdx, label, hasUnread) ->
+                listOf(0 to "私信", 2 to "系统", 3 to "回复", 1 to "@我的").forEach { (tabIdx, label) ->
+                    val count = if (tabIdx == 1) mentionCount else categories[tabIdx].orEmpty().sumOf { it.unreadCount }
                     val active = selectedTab == tabIdx
                     Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = if (active) colors.primary else colors.surfaceRaised,
-                        modifier = Modifier
-                            .weight(1f)
-                            .clickable {
-                                selectedTab = tabIdx
-                                if (tabIdx == 1 && mentionCount != atMentions?.size) load(true)
-                            }
+                        shape = dimens.buttonShape,
+                        color = if (active) colors.stickyBg else colors.surfaceRaised,
+                        modifier = Modifier.weight(1f).clickable {
+                            selectedTab = tabIdx
+                            if (tabIdx == 1 && mentionCount != atMentions?.size) load(true)
+                        }
                     ) {
-                        Row(
-                            modifier = Modifier.padding(vertical = 8.dp),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = label,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                                color = if (active) colors.onPrimary else colors.inkSecondary
-                            )
-                            if (hasUnread) {
-                                Spacer(Modifier.width(5.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(if (active) colors.onPrimary else colors.danger)
-                                )
+                        Row(Modifier.padding(vertical = 9.dp), horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1,
+                                color = if (active) colors.stickyInk else colors.inkSecondary)
+                            if (count > 0) {
+                                Spacer(Modifier.width(3.dp))
+                                Text(if (count > 99) "99+" else count.toString(), style = MaterialTheme.typography.labelSmall,
+                                    color = colors.danger)
                             }
                         }
                     }
@@ -314,7 +351,7 @@ fun MessagesScreen(
             }
             when {
                 isLoading && conversations == null && atMentions == null -> LoadingStateView("加载中...")
-                errorMsg != null && conversations == null && selectedTab == 0 -> ErrorStateView(errorMsg!!, onRetry = { load(false) })
+                errorMsg != null && conversations == null && selectedTab != 1 -> ErrorStateView(errorMsg!!, onRetry = { load(false) })
                 selectedTab == 1 -> {
                     val mentions = atMentions.orEmpty()
                     PullToRefreshBox(
@@ -469,7 +506,7 @@ fun MessagesScreen(
                     }
                 }
                 else -> {
-                    val convList = conversations.orEmpty()
+                    val convList = visibleConversations
                     PullToRefreshBox(
                         isRefreshing = isRefreshing,
                         onRefresh = { load(true) },
@@ -480,15 +517,17 @@ fun MessagesScreen(
                                 modifier = Modifier.fillMaxSize(),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text("暂无私信会话", style = MaterialTheme.typography.bodyMedium, color = colors.inkMuted)
+                                Text(when (selectedTab) { 2 -> "暂无系统通知"; 3 -> "暂无回复通知"; else -> "暂无私信会话" }, style = MaterialTheme.typography.bodyMedium, color = colors.inkMuted)
                             }
                         } else {
                             LazyColumn(
+                                state = when (selectedTab) {
+                                    2 -> systemList
+                                    3 -> replyList
+                                    else -> privateList
+                                },
                                 modifier = Modifier.fillMaxSize(),
-                                contentPadding = PaddingValues(
-                                    horizontal = dimens.screenHorizontalPadding,
-                                    vertical = 12.dp
-                                ),
+                                contentPadding = PaddingValues(horizontal = dimens.screenHorizontalPadding, vertical = 12.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 items(convList, key = { it.peerName }) { conv ->
@@ -611,6 +650,7 @@ fun MessagesScreen(
             ?: avatarMap[conv.peerName]?.takeIf { it.isNotBlank() }
         PmConversationChatSheet(
             conversation = conv,
+            category = selectedTab,
             addNavigationBarPadding = true,
             initialHistory = mailbox.activeHistory ?: history,
             onHistoryLoaded = { previous, rows ->
@@ -663,6 +703,7 @@ fun MessagesScreen(
 @Composable
 fun PmConversationChatSheet(
     conversation: PmConversation,
+    category: Int? = null,
     peerAvatarUrl: String?,
     peerUid: String? = null,
     myName: String,
@@ -714,7 +755,7 @@ fun PmConversationChatSheet(
                     if (peer != null) {
                         val firstLoad = localMessages.isEmpty()
                         val known = localMessages.mapTo(mutableSetOf()) { it.id }
-                        val older = peer.messages.filterNot { it.id in known }
+                        val older = peer.messages.filter { it.id !in known && (category == null || it.messageTab() == category) }
                         localMessages = (older + localMessages).sortedBy { if (it.pmid > 0) it.pmid else Long.MAX_VALUE }
                         onHistoryLoaded?.invoke(res.data, localMessages)
                         if (firstLoad && localMessages.isNotEmpty()) {
@@ -755,7 +796,7 @@ fun PmConversationChatSheet(
         snapshotFlow { listState.canScrollForward }.collect { if (!it) pendingNew = false }
     }
 
-    val canReply = conversation.peerName.isNotBlank() &&
+    val canReply = (category == null || category == 0) && conversation.peerName.isNotBlank() &&
         conversation.peerName != "系统通知" &&
         conversation.peerName != "系統消息"
 

@@ -1,14 +1,14 @@
 {
-  "tag_name": "v1.3",
-  "name": "掌上Vefans v1.3",
-  "published_at": "2026-12-30T14:16:22Z",
-  "html_url": "https://github.com/aolie454-png/VefansPocket/releases/tag/v1.3",
-  "body": "## 发帖和回帖\n\n- 遇到超时或没收到明确提示，应用会自动查找刚发的主题或回复。仍无法确认时会保留草稿，点「重新核实」只查记录，不会再发一次。\n- 修复纯图片回复、带删除线的文字已发出却仍提示未确认的问题。\n- 发帖和编辑时可以直接调整文字样式、插入图片和表格，发布前可预览。退出后再回来，能继续写草稿。\n\n## 浏览和搜索\n\n- 从帖子返回搜索结果或板块时，保留关键词、页码和阅读位置。翻页失败时可以直接重试。\n- 「继续上次阅读」会重新查找原来的楼层，减少翻页变化造成的跳错位置。\n\n## 私信和聊天室\n\n- 修复连续发送同标题私信时，消息可能少一条的问题。\n- 保留私信和聊天草稿。暂停聊天室刷新后，切走再回来仍保持暂停。",
+  "tag_name": "v1.4",
+  "name": "掌上Vefans v1.4",
+  "published_at": "2027-01-01T17:27:00Z",
+  "html_url": "https://github.com/aolie454-png/VefansPocket/releases/tag/v1.4",
+  "body": "## 一、浏览与搜索\n\n- 新增浏览历史，支持搜索、批量删除和无痕浏览。\n- 新增收藏夹，支持自定义分组及多种排序方式。\n- 搜索结果高亮关键词，搜索记录支持置顶和删除。\n- 优化翻页按钮，双向翻页自动跟随。\n- 支持点击引用跳转至原楼层。\n- 网络不稳定时可继续浏览已缓存的内容。\n\n## 二、发帖与回复\n\n- 新增草稿箱，支持继续编辑未发布的内容。\n- 新增发帖预览功能。\n- 发帖、回复时支持长按拖动图片排序。\n- 新增常用回复功能。\n\n## 三、消息与下载\n\n- 消息分为私信、系统通知、回复和 @我的。\n- 支持按分类标记已读。\n- 新增下载记录，支持打开文件、返回原帖及重复下载提醒。\n- 打开网盘链接时自动识别并复制提取码。\n\n## 四、界面与体验\n\n- 新增纯黑模式。\n- 分享海报支持自选封面及两种排版。\n- 长按帖子支持收藏、分享和复制链接。\n- 统一各页面帖子展示样式。\n- 优化收藏排序及富文本编辑器性能。\n- 修复部分链接跳转、图片查看及消息提醒问题。",
   "assets": [
     {
-      "name": "VefansPocket-v1.3-release.apk",
-      "size": 15432897,
-      "browser_download_url": "https://github.com/aolie454-png/VefansPocket/releases/download/v1.3/VefansPocket-v1.3-release.apk"
+      "name": "VefansPocket-v1.4-release.apk",
+      "size": 15482116,
+      "browser_download_url": "https://github.com/aolie454-png/VefansPocket/releases/download/v1.4/VefansPocket-v1.4-release.apk"
     }
   ]
 }

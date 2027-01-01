@@ -6,6 +6,12 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import androidx.compose.material3.*
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import com.vefans.pocket.ui.theme.VefansTheme
 import androidx.compose.foundation.layout.Row
 import com.vefans.pocket.data.model.PostItem
 import com.vefans.pocket.data.model.PostContentBlock
@@ -156,7 +162,7 @@ internal class PostDraft(context: Context, private val key: String) {
         val edit = prefs.edit()
         val hasDefaultOptions = postOptions == NewThreadPostOptions()
         if (type != "edited" && target == null && subject.isEmpty() && body.isEmpty() && files.isEmpty() && !pollEnabled && hasDefaultOptions) {
-            edit.remove(key).apply()
+            edit.remove(key).remove("updated:$key").apply()
             return
         }
         val attachments = JSONArray()
@@ -198,7 +204,9 @@ internal class PostDraft(context: Context, private val key: String) {
                 .put("days", poll.days)
                 .put("visiblePoll", poll.visiblePoll)
         }
-        edit.putString(key, json.toString()).apply()
+        val encoded = json.toString()
+        if (prefs.getString(key, null) != encoded)
+            edit.putString(key, encoded).putLong("updated:$key", System.currentTimeMillis()).apply()
     }
 
     fun updateFile(fileId: String, transform: (PendingUploadFile) -> PendingUploadFile) {
@@ -289,12 +297,14 @@ internal fun PendingPostNotice(draft: PostDraft, repository: VefansRepository, b
     val context = androidx.compose.ui.platform.LocalContext.current
     var checking by remember(draft) { mutableStateOf(false) }
     var warning by remember(draft) { mutableStateOf(false) }
-    Column {
+    val colors = VefansTheme.colors
+    Column(Modifier.fillMaxWidth().padding(horizontal = VefansTheme.dimens.screenHorizontalPadding, vertical = 6.dp)) {
         val last = draft.submission() ?: return@Column
         val canCheck = last.boundary > 0 && System.currentTimeMillis() - last.started in 0L..1_800_000L
-        Text(if (canCheck) "上次提交待核实，草稿已保留" else "无法自动核实，请到论坛查看上次提交")
+        Text(if (canCheck) "上次提交待核实，草稿已保留" else "无法自动核实，请到论坛查看上次提交",
+            style = MaterialTheme.typography.bodyMedium, color = colors.inkPrimary)
 
-        Row {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
             if (canCheck) TextButton(enabled = !checking, onClick = {
                 val post = last
                 checking = true

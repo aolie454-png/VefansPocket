@@ -1,3 +1,4 @@
 <full-backup-content>
     <exclude domain="sharedpref" path="post_drafts.xml" />
+    <exclude domain="sharedpref" path="reader_library.xml" />
 </full-backup-content>

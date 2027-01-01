@@ -1,14 +1,10 @@
 package com.vefans.pocket.data.model
 
-enum class StyleMode(val label: String, val subtitle: String) {
-    MODERN("现代简约风", "参考 Threads / Notion · 内容优先、柔和留白"),
-    FORUM("经典论坛风", "参考 GitHub / HF · 高信息密度、等宽计数")
-}
-
 enum class ThemeMode(val label: String) {
     SYSTEM("跟随系统"),
     LIGHT("浅色模式"),
-    DARK("深色模式")
+    DARK("深色模式"),
+    OLED("纯黑模式")
 }
 
 data class MirrorNode(
@@ -65,7 +61,11 @@ data class PortalHighlightItem(
 data class ThreadPreviewMeta(
     val authorAvatarUrl: String? = null,
     val previewImages: List<String> = emptyList(),
-    val totalImageCount: Int = 0
+    val totalImageCount: Int = 0,
+    val forumName: String = "",
+    val author: String = "",
+    val postTime: String = "",
+    val isPoll: Boolean = false
 )
 
 data class BoardCategory(
@@ -238,7 +238,8 @@ sealed interface PostContentBlock {
         val title: String,
         val spans: List<RichSpan>,
         val content: String = spans.joinToString("") { it.text },
-        val preserveFormatting: Boolean = false
+        val preserveFormatting: Boolean = false,
+        val sourceUrl: String? = null
     ) : PostContentBlock
 
     data class CodeBlock(
@@ -374,7 +375,8 @@ data class PmItem(
     val isUnread: Boolean = false,
     val detailUrl: String? = null,
     val pmid: Long = 0L,
-    val isFromMe: Boolean = false
+    val isFromMe: Boolean = false,
+    val explicitlyRead: Boolean = false
 )
 
 // Discuz reply subjects are often generated automatically, not message text.

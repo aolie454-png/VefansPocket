@@ -1,8 +1,10 @@
 package com.vefans.pocket.ui.navigation
 
+import com.vefans.pocket.ui.library.*
 import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -123,51 +125,42 @@ private val VEFANS_KNOWN_HOSTS = setOf(
     "bbs.18wos.net"
 )
 
-private sealed interface ClipboardTarget {
+internal sealed interface ClipboardTarget {
     data class Thread(val tid: String, val page: Int, val pid: String, val last: Boolean) : ClipboardTarget
     data class Post(val pid: String) : ClipboardTarget
     data class Board(val fid: String) : ClipboardTarget
     data class User(val uid: String, val name: String) : ClipboardTarget
 }
 
-private fun parseVefansClipboardLink(rawText: String, extraHosts: Set<String>): ClipboardTarget? {
+internal fun parseVefansClipboardLink(rawText: String, extraHosts: Set<String>): ClipboardTarget? {
     val url = Regex("""https?://[^\s<>"'\]）】]+""", RegexOption.IGNORE_CASE).find(rawText)?.value
         ?: return null
-    val host = runCatching { Uri.parse(url).host?.lowercase().orEmpty() }.getOrDefault("")
-    if (host.isBlank() || (host !in VEFANS_KNOWN_HOSTS && host !in extraHosts)) return null
+    val link = url.trimEnd('。', '，', ',', '！', '.', '!', '；')
+    val wrapped = link.endsWith(')') && link.count { it == ')' } > link.count { it == '(' }
+    return forumLinkTarget(if (wrapped) link.dropLast(1) else link, extraHosts)
+}
 
-    // 1. Thread link: viewthread.php?tid=..., thread-12345-1-1.html, redirect.php?goto=findpost&ptid=12345
-    val tid = Regex("""(?:[?&]tid=|[?&]ptid=|thread-)(\d+)""", RegexOption.IGNORE_CASE)
-        .find(url)?.groupValues?.getOrNull(1)
-    val parsed = Uri.parse(url)
-    if (!tid.isNullOrBlank()) {
-        val page = (parsed.getQueryParameter("page")
-            ?: Regex("""thread-\d+-(\d+)""").find(url)?.groupValues?.get(1))
-            ?.toIntOrNull()?.coerceAtLeast(1) ?: 1
-        val pid = Regex("""(?:[?&]pid=|#pid|#post_)(\d+)""", RegexOption.IGNORE_CASE)
-            .find(url)?.groupValues?.get(1).orEmpty()
-        val last = parsed.getQueryParameter("goto").equals("lastpost", true) || parsed.fragment.equals("lastpost", true)
-        return ClipboardTarget.Thread(tid, page, pid, last)
+internal fun forumLinkTarget(url: String, extraHosts: Set<String>): ClipboardTarget? {
+    val parsed = url.toHttpUrlOrNull() ?: return null
+    if (parsed.host !in VEFANS_KNOWN_HOSTS && extraHosts.none { it.equals(parsed.host, true) }) return null
+    fun param(key: String) = parsed.queryParameterNames.firstOrNull { it.equals(key, true) }?.let { parsed.queryParameter(it) }
+    fun id(key: String) = param(key)?.takeIf { it.isNotEmpty() && it.all { c -> c in '0'..'9' } }
+    val path = parsed.pathSegments.lastOrNull { it.isNotEmpty() }.orEmpty().lowercase()
+    val thread = Regex("""thread-(\d+)(?:-(\d+))?(?:-\d+)*(?:\.html?)?""").matchEntire(path)
+    val tid = id("tid") ?: id("ptid") ?: thread?.groupValues?.get(1)
+    val goto = param("goto")
+    if (tid != null) {
+        val page = (param("page") ?: thread?.groupValues?.get(2))?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+        val fragment = parsed.fragment.orEmpty().lowercase()
+        val pid = id("pid") ?: Regex("""(?:pid|post_)(\d+)""").matchEntire(fragment)?.groupValues?.get(1)
+        return ClipboardTarget.Thread(tid, page, pid.orEmpty(), goto.equals("lastpost", true) || fragment == "lastpost")
     }
-
-    if (parsed.getQueryParameter("goto").equals("findpost", true)) {
-        val pid = parsed.getQueryParameter("pid")
-        if (!pid.isNullOrBlank() && pid.all(Char::isDigit)) return ClipboardTarget.Post(pid)
-    }
-
-    // 2. Board link: forumdisplay.php?fid=..., forum-166-1.html
-    val fid = Regex("""(?:[?&]fid=|forum-)(\d+)""", RegexOption.IGNORE_CASE)
-        .find(url)?.groupValues?.getOrNull(1)
-    if (!fid.isNullOrBlank()) return ClipboardTarget.Board(fid)
-
-    // 3. User space link: space.php?uid=..., space.html?action=viewpro&uid=...
-    val uid = Regex("""[?&]uid=(\d+)""", RegexOption.IGNORE_CASE)
-        .find(url)?.groupValues?.getOrNull(1)
-    val name = parsed.getQueryParameter("username").orEmpty().trim()
-    if ((!uid.isNullOrBlank() || name.isNotBlank()) && parsed.path.orEmpty().contains("space", true)) {
-        return ClipboardTarget.User(uid.orEmpty(), name)
-    }
-
+    if (goto.equals("findpost", true)) id("pid")?.let { return ClipboardTarget.Post(it) }
+    val fid = id("fid") ?: Regex("""forum-(\d+)(?:-\d+)*(?:\.html?)?""").matchEntire(path)?.groupValues?.get(1)
+    if (fid != null) return ClipboardTarget.Board(fid)
+    val uid = id("uid").orEmpty()
+    val name = param("username").orEmpty().trim()
+    if (path in setOf("space.php", "space.html", "space.htm", "space") && (uid.isNotEmpty() || name.isNotEmpty())) return ClipboardTarget.User(uid, name)
     return null
 }
 
@@ -259,7 +252,7 @@ fun VefansAppShell(
 
     fun openForumLink(url: String): Boolean {
         val hosts = repository.mirrorManager.allMirrorUrls().mapNotNull { Uri.parse(it).host }.toSet()
-        val target = parseVefansClipboardLink(repository.mirrorManager.buildUrl(url), hosts) ?: return false
+        val target = forumLinkTarget(repository.mirrorManager.buildUrl(url), hosts) ?: return false
         openTarget(target)
         return true
     }
@@ -271,7 +264,7 @@ fun VefansAppShell(
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (isActive) {
                 repository.refreshMessageBadge()
-                delay(30_000L)
+                delay(15_000L)
             }
         }
     }
@@ -302,6 +295,7 @@ fun VefansAppShell(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    val library = remember(session?.username) { ReaderLibrary(appContext.applicationContext, session?.username.orEmpty()) }
     Scaffold(
         containerColor = colors.canvas,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -377,12 +371,7 @@ fun VefansAppShell(
             }
         }
     ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(colors.canvas)
-                .padding(innerPadding)
-        ) {
+        LibraryHost(library, repository, Modifier.fillMaxSize().background(colors.canvas).padding(innerPadding)) {
             NavHost(
                 navController = navController,
                 startDestination = MainTab.HOME.route
@@ -451,9 +440,27 @@ fun VefansAppShell(
                         onOpenLogin = { navController.navigate("login") },
                         onOpenSettings = { navController.navigate("settings") },
                         onOpenProfileEdit = { navController.navigate("profile_edit") },
+                        onLibrary = { navController.navigate("library/$it") },
                         onOpenMyThreads = { navController.navigate("records/threads") },
                         onOpenThread = ::navigateThread
                     )
+                }
+
+                composable("library/{section}") { entry ->
+                    val tab = entry.arguments?.getString("section")?.toIntOrNull()?.coerceIn(0, 3) ?: 0
+                    androidx.compose.runtime.key(library.owner) {
+                        LibraryScreen(tab, repository, back = { navController.popBackStack() }, open = open@{ row ->
+                            if (navController.currentBackStackEntry != entry) return@open
+                            navigateThread(row.id, row.title)
+                        }, draft = draft@{ row ->
+                            if (navController.currentBackStackEntry != entry) return@draft
+                            when (row.type) {
+                                "发帖" -> navController.navigate("create_thread/" + row.id + "?name=" + Uri.encode("板块 #" + row.id))
+                                "编辑" -> navController.navigate("thread/" + row.id + "?pid=" + row.pid + "&edit=true")
+                                else -> navigateThread(row.id, row.title)
+                            }
+                        })
+                    }
                 }
 
                 composable("profile_edit") {
@@ -504,11 +511,12 @@ fun VefansAppShell(
                 }
 
                 composable(
-                    route = "thread/{tid}?title={title}&page={page}&pid={pid}&last={last}",
+                    route = "thread/{tid}?title={title}&page={page}&pid={pid}&last={last}&edit={edit}",
                     arguments = listOf(
                         navArgument("tid") { type = NavType.StringType },
                         navArgument("page") { type = NavType.IntType; defaultValue = 1 },
                         navArgument("pid") { type = NavType.StringType; defaultValue = "" },
+                        navArgument("edit") { type = NavType.BoolType; defaultValue = false },
                         navArgument("last") { type = NavType.BoolType; defaultValue = false },
                         navArgument("title") { type = NavType.StringType; defaultValue = "" }
                     )
@@ -521,6 +529,11 @@ fun VefansAppShell(
                             initialTitle = title,
                             initialPage = entry.arguments?.getInt("page") ?: 1,
                             initialPid = entry.arguments?.getString("pid").orEmpty(),
+                            onLocate = { page, pid ->
+                                if (navController.currentBackStackEntry == entry) navController.navigate("thread/" + tid + "?title=" + Uri.encode(title) +
+                                    "&page=" + page + "&pid=" + pid)
+                            },
+                            editDraftOnOpen = entry.arguments?.getBoolean("edit") ?: false,
                             initialLast = entry.arguments?.getBoolean("last") ?: false,
                             onOpenForumLink = ::openForumLink,
                             repository = repository,
@@ -528,7 +541,6 @@ fun VefansAppShell(
                             onBack = { navController.popBackStack() },
                             onOpenLogin = { navController.navigate("login") },
                             onOpenThread = ::navigateThread,
-                            onOpenBoard = ::navigateBoard,
                             onOpenUserProfile = { uid, name ->
                                 val encUid = Uri.encode(uid.orEmpty())
                                 val encName = Uri.encode(name)
@@ -559,8 +571,8 @@ fun VefansAppShell(
                 composable("search") {
                     SearchScreen(
                         repository = repository,
-                        recentSearches = settings.recentSearches,
-                        onClearHistory = { scope.launch { preferences.clearSearchHistory() } },
+                        recentSearches = if (library.hidden) emptyList() else library.searches,
+                        onClearHistory = { library.search(null) },
                         onBack = { navController.popBackStack() },
                         onOpenThread = ::navigateThread
                     )

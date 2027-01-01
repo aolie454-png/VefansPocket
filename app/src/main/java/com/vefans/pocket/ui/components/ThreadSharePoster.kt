@@ -2,9 +2,24 @@ package com.vefans.pocket.ui.components
 
 import android.content.ContentValues
 import android.content.Context
-import android.content.Intent
+import android.content.ClipData
+import android.content.ClipboardManager
+import com.vefans.pocket.data.model.ThreadDetailData
+import com.vefans.pocket.data.model.PostContentBlock
+import com.vefans.pocket.data.repository.ActionResult
+import com.vefans.pocket.data.repository.VefansRepository
+import com.vefans.pocket.ui.navigation.VefansClipboardGuard
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.ui.platform.LocalDensity
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.BitmapShader
+import android.graphics.Matrix
+import android.graphics.Shader
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
 import android.graphics.Canvas
 import android.graphics.Color as AndroidColor
 import android.graphics.Paint
@@ -28,9 +43,14 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.border
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
+import coil.compose.AsyncImage
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -39,7 +59,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -63,7 +82,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import androidx.core.content.FileProvider
 import coil.Coil
 import coil.request.ImageRequest
 import coil.request.SuccessResult
@@ -95,7 +113,9 @@ data class ThreadSharePosterData(
     val author: String,
     val postTime: String,
     val coverImageUrl: String?,
-    val shareUrl: String
+    val shareUrl: String,
+    val avatarUrl: String? = null,
+    val compact: Boolean = false
 )
 
 data class RecognizedThreadResult(
@@ -119,21 +139,63 @@ internal fun extractTidFromRecognizedText(raw: String): String? {
     return null
 }
 
+internal fun threadPosterData(
+    tid: String, fallbackTitle: String, url: String, page: ThreadDetailData?
+): ThreadSharePosterData {
+    val first = page?.takeIf { it.tid == tid && it.currentPage == 1 && it.accessDeniedMessage == null }
+    val opener = first?.poll?.opener ?: first?.posts?.firstOrNull { it.floorNumber == 1 }
+    val image = opener?.blocks?.filterIsInstance<PostContentBlock.Image>()?.firstOrNull()
+    return ThreadSharePosterData(
+        tid = tid,
+        title = first?.title.orEmpty().ifBlank { fallbackTitle },
+        forumName = first?.forumName.orEmpty(),
+        author = opener?.author.orEmpty(),
+        avatarUrl = opener?.avatarUrl?.takeIf { it.isNotBlank() },
+        postTime = opener?.postTime.orEmpty(),
+        coverImageUrl = image?.originalUrl ?: image?.url,
+        shareUrl = url
+    )
+}
+
+internal fun posterCovers(page: ThreadDetailData?, tid: String): List<String> {
+    if (page == null || page.tid != tid || page.currentPage != 1 || page.accessDeniedMessage != null) return emptyList()
+    val post = page.poll?.opener ?: page.posts.firstOrNull { it.floorNumber == 1 } ?: return emptyList()
+    return (post.blocks.filterIsInstance<PostContentBlock.Image>().map { it.originalUrl ?: it.url } +
+        post.attachments.filter { it.isImage && !it.needsPurchase }.map { it.previewImageUrl ?: it.downloadUrl })
+        .filter { it.isNotBlank() }.distinct()
+}
+
 @Composable
 fun ThreadSharePosterDialog(
-    data: ThreadSharePosterData,
+    tid: String,
+    title: String,
+    repository: VefansRepository,
     onDismiss: () -> Unit
 ) {
     val colors = VefansTheme.colors
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-
-    var posterBitmap by remember(data.tid, data.coverImageUrl) { mutableStateOf<Bitmap?>(null) }
-    var isGenerating by remember(data.tid, data.coverImageUrl) { mutableStateOf(true) }
+    val url = remember(tid) { repository.mirrorManager.buildUrl("viewthread.php?tid=$tid") }
+    var posterBitmap by remember(tid) { mutableStateOf<Bitmap?>(null) }
+    var isGenerating by remember(tid) { mutableStateOf(true) }
     var isSaving by remember { mutableStateOf(false) }
+    var attempt by remember { mutableStateOf(0) }
 
-    LaunchedEffect(data.tid, data.coverImageUrl) {
+    var selected by remember(tid) { mutableStateOf(0) }
+    var compact by remember(tid) { mutableStateOf(false) }
+    var page by remember(tid) { mutableStateOf<ThreadDetailData?>(null) }
+    var fetched by remember(tid) { mutableStateOf(false) }
+    LaunchedEffect(tid) {
+        page = repository.getCachedThread(tid, 1, null)
+            ?: (repository.loadThread(tid, 1) as? ActionResult.Success)?.data
+        fetched = true
+    }
+    val covers = remember(page) { posterCovers(page, tid) }
+    LaunchedEffect(fetched, selected, compact, attempt) {
+        if (!fetched) return@LaunchedEffect
         isGenerating = true
+        posterBitmap = null
+        val data = threadPosterData(tid, title, url, page).copy(coverImageUrl = covers.getOrNull(selected), compact = compact)
         posterBitmap = withContext(Dispatchers.IO) {
             runCatching { generateThreadShareBitmap(context, data) }.getOrNull()
         }
@@ -145,7 +207,7 @@ fun ThreadSharePosterDialog(
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         Surface(
-            shape = RoundedCornerShape(16.dp),
+            shape = VefansTheme.dimens.cardShape,
             color = colors.surface,
             modifier = Modifier
                 .fillMaxWidth()
@@ -163,7 +225,7 @@ fun ThreadSharePosterDialog(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "分享为图片",
+                        text = "分享帖子",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = colors.inkPrimary
@@ -181,7 +243,8 @@ fun ThreadSharePosterDialog(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 240.dp, max = 460.dp)
+                        .weight(1f, fill = false)
+                        .heightIn(min = 160.dp, max = 460.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(colors.surfaceRaised),
                     contentAlignment = Alignment.Center
@@ -220,79 +283,139 @@ fun ThreadSharePosterDialog(
                             }
                         }
                         else -> {
-                            Text(
-                                text = "图片生成失败，请重试",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = colors.danger
-                            )
+                            VefansSecondaryButton("重新生成图片", onClick = { attempt++ })
                         }
                     }
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    VefansPrimaryButton(
-                        text = "保存 PNG 图片",
-                        loading = isSaving,
-                        enabled = posterBitmap != null && !isGenerating,
-                        onClick = {
-                            val bmp = posterBitmap ?: return@VefansPrimaryButton
-                            scope.launch {
-                                isSaving = true
-                                val res = withContext(Dispatchers.IO) {
-                                    savePosterToGallery(context, bmp, data.tid)
-                                }
-                                isSaving = false
-                                res.onSuccess {
-                                    Toast.makeText(context, "已保存至系统相册 Pictures/VefansPocket", Toast.LENGTH_SHORT).show()
-                                }.onFailure { err ->
-                                    Toast.makeText(context, err.message ?: "保存失败", Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
-                    VefansSecondaryButton(
-                        text = "分享",
-                        leadingIcon = Icons.Outlined.Share,
-                        enabled = posterBitmap != null && !isGenerating,
-                        onClick = {
-                            val bmp = posterBitmap ?: return@VefansSecondaryButton
-                            scope.launch {
-                                val res = withContext(Dispatchers.IO) {
-                                    sharePosterViaIntent(context, bmp, data.tid)
-                                }
-                                res.onFailure { err ->
-                                    Toast.makeText(context, err.message ?: "无法分享图片", Toast.LENGTH_SHORT).show()
-                                }
-                            }
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    VefansFilterTab("标准", !compact) { if (!isSaving && compact) { isGenerating = true; compact = false } }
+                    VefansFilterTab("紧凑", compact) { if (!isSaving && !compact) { isGenerating = true; compact = true } }
+                }
+                if (covers.isNotEmpty()) LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    item { VefansFilterTab("无封面", selected == -1) {
+                        if (!isSaving && selected != -1) { isGenerating = true; selected = -1 }
+                    } }
+                    itemsIndexed(covers) { index, image ->
+                        AsyncImage(image, "封面 " + (index + 1), contentScale = ContentScale.Crop,
+                            modifier = Modifier.size(48.dp).clip(VefansTheme.dimens.badgeShape)
+                                .border(if (selected == index) 2.dp else 1.dp,
+                                    if (selected == index) colors.primary else colors.hairline, VefansTheme.dimens.badgeShape)
+                                .clickable(enabled = !isSaving && selected != index) { isGenerating = true; selected = index })
+                    }
+                }
+                val save: () -> Unit = {
+                    val bmp = posterBitmap
+                    if (!isSaving && bmp != null) {
+                        isSaving = true
+                        scope.launch {
+                            val result = withContext(Dispatchers.IO) { savePosterToGallery(context, bmp, tid) }
+                            isSaving = false
+                            val message = result.fold({ "已保存到相册" }, { it.message ?: "保存失败" })
+                            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
                         }
-                    )
+                    }
+                }
+                val copy: () -> Unit = {
+                    val copied = runCatching {
+                        val clipboard = checkNotNull(context.getSystemService(ClipboardManager::class.java))
+                        VefansClipboardGuard.markHandled(context, url)
+                        clipboard.setPrimaryClip(ClipData.newPlainText(title, url))
+                    }.isSuccess
+                    Toast.makeText(context, if (copied) "链接已复制" else "复制失败，请重试", Toast.LENGTH_SHORT).show()
+                }
+                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    val scale = LocalDensity.current.fontScale * VefansTheme.design.fontScale
+                    val ready = posterBitmap != null && !isGenerating
+                    if (maxWidth < 255.dp * scale) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            VefansPrimaryButton("保存 PNG 图片", save, Modifier.fillMaxWidth(), ready, isSaving)
+                            VefansSecondaryButton("分享链接", copy, Modifier.fillMaxWidth())
+                        }
+                    } else {
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            VefansPrimaryButton("保存 PNG 图片", save, Modifier.weight(1f), ready, isSaving)
+                            VefansSecondaryButton("分享链接", copy)
+                        }
+                    }
                 }
             }
         }
     }
 }
 
+private suspend fun posterImage(context: Context, url: String?, size: Int): Bitmap? {
+    if (url.isNullOrBlank()) return null
+    return try {
+        val request = ImageRequest.Builder(context)
+            .data(url)
+            .allowHardware(false)
+            .size(size, size)
+            .build()
+        val result = Coil.imageLoader(context).execute(request) as? SuccessResult
+        (result?.drawable as? BitmapDrawable)?.bitmap
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun Canvas.drawPosterAuthor(
+    data: ThreadSharePosterData, avatar: Bitmap?, left: Float, top: Float, width: Float, size: Float
+) {
+    val radius = size / 2f
+    val centerY = top + radius
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    paint.color = AndroidColor.parseColor("#F0F2F5")
+    drawCircle(left + radius, centerY, radius, paint)
+    if (avatar != null) {
+        val scale = size / minOf(avatar.width, avatar.height)
+        val crop = Matrix().apply {
+            setScale(scale, scale)
+            postTranslate(left + (size - avatar.width * scale) / 2f, top + (size - avatar.height * scale) / 2f)
+        }
+        paint.shader = BitmapShader(avatar, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply {
+            setLocalMatrix(crop)
+        }
+        drawCircle(left + radius, centerY, radius, paint)
+    } else {
+        val name = data.author.trim().ifBlank { "V" }
+        val initial = name.substring(0, name.offsetByCodePoints(0, 1))
+        paint.color = AndroidColor.parseColor("#525866")
+        paint.textSize = 40f
+        paint.textAlign = Paint.Align.CENTER
+        paint.typeface = Typeface.DEFAULT_BOLD
+        drawText(initial, left + radius, centerY - (paint.ascent() + paint.descent()) / 2f, paint)
+    }
+
+    val textLeft = left + size + 22f
+    val available = left + width - textLeft
+    fun line(text: String, y: Float, bold: Boolean) {
+        val style = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = AndroidColor.parseColor(if (bold) "#14171F" else "#525866")
+            textSize = if (bold) 34f else 27f
+            typeface = if (bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        }
+        val label = TextUtils.ellipsize(text, style, available, TextUtils.TruncateAt.END)
+        drawText(label.toString(), textLeft, y - (style.ascent() + style.descent()) / 2f, style)
+    }
+    val both = data.author.isNotBlank() && data.postTime.isNotBlank()
+    if (data.author.isNotBlank()) line(data.author, if (both) centerY - 21f else centerY, true)
+    if (data.postTime.isNotBlank()) line(data.postTime, if (both) centerY + 22f else centerY, false)
+}
+
 suspend fun generateThreadShareBitmap(
     context: Context,
     data: ThreadSharePosterData
 ): Bitmap {
-    val coverBitmap: Bitmap? = data.coverImageUrl?.takeIf { it.isNotBlank() }?.let { url ->
-        runCatching {
-            val req = ImageRequest.Builder(context)
-                .data(url)
-                .allowHardware(false)
-                .size(1080, 1080)
-                .build()
-            val result = Coil.imageLoader(context).execute(req)
-            if (result is SuccessResult) {
-                (result.drawable as? BitmapDrawable)?.bitmap
-            } else null
-        }.getOrNull()
+    val (coverBitmap, avatarBitmap) = coroutineScope {
+        val avatar = async {
+            withTimeoutOrNull(3000L) { posterImage(context, data.avatarUrl, 192) }
+        }
+        posterImage(context, data.coverImageUrl, 1080) to avatar.await()
     }
 
     val width = 1080
@@ -300,7 +423,12 @@ suspend fun generateThreadShareBitmap(
     val cardWidth = width - cardMargin * 2
     val innerPad = 52f
     val contentWidth = (cardWidth - innerPad * 2).toInt()
-    val heroHeight = if (coverBitmap != null) 620f else 240f
+    val heroHeight = when {
+        data.compact && coverBitmap == null -> 0f
+        data.compact -> 330f
+        coverBitmap != null -> 620f
+        else -> 240f
+    }
 
     val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = AndroidColor.parseColor("#111827")
@@ -315,9 +443,9 @@ suspend fun generateThreadShareBitmap(
         .setEllipsize(TextUtils.TruncateAt.END)
         .build()
 
-    val metaHeight = 52f
+    val metaHeight = if (data.author.isNotBlank() || data.postTime.isNotBlank() || data.avatarUrl != null) 96f else 0f
     val footerHeight = 250f
-    val bodyPaddingTop = 44f
+    val bodyPaddingTop = if (data.compact) 28f else 44f
     val bodyPaddingBottom = 40f
     val badgeRowHeight = if (data.forumName.isNotBlank()) 56f else 0f
     val cardHeight = heroHeight + bodyPaddingTop + badgeRowHeight + titleLayout.height + 28f + metaHeight + 36f + footerHeight + bodyPaddingBottom
@@ -359,10 +487,9 @@ suspend fun generateThreadShareBitmap(
         }
         val imgPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         canvas.drawBitmap(coverBitmap, srcRect, heroRect, imgPaint)
-    } else {
-        // Deep Vefans forest green header when post has no cover photo
+    } else if (heroHeight > 0f) {
         val headerBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = AndroidColor.parseColor("#14532D")
+            color = AndroidColor.parseColor("#D11D42")
         }
         canvas.drawRect(heroRect, headerBg)
 
@@ -416,19 +543,9 @@ suspend fun generateThreadShareBitmap(
     canvas.restore()
     cursorY += titleLayout.height + 28f
 
-    // Author & date line
-    val metaPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = AndroidColor.parseColor("#5C6676")
-        textSize = 29f
+    if (metaHeight > 0f) {
+        canvas.drawPosterAuthor(data, avatarBitmap, contentLeft, cursorY, contentWidth.toFloat(), metaHeight)
     }
-    val metaText = buildString {
-        if (data.author.isNotBlank()) append("楼主：${data.author}")
-        if (data.postTime.isNotBlank()) {
-            if (isNotEmpty()) append("  ·  ")
-            append(data.postTime)
-        }
-    }
-    canvas.drawText(metaText, contentLeft, cursorY + 30f, metaPaint)
     cursorY += metaHeight + 36f
 
     // Divider hairline
@@ -534,24 +651,6 @@ fun savePosterToGallery(context: Context, bitmap: Bitmap, tid: String): Result<S
         }
         file.absolutePath
     }
-}
-
-fun sharePosterViaIntent(context: Context, bitmap: Bitmap, tid: String): Result<Unit> = runCatching {
-    val dir = File(context.cacheDir, "share").apply { mkdirs() }
-    val file = File(dir, "vefans_tid_${tid}.png")
-    FileOutputStream(file).use { out ->
-        bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-    }
-    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-    val intent = Intent(Intent.ACTION_SEND).apply {
-        type = "image/png"
-        putExtra(Intent.EXTRA_STREAM, uri)
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    }
-    val chooser = Intent.createChooser(intent, "分享帖子图片").apply {
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
-    context.startActivity(chooser)
 }
 
 /**

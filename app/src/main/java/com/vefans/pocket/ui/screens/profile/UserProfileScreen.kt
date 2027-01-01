@@ -1,5 +1,7 @@
 package com.vefans.pocket.ui.screens.profile
 
+import com.vefans.pocket.ui.components.ThreadListCard
+import com.vefans.pocket.data.model.PortalHighlightItem
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.vefans.pocket.ui.components.PageFeedback
@@ -29,7 +31,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Article
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -53,7 +54,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
-import com.vefans.pocket.data.model.AuthSession
 import com.vefans.pocket.data.model.SearchPageData
 import com.vefans.pocket.data.model.UserThreadRecord
 import com.vefans.pocket.data.repository.ActionResult
@@ -61,17 +61,13 @@ import com.vefans.pocket.data.repository.VefansRepository
 import com.vefans.pocket.ui.components.ErrorStateView
 import com.vefans.pocket.ui.components.ImageLightboxDialog
 import com.vefans.pocket.ui.components.LoadingStateView
-import com.vefans.pocket.ui.components.ThreadPreviewImagesGrid
-import com.vefans.pocket.ui.components.ThreadTitleWithModTag
 import com.vefans.pocket.ui.components.UserGroupBadge
 import com.vefans.pocket.ui.components.VefansAvatar
-import com.vefans.pocket.ui.components.VefansBadge
 import com.vefans.pocket.ui.components.VefansCard
 import com.vefans.pocket.ui.components.VefansHairline
 import com.vefans.pocket.ui.components.VefansPaginationBar
 import com.vefans.pocket.ui.components.VefansTopBar
 import com.vefans.pocket.ui.theme.VefansTheme
-import com.vefans.pocket.ui.theme.boardTagColors
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -652,81 +648,11 @@ internal fun SpacePostThreadCard(
     repository: VefansRepository,
     onClick: () -> Unit
 ) {
-    val colors = VefansTheme.colors
-    val cleanForum = record.forumName.removeSurrounding("「", "」")
-    val (tagBg, tagInk) = boardTagColors(cleanForum, colors.isDark)
-
-    var preview by remember(record.tid) {
-        mutableStateOf(repository.getCachedThreadPreview(record.tid))
-    }
-    LaunchedEffect(record.tid) {
-        if (preview == null) {
-            preview = repository.loadThreadPreview(record.tid, authorName)
-        }
-    }
-
-    val resolvedAvatar = authorAvatarUrl?.takeIf { it.isNotBlank() } ?: preview?.authorAvatarUrl
-    val previewImages = preview?.previewImages.orEmpty()
-    val totalImageCount = preview?.totalImageCount ?: previewImages.size
-
-    VefansCard(
-        onClick = onClick,
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (cleanForum.isNotBlank()) {
-                    VefansBadge(text = cleanForum, backgroundColor = tagBg, contentColor = tagInk)
-                    Spacer(Modifier.width(8.dp))
-                }
-                VefansAvatar(
-                    avatarUrl = resolvedAvatar,
-                    name = authorName,
-                    size = 20.dp
-                )
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = authorName,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = colors.inkSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                if (record.postTime.isNotBlank()) {
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = record.postTime,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.inkMuted
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(8.dp))
-
-            ThreadTitleWithModTag(
-                rawTitle = record.title,
-                textStyle = MaterialTheme.typography.titleMedium,
-                maxLines = 2,
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            if (previewImages.isNotEmpty()) {
-                Spacer(Modifier.height(9.dp))
-                ThreadPreviewImagesGrid(
-                    previewImages = previewImages,
-                    totalImageCount = totalImageCount,
-                    contentDescription = record.title
-                )
-            }
-        }
-    }
+    ThreadListCard(
+        PortalHighlightItem(
+            tid = record.tid, title = record.title, author = authorName,
+            authorAvatarUrl = authorAvatarUrl, forumName = record.forumName, publishTime = record.postTime
+        ),
+        repository, onClick
+    )
 }

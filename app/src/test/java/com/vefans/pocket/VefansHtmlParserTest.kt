@@ -1490,4 +1490,56 @@ class VefansHtmlParserTest {
             }
         }
     }
+
+    @Test fun quoteHeaderKeepsOriginalFloorLinkWithoutTreatingBodyLinksAsSources() {
+        val html = """
+            <table id="pid321"><tr><td class="postauthor"><cite>作者</cite></td>
+            <td class="postcontent"><div class="postinfo"><strong>12#</strong></div>
+            <div id="postmessage_321" class="t_msgfont">
+              <div class="quote"><h5><a href="redirect.php?goto=findpost&amp;ptid=77&amp;pid=120">原帖</a></h5>
+                <blockquote>引用内容</blockquote></div>
+              <div class="quote"><h5>引用</h5><blockquote>
+                <a href="viewthread.php?tid=91#pid56">正文链接</a></blockquote></div>
+            </div></td></tr></table>
+        """.trimIndent()
+        val quotes = parser.parseThread(html, "77", 1).posts.single().blocks.filterIsInstance<PostContentBlock.Quote>()
+        assertEquals(2, quotes.size)
+        assertTrue(quotes[0].sourceUrl.orEmpty().endsWith("redirect.php?goto=findpost&ptid=77&pid=120"))
+        assertEquals(null, quotes[1].sourceUrl)
+    }
+
+    @Test fun explicitZoomFileBeatsPreviewAndThumbnail() {
+        val html = """
+            <table id="pid9001"><tr>
+              <td class="postauthor"><cite><a href="space.html?uid=980">Alice</a></cite></td>
+              <td class="postcontent">
+                <div class="postinfo"><strong>1#</strong></div>
+                <div class="postmessage"><div id="postmessage_9001" class="t_msgfont">
+                  <img src="a.jpg.thumb.jpg" file="a-preview.jpg" zoomfile="full.jpg" onclick="zoom(this)" />
+                </div></div>
+              </td>
+            </tr></table>
+        """.trimIndent()
+        val image = parser.parseThread(html, "7", 1).posts.first().blocks
+            .filterIsInstance<PostContentBlock.Image>().first()
+        assertTrue(image.url.endsWith("/a.jpg.thumb.jpg"))
+        assertTrue(image.originalUrl.orEmpty().endsWith("/full.jpg"))
+    }
+
+    @Test fun inboxDetectsTemplateMarkersAndHonorsExplicitReadState() {
+        val html = """
+            <table id="pmlist"><tbody>
+              <tr id="pmrow_111"><td><img src="images/default/pm_unread.gif"><a href="pm.php?action=view&amp;pmid=111">甲</a></td></tr>
+              <tr id="pmrow_112"><td><a href="pm.php?action=view&amp;pmid=112" style="font-weight: 700">乙</a></td></tr>
+              <tr><td class="new"><a id="pm_view_113" href="pm.php?action=view">丙</a></td></tr>
+              <tr id="pmrow_114"><td><img title="已讀"><b><a href="pm.php?action=view&amp;pmid=114">丁</a></b></td></tr>
+              <tr id="pmrow_115"><td><img title="未读短消息"><a href="pm.php?action=view&amp;pmid=115">戊</a></td></tr>
+            </tbody></table>
+        """.trimIndent()
+        val rows = parser.parsePmList(html)
+        assertEquals(listOf(111L, 112L, 113L, 115L), rows.filter { it.isUnread }.map { it.pmid })
+        assertTrue(rows.single { it.pmid == 113L }.detailUrl.orEmpty().endsWith("pm.php?action=view&pmid=113"))
+        assertTrue(rows.single { it.pmid == 114L }.explicitlyRead)
+        assertFalse(parser.parsePmList(html, isSentFolder = true).any { it.isUnread })
+    }
 }

@@ -26,7 +26,7 @@ class MainActivity : ComponentActivity() {
             val darkTheme = when (settings.themeMode) {
                 ThemeMode.SYSTEM -> isSystemInDarkTheme()
                 ThemeMode.LIGHT -> false
-                ThemeMode.DARK -> true
+                ThemeMode.DARK, ThemeMode.OLED -> true
             }
 
             LaunchedEffect(darkTheme) {

@@ -176,9 +176,6 @@ internal class WysiwygEditorState(initialBlocks: List<EditorBlock>) {
     fun toBbcode(pendingFiles: List<PendingUploadFile> = emptyList()): String =
         WysiwygDocument.toBbcode(blocks.toList(), pendingFiles)
 
-    fun hasContent(pendingFiles: List<PendingUploadFile> = emptyList()): Boolean =
-        toBbcode(pendingFiles).isNotBlank()
-
     fun updateParagraph(blockId: String, newValue: TextFieldValue) {
         val idx = blocks.indexOfFirst { it.id == blockId }
         val para = blocks.getOrNull(idx) as? EditorBlock.Paragraph ?: return
@@ -216,6 +213,18 @@ internal class WysiwygEditorState(initialBlocks: List<EditorBlock>) {
         if (focusedBlockId == blockId) {
             focusedBlockId = blocks.firstOrNull { it is EditorBlock.Paragraph }?.id ?: blocks.first().id
         }
+    }
+
+    fun reorderPhotos(old: List<PendingUploadFile>, next: List<PendingUploadFile>) {
+        val replacements = old.map { it.id }.zip(next.map { it.id }).toMap()
+        fun reorder(list: List<EditorBlock>) = list.map {
+            if (it is EditorBlock.LocalAttachment) it.copy(fileId = replacements[it.fileId] ?: it.fileId) else it
+        }
+        val updated = reorder(blocks)
+        blocks.clear()
+        blocks.addAll(updated)
+        for (i in undoStack.indices) undoStack[i] = reorder(undoStack[i])
+        for (i in redoStack.indices) redoStack[i] = reorder(redoStack[i])
     }
 
     fun removeLocalAttachment(fileId: String) {

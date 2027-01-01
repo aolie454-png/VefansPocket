@@ -179,56 +179,13 @@ fun CreateThreadScreen(
             },
             actions = {
                 if (formMeta != null && !isLoading && (formMeta?.pollFields != null) == draft.pollEnabled) {
-                    IconButton(
-                        onClick = { isPreviewMode = !isPreviewMode },
-                        enabled = !isPublishing
-                    ) {
-                        Icon(
-                            imageVector = if (isPreviewMode) Icons.Outlined.Edit else Icons.Outlined.Visibility,
-                            contentDescription = if (isPreviewMode) "返回编辑" else "预览帖子",
-                            tint = if (isPreviewMode) colors.primary else colors.inkPrimary
-                        )
+                    if (isPreviewMode) TextButton(enabled = !isPublishing, onClick = { isPreviewMode = false }) {
+                        Text("编辑")
                     }
-                    VefansPrimaryButton(
-                        text = "发布",
-                        loading = isPublishing,
-                        enabled = !draft.pending && subject.isNotBlank() && currentBbcode.isNotBlank() && !isPublishing && !isUploading,
-                        onClick = {
-                            val meta = formMeta ?: return@VefansPrimaryButton
-                            val poll = draft.poll.takeIf { draft.pollEnabled }
-                            if ((meta.pollFields != null) != (poll != null) || isPublishing || draft.pending) return@VefansPrimaryButton
-                            val submitFiles = if (draft.pollEnabled) emptyList() else pendingFiles.toList()
-                            val submitMessage = editorState.toBbcode(submitFiles)
-                            syncDraftBody()
-                            val track = draft.prepare()
-                            isPublishing = true
-                            scope.launch {
-                                try {
-                                    when (val res = repository.createNewThread(
-                                        meta = meta,
-                                        poll = poll,
-                                        subject = subject,
-                                        message = submitMessage,
-                                        typeId = selectedTypeId,
-                                        pendingFiles = submitFiles,
-                                        options = draft.postOptions,
-                                        onSubmission = track
-                                    )) {
-                                        is ActionResult.Success -> {
-                                            Toast.makeText(context, res.message ?: "发布成功", Toast.LENGTH_LONG).show()
-                                            syncDraftBody()
-                                            if (draft.finishSubmission()) {
-                                                editorState.resetFromBbcode("")
-                                                onThreadCreated(res.data)
-                                            }
-                                        }
-                                        is ActionResult.Error -> {
-                                            Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
-                                        }
-                                    }
-                                } finally { isPublishing = false }
-                            }
-                        },
+                    else VefansPrimaryButton(
+                        text = "预览",
+                        enabled = !isPublishing && !isUploading,
+                        onClick = { syncDraftBody(); isPreviewMode = true },
                         modifier = Modifier.padding(end = 6.dp)
                     )
                 }
@@ -272,7 +229,53 @@ fun CreateThreadScreen(
                             options = draft.postOptions,
                             pollDraft = draft.poll.takeIf { draft.pollEnabled }
                         )
+                        if (subject.isBlank() || currentBbcode.isBlank()) {
+                            Text("请返回编辑，补全标题和正文。", color = colors.inkSecondary)
+                        }
+                        VefansPrimaryButton(
+                            text = "确认发布",
+                            loading = isPublishing,
+                            enabled = !isPublishing && !isUploading && !draft.pending && subject.isNotBlank() && currentBbcode.isNotBlank(),
+                            onClick = {
+                                val meta = formMeta ?: return@VefansPrimaryButton
+                                val poll = draft.poll.takeIf { draft.pollEnabled }
+                                if ((meta.pollFields != null) != (poll != null) || isPublishing || draft.pending) return@VefansPrimaryButton
+                                val submitFiles = if (draft.pollEnabled) emptyList() else pendingFiles.toList()
+                                val submitMessage = editorState.toBbcode(submitFiles)
+                                syncDraftBody()
+                                val track = draft.prepare()
+                                isPublishing = true
+                                scope.launch {
+                                    try {
+                                        when (val res = repository.createNewThread(
+                                            meta = meta,
+                                            poll = poll,
+                                            subject = subject,
+                                            message = submitMessage,
+                                            typeId = selectedTypeId,
+                                            pendingFiles = submitFiles,
+                                            options = draft.postOptions,
+                                            onSubmission = track
+                                        )) {
+                                            is ActionResult.Success -> {
+                                                Toast.makeText(context, res.message ?: "发布成功", Toast.LENGTH_LONG).show()
+                                                syncDraftBody()
+                                                if (draft.finishSubmission()) {
+                                                    editorState.resetFromBbcode("")
+                                                    onThreadCreated(res.data)
+                                                }
+                                            }
+                                            is ActionResult.Error -> {
+                                                Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
+                                            }
+                                        }
+                                    } finally { isPublishing = false }
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        )
                         TextButton(
+                            enabled = !isPublishing,
                             onClick = { isPreviewMode = false },
                             modifier = Modifier.align(Alignment.End)
                         ) {
@@ -449,6 +452,7 @@ fun CreateThreadScreen(
                                     fontWeight = FontWeight.SemiBold,
                                     color = colors.inkSecondary
                                 )
+                                ImageOrder(draft, !isPublishing && !isUploading && !draft.pending, editorState)
                                 pendingFiles.forEachIndexed { idx, file ->
                                     if (idx > 0) VefansHairline()
                                     PendingAttachmentRow(

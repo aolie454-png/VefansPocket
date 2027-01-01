@@ -32,15 +32,6 @@ internal object BbcodeEditorHelper {
         return TextFieldValue(text = newText, selection = newSelection)
     }
 
-    fun insertAtCursor(value: TextFieldValue, snippet: String): TextFieldValue {
-        val text = value.text
-        val start = value.selection.min.coerceIn(0, text.length)
-        val end = value.selection.max.coerceIn(start, text.length)
-        val newText = text.substring(0, start) + snippet + text.substring(end)
-        val cursor = start + snippet.length
-        return TextFieldValue(text = newText, selection = TextRange(cursor, cursor))
-    }
-
     private val localTagRegex = Regex("""(?i)\[(local|localimg)](\d+)\[/\1]""")
 
     fun removeLocalAttachmentTag(value: TextFieldValue, removedOneBasedIndex: Int): TextFieldValue {
@@ -95,37 +86,6 @@ internal object BbcodeEditorHelper {
             return "[Bilibili]//player.bilibili.com/player.html?bvid=$bvid&page=1[/Bilibili]"
         }
         return null
-    }
-
-    fun buildTableBbcode(rows: Int, cols: Int): String {
-        val safeRows = rows.coerceIn(1, 10)
-        val safeCols = cols.coerceIn(1, 6)
-        return buildString {
-            append("\n[table=98%]\n")
-            for (r in 1..safeRows) {
-                append("[tr]")
-                for (c in 1..safeCols) {
-                    val cell = if (r == 1) "表头$c" else "内容"
-                    append("[td]$cell[/td]")
-                }
-                append("[/tr]\n")
-            }
-            append("[/table]\n")
-        }
-    }
-
-    fun buildListBbcode(ordered: Boolean, value: TextFieldValue): TextFieldValue {
-        val text = value.text
-        val start = value.selection.min.coerceIn(0, text.length)
-        val end = value.selection.max.coerceIn(start, text.length)
-        val selected = text.substring(start, end)
-        val open = if (ordered) "[list=1]\n" else "[list]\n"
-        val items = if (selected.isNotBlank()) {
-            selected.lines().filter { it.isNotBlank() }.joinToString("\n") { "[*]${it.trim()}" }
-        } else {
-            "[*]条目 1\n[*]条目 2"
-        }
-        return insertAtCursor(value, "\n$open$items\n[/list]\n")
     }
 
     // --- Preview parser: converts BBCode draft + pending local files to PostContentBlock ---
